@@ -35,6 +35,7 @@ WEIGHTS = {
     "startup_preference": 5,
 }
 DISQUALIFIER_CAP = 60
+CORE_LANGUAGES = {"Ruby", "Rust", "Java", "Scala", "Kotlin", "Swift", "PHP", "Elixir", "C#", "Go", "C++", "JavaScript", "TypeScript"}
 NON_TARGET_CAP = 30
 BANDS = ((85, "excellent"), (75, "strong"), (70, "review_carefully"), (0, "below_threshold"))
 DOMAINS = {
@@ -190,6 +191,11 @@ def calculate_score(
         disqualifiers.append(f"Requires {language} language proficiency.")
     if relevance["tier"] in {"non_target", "unrelated"}:
         disqualifiers.append("Not an AI/ML target role.")
+    missing_languages = sorted(set(missing_required) & CORE_LANGUAGES)
+    if relevance["tier"] == "adjacent" and missing_languages:
+        disqualifiers.append(
+            "Adjacent (non-AI) role requires " + ", ".join(missing_languages) + ", which the CV does not list."
+        )
 
     earned = {
         "role_relevance": role_points,

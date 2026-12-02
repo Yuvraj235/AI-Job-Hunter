@@ -87,3 +87,18 @@ def test_bands():
     assert band_for(80) == "strong"
     assert band_for(72) == "review_carefully"
     assert band_for(50) == "below_threshold"
+
+
+def test_adjacent_role_missing_core_language_is_disqualified():
+    score, _breakdown, details = calculate_score(
+        {
+            "title": "Intermediate Backend Engineer",
+            "description": "Requirements: Ruby on Rails, Go and PostgreSQL. You will integrate LLM features, "
+            "AI agents and RAG pipelines into our platform.",
+            "remote_type": "remote",
+        },
+        PROFILE,
+    )
+    assert details["role_relevance"]["tier"] == "adjacent"
+    assert any("Ruby" in item for item in details["disqualifiers"])
+    assert score <= DISQUALIFIER_CAP
