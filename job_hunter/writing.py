@@ -42,6 +42,14 @@ def pick_company_hook(
     research: dict[str, Any], job: dict[str, Any] | None, profile: dict[str, Any]
 ) -> dict[str, str] | None:
     """Choose one verified sentence about what the company builds (exact quote + URL)."""
+    ranked = company_hook_candidates(research, job, profile)
+    return ranked[0] if ranked else None
+
+
+def company_hook_candidates(
+    research: dict[str, Any], job: dict[str, Any] | None, profile: dict[str, Any], limit: int = 5
+) -> list[dict[str, str]]:
+    """Verified company sentences ranked by AI/role relevance (best first)."""
     candidates: list[tuple[int, str, str, str]] = []
     cv_tech = detect_tech(" ".join(str(s) for s in profile.get("skills") or []))
     for item in research.get("evidence") or []:
@@ -68,13 +76,12 @@ def pick_company_hook(
             ) and not BOILERPLATE_RE.search(sentence):
                 candidates.append((len(AI_HOOK_RE.findall(sentence)), sentence, str(job.get("source_url") or ""), "job_posting"))
                 break
-    if not candidates:
-        return None
     candidates.sort(key=lambda item: (-item[0], len(item[1])))
-    score, sentence, url, source = candidates[0]
-    if score <= 0:
-        return None
-    return {"quote": sentence, "url": url, "source": source}
+    return [
+        {"quote": sentence, "url": url, "source": source}
+        for score, sentence, url, source in candidates[:limit]
+        if score > 0
+    ]
 
 
 def pick_highlights(profile: dict[str, Any], job: dict[str, Any], limit: int = 2) -> list[str]:
@@ -132,9 +139,10 @@ def compose_outreach(
     *,
     job: dict[str, Any] | None = None,
     mode: str = "vacancy",
+    hook: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Company-specific recruiter email. Returns None when no verified hook exists."""
-    hook = pick_company_hook(research, job, profile)
+    hook = hook or pick_company_hook(research, job, profile)
     if hook is None:
         return None
     name = _first_name(profile)

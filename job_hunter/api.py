@@ -1334,3 +1334,16 @@ async def scheduled_scan(
         session.commit()
         raise HTTPException(status_code=502, detail=f"Discovery run failed: {type(exc).__name__}.") from exc
     return {"skipped": False, "result": result.model_dump(mode="json")}
+
+
+@app.get("/api/v1/llm/status")
+async def llm_status():
+    from job_hunter.llm import ollama_status
+
+    settings = get_settings()
+    return {
+        "provider": settings.llm_provider,
+        "used_for": "Constrained choices among verified evidence only; core pipeline is deterministic.",
+        "ollama": await ollama_status(settings) if settings.llm_provider == "ollama" else None,
+        "openai_configured": bool(settings.openai_api_key and settings.openai_model),
+    }

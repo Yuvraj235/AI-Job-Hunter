@@ -3,9 +3,11 @@ from __future__ import annotations
 from typing import Any
 
 from job_hunter.agents.base import AgentService
+from job_hunter.config import get_settings
+from job_hunter.llm import LLMError, choose_index, get_provider
 from job_hunter.policy import is_confirmed_eligible
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
-from job_hunter.writing import check_claims, compose_outreach
+from job_hunter.writing import check_claims, company_hook_candidates, compose_outreach
 
 #: Contact hierarchy from the brief (lower is preferred).
 CHANNEL_RANK = {
@@ -90,7 +92,23 @@ class RecruiterOutreachAgent(AgentService):
                 ),
             )
         contact = ranked[0]
-        draft = compose_outreach(profile, company, research, contact, job=job if mode == "vacancy" else None, mode=mode)
+        hook = None
+        hook_choice = "deterministic"
+        if get_settings().llm_provider != "none":
+            candidates = company_hook_candidates(research, job, profile)
+            try:
+                index = await choose_index(
+                    get_provider(),
+                    f"Which sentence best shows what {company} builds, for a {job.get('title') or 'AI/ML'} candidate?",
+                    [item["quote"] for item in candidates],
+                )
+            except LLMError:
+                index = None
+            if index is not None:
+                hook, hook_choice = candidates[index], f"llm:{get_settings().llm_provider}"
+        draft = compose_outreach(
+            profile, company, research, contact, job=job if mode == "vacancy" else None, mode=mode, hook=hook
+        )
         if draft is None:
             return AgentOutcome(
                 status=TaskStatus.NEEDS_RESEARCH,
@@ -121,6 +139,7 @@ class RecruiterOutreachAgent(AgentService):
                 "evidence_url": contact.get("evidence_url", ""),
                 "evidence_used": draft["evidence_used"],
                 "company_hook": draft["hook"],
+                "hook_selected_by": hook_choice,
                 "gmail_sent": False,
             },
             evidence=[
