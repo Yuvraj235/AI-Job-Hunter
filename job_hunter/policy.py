@@ -62,8 +62,11 @@ GLOBAL_TERMS = (
 )
 # "Work from anywhere" used as an employee perk of an office/hybrid job is not eligibility.
 PERK_ANYWHERE_RE = re.compile(
-    r"work(?:ing)? from anywhere\s*(?:for\s*)?(?:up to\s*)?(?:\d+|a few|several)\s*(?:weeks?|days?|months?)|"
-    r"(?:\d+|a few|several)\s*(?:weeks?|days?|months?)\s*(?:of\s*)?(?:work(?:ing)? from anywhere|workation)|"
+    r"work(?:ing)? from anywhere(?:\s+(?:for|up to|about|around|over))*\s*"
+    r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|a few|several)\s*"
+    r"(?:weeks?|days?|months?)|"
+    r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|a few|several)\s*"
+    r"(?:weeks?|days?|months?)\s*(?:of\s*)?(?:work(?:ing)? from anywhere|workation)|"
     r"work from anywhere (?:weeks?|days?|program|programme|policy|budget|allowance)|workation",
     re.I,
 )
@@ -186,6 +189,33 @@ def _now_iso() -> str:
 
 def _sentences(text: str) -> list[str]:
     return [part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+|•", text or "") if part.strip()]
+
+
+EMPLOYEE_PRESENCE_RE = re.compile(
+    r"\b(?:our\s+|current\s+|existing\s+|remote\s+|distributed\s+|global\s+)*"
+    r"(?:employees?|team\s+members?|staff|workforce|colleagues?)\b"
+    r".{0,120}\b(?:(?:based|located|work(?:ing)?|employed)\s+)?in\s+india\b",
+    re.I,
+)
+EMPLOYEE_HIRING_INDIA_RE = re.compile(
+    r"\b(?:hire|hiring|recruit|recruiting|employ|employing)\b.{0,80}"
+    r"\b(?:candidates?|applicants?|employees?|team\s+members?|"
+    r"staff|people|professionals?|talent)\b"
+    r".{0,80}\b(?:in|from)\s+india\b",
+    re.I,
+)
+
+
+def _india_eligibility_term(text: str) -> str:
+    """Find India wording that describes candidate eligibility, not only team location."""
+    for sentence in _sentences(text):
+        if EMPLOYEE_PRESENCE_RE.search(sentence) and not EMPLOYEE_HIRING_INDIA_RE.search(sentence):
+            continue
+        lower = sentence.casefold()
+        term = next((item for item in INDIA_TERMS if item in lower), "")
+        if term:
+            return term
+    return ""
 
 
 def _quote(text: str, needle: str | re.Pattern[str]) -> str:
@@ -346,7 +376,7 @@ def classify_india_eligibility(
             )
 
     india_in_location = bool(INDIA_LOCATION_RE.search(location_text))
-    india_phrase = next((term for term in INDIA_TERMS if term in posting_lower), "")
+    india_phrase = _india_eligibility_term(posting)
     perk_only = bool(PERK_ANYWHERE_RE.search(posting))
     global_phrase = next(
         (
@@ -468,10 +498,11 @@ def classify_india_eligibility(
     company_hits: list[dict[str, str]] = []
     company_india = company_global = False
     for item in company_evidence or []:
-        if str(item.get("source", "")) not in {"company_website_job_eligibility", "employer_careers_page"}:
+        if str(item.get("source", "")) != "employer_careers_page":
             continue
         claim = str(item.get("claim", "")).casefold()
-        if any(term in claim for term in INDIA_TERMS):
+        india_term = _india_eligibility_term(claim)
+        if india_term:
             company_india = True
             company_hits.append({**item, "quote": str(item.get("claim", ""))[:300]})
         elif any(term in claim for term in GLOBAL_TERMS) and not PERK_ANYWHERE_RE.search(claim):

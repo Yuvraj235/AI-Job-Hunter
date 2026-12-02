@@ -3,7 +3,7 @@
 Examples (run from the project root on the Mac, not inside Docker):
 
     .venv/bin/python scripts/form_assist.py --application-id 12
-    .venv/bin/python scripts/form_assist.py --application-id 12 --cv ~/Desktop/tailored_cv.pdf
+    .venv/bin/python scripts/form_assist.py --application-id 12 --cv data/private/tailored_cvs/job_12/cv.pdf
     .venv/bin/python scripts/form_assist.py --url https://careers.example.com/contact --kind contact_form
 
 The browser opens headed by default so you can watch, review and finish the form yourself.
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -32,7 +33,6 @@ from job_hunter.permissions import (  # noqa: E402
     OutboundAction,
     PermissionDecision,
     PermissionDenied,
-    PermissionGuard,
 )
 
 DEFAULT_API = "http://127.0.0.1:8000"
@@ -70,31 +70,46 @@ def _post_result(api: str, application_id: int, payload: dict) -> None:
 def _resolve_cv(args: argparse.Namespace, application: dict | None) -> str:
     settings = get_settings()
     private_dir = Path(settings.private_data_dir).resolve()
-    if args.cv:
-        candidate = Path(args.cv).expanduser().resolve()
+    tailored = (application or {}).get("tailored_cv") or {}
+    expected_sha256 = str(tailored.get("attachment_sha256") or "").casefold()
+
+    def approved_path(candidate: Path) -> str:
         if not candidate.is_file():
             raise SystemExit(f"CV file not found: {candidate}")
         if not candidate.is_relative_to(private_dir):
             raise SystemExit(
                 f"For privacy the CV must live under {private_dir}; copy it there first."
             )
+        if application is not None:
+            actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            if not expected_sha256 or actual != expected_sha256:
+                raise SystemExit(
+                    "The selected CV does not match the exact tailored attachment in the approved packet."
+                )
         return str(candidate)
-    tailored = (application or {}).get("tailored_cv") or {}
-    for key in ("pdf_path", "docx_path"):
+
+    if args.cv:
+        candidate = Path(args.cv).expanduser().resolve()
+        return approved_path(candidate)
+
+    if application is None:
+        return ""
+    if not tailored:
+        return ""
+    attachment_format = str(tailored.get("attachment_format") or "pdf").casefold()
+    path_keys = {
+        "pdf": ("pdf_path", "docx_path"),
+        "docx": ("docx_path", "pdf_path"),
+    }.get(attachment_format, ("pdf_path", "docx_path"))
+    for key in path_keys:
         relative = tailored.get(key)
         if relative:
             path = (private_dir / relative).resolve()
             if path.is_file() and path.is_relative_to(private_dir):
-                return str(path)
-    resumes = sorted((private_dir / "resumes").glob("*.pdf"))
-    if resumes:
-        print(
-            "note: tailored CV not found on the host (it lives in the Docker volume); "
-            f"falling back to the original resume {resumes[0].name}",
-            file=sys.stderr,
-        )
-        return str(resumes[0])
-    return ""
+                return approved_path(path)
+    raise SystemExit(
+        "The approved tailored CV is unavailable in host private storage; refusing to substitute another file."
+    )
 
 
 class RemotePermissionGuard:
@@ -129,15 +144,8 @@ class RemotePermissionGuard:
         return decision
 
 
-def _host_guard(api: str, submit: bool, application_id: int | None = None):
-    if submit:
-        safety = _api_get(api, "/api/v1/safety")
-        if safety is None:
-            raise SystemExit("Refusing to submit: the local API safety status is unavailable.")
-        if safety.get("emergency_stop"):
-            raise SystemExit("Refusing to submit: the emergency stop is active.")
-        return RemotePermissionGuard(api, application_id)
-    return PermissionGuard(get_settings(), None)
+def _host_guard(api: str, application_id: int | None = None):
+    return RemotePermissionGuard(api, application_id)
 
 
 def _flatten_answers(answers: dict) -> dict[str, str]:
@@ -186,7 +194,7 @@ def main() -> None:
 
     assistant = FormAssistant(
         settings,
-        _host_guard(api, args.submit, args.application_id),
+        _host_guard(api, args.application_id),
         headless=True if args.headless else settings.form_assist_headless,
     )
     if args.inspect_only:
@@ -203,6 +211,8 @@ def main() -> None:
         "cover_letter": (application or {}).get("cover_letter", ""),
         "answers": _flatten_answers((application or {}).get("answers") or {}),
         "cv_path": _resolve_cv(args, application),
+        "candidate_snapshot": ((application or {}).get("result") or {}).get("candidate_snapshot") or {},
+        "freeze_candidate": application is not None,
     }
     entity_id = args.application_id if args.application_id is not None else "adhoc"
     result = asyncio.run(

@@ -67,6 +67,7 @@ async def test_company_research_v3_contacts_forms_ats_and_speculative(monkeypatc
       <body><a href="/careers">Careers</a><a href="/contact">Contact</a>
       <p>Our platform uses PyTorch and LangChain to automate clinical notes with machine learning.</p>
       <p>We are a remote-first, distributed team.</p>
+      <p>Our remote employees are based in India.</p>
       <script type="application/ld+json">{"@type":"Organization","founder":[{"@type":"Person","name":"Ada Founder"}],
         "address":{"addressLocality":"London","addressCountry":"UK"}}</script>
       <script type="application/ld+json">{"@type":"Person","name":"Pat Recruiter","jobTitle":"Talent Partner",
@@ -101,7 +102,7 @@ async def test_company_research_v3_contacts_forms_ats_and_speculative(monkeypatc
                          payload={"job": {"company": "Example AI", "company_url": "https://example.com/"}})
     )
     data = outcome.data
-    assert data["research_version"] == 3 and data["researched_at"]
+    assert data["research_version"] == 4 and data["researched_at"]
     emails = {item["email"]: item for item in data["contacts"]}
     assert emails["jobs@example.com"]["channel_type"] == "official_recruitment_email"
     assert emails["jobs@example.com"]["rank"] == 1
@@ -116,6 +117,16 @@ async def test_company_research_v3_contacts_forms_ats_and_speculative(monkeypatc
     assert data["headquarters"] == "London, UK"
     assert any(person["name"] == "Ada Founder" for person in data["people"])
     assert data["india_hiring"] == "evidence_found"
+    assert any(
+        item["source"] == "employer_careers_page"
+        and "hire candidates in India" in item["claim"]
+        for item in outcome.evidence
+    )
+    assert not any(
+        item["source"] == "employer_careers_page"
+        and "remote employees are based in India" in item["claim"]
+        for item in outcome.evidence
+    )
     assert "PyTorch" in data["tech_stack_mentions"]
     assert data["remote_policy"] != "unknown"
     assert any(item["source"] == "company_website_ai_ml" for item in outcome.evidence)

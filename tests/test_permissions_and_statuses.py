@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from job_hunter.config import Settings
 from job_hunter.database import Base, build_engine
-from job_hunter.models import Application, Approval, AppSetting, Job, StatusTransition
+from job_hunter.models import Application, Approval, AppSetting, FollowUp, Job, StatusTransition
 from job_hunter.permissions import (
     EXTERNAL_ACTIONS,
     OutboundAction,
@@ -107,6 +107,16 @@ def test_approval_is_bound_to_exact_content_and_expires(session):
     )
     session.commit()
     assert not guard.check(OutboundAction.EMAIL_SEND, entity_type="application", entity_id=2, content_hash=digest).allowed
+    session.add(
+        Approval(entity_type="application", entity_id="3", action="email_send", content_sha256="")
+    )
+    session.commit()
+    assert not guard.check(
+        OutboundAction.EMAIL_SEND, entity_type="application", entity_id=3, content_hash=digest
+    ).allowed
+    assert not guard.check(
+        OutboundAction.EMAIL_SEND, entity_type="application", entity_id=1, content_hash=""
+    ).allowed
 
 
 def test_daily_outbound_cap(session):
@@ -118,6 +128,31 @@ def test_daily_outbound_cap(session):
     session.commit()
     decision = guard.check(OutboundAction.APPLICATION_SUBMIT)
     assert not decision.allowed
+    assert any("Daily outbound cap" in reason for reason in decision.reasons)
+
+
+def test_follow_up_sends_count_toward_the_daily_outbound_cap(session):
+    settings = _open_settings(applications_per_day=1, outbound_approval_required=False)
+    guard = PermissionGuard(settings, session)
+    job = Job(fingerprint="follow-up", source="test", title="AI Engineer", company="X")
+    session.add(job)
+    session.flush()
+    application = Application(job_id=job.id, channel="official_application_url")
+    session.add(application)
+    session.flush()
+    session.add(
+        FollowUp(
+            application_id=application.id,
+            due_at=datetime.now(UTC),
+            draft="Follow up",
+            sent_at=datetime.now(UTC),
+        )
+    )
+    session.commit()
+
+    decision = guard.check(OutboundAction.FOLLOW_UP_SEND)
+    assert not decision.allowed
+    assert guard.external_actions_today() == 1
     assert any("Daily outbound cap" in reason for reason in decision.reasons)
 
 

@@ -45,6 +45,23 @@ def test_generic_india_mention_does_not_confirm_eligibility():
     assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
 
 
+def test_existing_employee_presence_does_not_confirm_a_specific_roles_eligibility():
+    for description in (
+        "Our remote employees are based in India.",
+        "Our remote employees are based in India and we are hiring engineers.",
+        "Our team members are based in India.",
+    ):
+        result = classify_india_eligibility(_job(description=description))
+        assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
+
+
+def test_explicit_eor_hiring_of_india_based_employees_confirms_eligibility():
+    result = classify_india_eligibility(
+        _job(description="We hire employees based in India through our employer of record.")
+    )
+    assert result["status"] == E.ELIGIBLE_EOR.value
+
+
 def test_word_remote_alone_never_confirms():
     result = classify_india_eligibility(_job(description="Fully remote team. Great benefits."))
     assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
@@ -69,6 +86,13 @@ def test_work_from_anywhere_perk_on_hybrid_berlin_role_is_not_eligibility():
     )
     assert result["status"] == E.INELIGIBLE.value
     assert "relocation" in result["reason"]
+
+
+def test_spelled_out_work_from_anywhere_perk_does_not_confirm_global_eligibility():
+    result = classify_india_eligibility(
+        _job(description="Remote employees may work from anywhere for a month each year.")
+    )
+    assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
 
 
 def test_foreign_location_with_global_hiring_statement_stays_unknown():
@@ -142,11 +166,31 @@ def test_company_research_requires_job_eligibility_evidence_tag():
         [
             {
                 "claim": "Remote role open to candidates in India.",
+                "source": "employer_careers_page",
+            }
+        ],
+    )
+    employee_presence = classify_india_eligibility(
+        job,
+        [
+            {
+                "claim": "Our remote employees are based in India.",
                 "source": "company_website_job_eligibility",
             }
         ],
     )
+    careers_employee_presence = classify_india_eligibility(
+        job,
+        [
+            {
+                "claim": "Our remote employees are based in India.",
+                "source": "employer_careers_page",
+            }
+        ],
+    )
     assert generic["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
+    assert employee_presence["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
+    assert careers_employee_presence["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
     assert explicit["status"] == E.ELIGIBLE_CONFIRMED.value
 
 

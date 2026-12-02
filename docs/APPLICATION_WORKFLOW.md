@@ -21,7 +21,7 @@ Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fai
      ```bash
      .venv/bin/python scripts/form_assist.py --application-id <ID> --cv data/private/tailored_cvs/<file>.pdf
      ```
-     It opens the official page, fills only verified fields, uploads the CV, takes a screenshot to `data/private/evidence/forms/`, and stops at CAPTCHAs, logins or unanswered required questions so you can finish by hand. It never ticks consent boxes. See `docs/CONTACT_FORM_AUTOMATION.md`.
+     It opens the official page and pre-fills verified text fields. It does not select or upload a CV until the exact submission approval passes; the CV bytes must match the packet's tailored attachment. It takes a screenshot to `data/private/evidence/forms/` and stops at CAPTCHAs, logins or unanswered required questions so you can finish by hand. It never ticks consent boxes or substitutes the original CV. See `docs/CONTACT_FORM_AUTOMATION.md`.
 3. If a strong, eligible job has no verified employer page, open the source listing, follow it to the employer's own application page and paste that URL into **Employer's application URL** on the job. Job boards, LinkedIn and Indeed are refused.
 
 ## Automated submission (implemented, disabled)

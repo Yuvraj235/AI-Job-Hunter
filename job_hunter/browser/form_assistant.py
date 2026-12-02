@@ -9,8 +9,8 @@ What it does, in order:
 3. Builds a deterministic fill plan from verified candidate data and the prepared
    application packet only. Missing required answers are reported, never invented.
    Password/OTP fields and consent/terms checkboxes are always left to the human.
-4. Fills the form locally and stores a screenshot plus a redacted JSON sidecar as
-   evidence.
+4. Fills verified text fields and stores a screenshot plus a redacted JSON sidecar as
+   evidence. CV file selection is deferred until an approved submission attempt.
 5. Stops for a human when a CAPTCHA, login wall or unresolved required field appears.
 6. Submits only when ``submit=True`` *and* the central :class:`PermissionGuard`
    allows the action (emergency stop off, DRY_RUN off, the per-action switch on,
@@ -222,13 +222,26 @@ def _answer_lookup(answers: dict[str, Any], key: str) -> str | None:
 def plan_fill(inspection: FormInspection, candidate: dict, packet: dict) -> FillPlan:
     """Map form fields to verified values. Unknown required fields are never guessed."""
     plan = FillPlan()
-    candidate = candidate or {}
     packet = packet or {}
+    answers = dict(packet.get("answers") or {})
+    candidate = dict(candidate or {})
+    if packet.get("freeze_candidate"):
+        snapshot = dict(packet.get("candidate_snapshot") or {})
+        candidate = {
+            "full_name": str(snapshot.get("full_name") or ""),
+            "email": str(snapshot.get("email") or ""),
+            "phone": str(snapshot.get("phone") or ""),
+            "location": str(snapshot.get("location") or ""),
+            "links": {
+                key: value
+                for key in ("linkedin", "github", "website", "portfolio")
+                if (value := snapshot.get("links", {}).get(key))
+            },
+        }
     links = dict(candidate.get("links") or {})
     full_name = str(candidate.get("full_name") or "").strip()
     name_parts = full_name.split()
     city, country = _split_location(str(candidate.get("location") or ""))
-    answers = dict(packet.get("answers") or {})
     cv_path = str(packet.get("cv_path") or "")
     cover_letter = str(packet.get("cover_letter") or "")
 
@@ -674,9 +687,59 @@ class FormAssistant:
                 ]
                 return result
 
+            if inspection.captcha_detected or inspection.login_required:
+                result.status = "manual_action_required"
+                result.manual_completion_url = url
+                result.blocked_reasons = [
+                    "A CAPTCHA is present; it must be completed by a human."
+                    if inspection.captcha_detected
+                    else "The page requires signing in; it must be completed by a human."
+                ]
+                return result
+
             plan = plan_fill(inspection, candidate, packet)
+            if submit and plan.unresolved_required:
+                result.status = "manual_action_required"
+                result.unresolved_required = list(dict.fromkeys(plan.unresolved_required))
+                result.manual_completion_url = url
+                result.blocked_reasons = [
+                    "Required fields have no verified answer: "
+                    + ", ".join(result.unresolved_required)
+                ]
+                return result
+
+            try:
+                self.guard.require(
+                    OutboundAction.FORM_PREFILL,
+                    entity_type="application",
+                    entity_id=entity_id,
+                    content_hash=content_hash,
+                )
+                if submit:
+                    self.guard.require(
+                        action,
+                        entity_type="application",
+                        entity_id=entity_id,
+                        content_hash=content_hash,
+                    )
+            except PermissionDenied as exc:
+                result.status = "blocked"
+                result.blocked_reasons = list(exc.decision.reasons)
+                return result
+
             fill_errors: list[str] = []
+            required_labels = {
+                item.label or item.name for item in inspection.fields if item.required
+            }
             for entry in plan.entries:
+                if entry["action"] == "upload" and not submit:
+                    label = entry["field_label"]
+                    result.notes.append(
+                        f"{label}: CV upload deferred until an approved submission."
+                    )
+                    if label in required_labels:
+                        result.unresolved_required.append(label)
+                    continue
                 locator = page.locator(entry["selector"]).first
                 try:
                     if entry["action"] == "upload":
@@ -690,7 +753,8 @@ class FormAssistant:
                     result.filled.append(entry["field_label"])
                 except Exception as exc:  # noqa: BLE001
                     fill_errors.append(f"{entry['field_label']}: {type(exc).__name__}")
-            result.unresolved_required = list(plan.unresolved_required)
+            result.unresolved_required.extend(plan.unresolved_required)
+            result.unresolved_required = list(dict.fromkeys(result.unresolved_required))
             result.notes.extend(plan.notes)
             if fill_errors:
                 result.notes.extend(f"Could not fill {item}" for item in fill_errors)
@@ -707,15 +771,6 @@ class FormAssistant:
             )
             result.sidecar_path = str(sidecar)
 
-            if inspection.captcha_detected or inspection.login_required:
-                result.status = "manual_action_required"
-                result.manual_completion_url = url
-                result.blocked_reasons = [
-                    "A CAPTCHA is present; it must be completed by a human."
-                    if inspection.captcha_detected
-                    else "The page requires signing in; it must be completed by a human."
-                ]
-                return result
             if result.unresolved_required:
                 result.status = "manual_action_required"
                 result.manual_completion_url = url

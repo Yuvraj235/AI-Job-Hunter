@@ -25,8 +25,11 @@ Form classification: `job_hunter/forms.py` · Tests: `tests/test_form_assistant.
    - the imported candidate profile: full name (split into first/last name when the form
      asks), email, phone, location (city/country), and the LinkedIn/GitHub/website links
      **only when they are present in the profile**;
-   - the prepared application packet: cover letter, tailored CV file, and prepared answers
-     to specific questions.
+   - the prepared application packet: its saved candidate snapshot, cover letter, tailored
+     CV file, and prepared answers to specific questions. The snapshot is included in the
+     approval hash, so a profile reimport cannot silently change form values. Text fields
+     are pre-filled locally; a CV file is not selected or uploaded until the submission
+     guard passes.
    A required field with no verified value is listed in `unresolved_required`; nothing is
    guessed. Password and OTP/verification-code fields are never filled. Consent, terms and
    privacy checkboxes are never ticked — the human does that.
@@ -38,8 +41,9 @@ Form classification: `job_hunter/forms.py` · Tests: `tests/test_form_assistant.
    returns `manual_action_required` with `manual_completion_url` — the human finishes in
    the open window. The assistant never tries to solve or bypass CAPTCHA, OTP, MFA or
    anti-bot checks and uses no stealth tooling.
-7. **Submission (off by default).** With `submit=True` the assistant first calls
-   `PermissionGuard.require()` for `application_submit` (or `contact_form_submit`). That
+7. **Submission (off by default).** With `submit=True` the assistant calls
+   `PermissionGuard.require()` for `application_submit` (or `contact_form_submit`) before
+   filling personal data, then checks again immediately before the click. That
    requires: emergency stop off, `DRY_RUN=false`, `AUTO_SUBMIT_ENABLED=true` (or
    `CONTACT_FORM_SUBMIT_ENABLED=true`), a current human approval for this exact packet
    content (approvals are invalidated when content changes), and the daily cap not reached.
@@ -77,21 +81,23 @@ List a page's fields without filling anything:
 .venv/bin/python scripts/form_assist.py --url https://careers.example.com/apply --inspect-only
 ```
 
-Options: `--cv PATH` uploads a specific CV (it must be under `data/private/`); `--kind
+Options: `--cv PATH` selects a specific CV (it must be under `data/private/`; for an
+application packet, its bytes must match the exact approved tailored attachment); `--kind
 contact_form` for a careers-contact form; `--headless`; `--submit` (still subject to every
 gate above).
 
 The CLI reads the packet from `GET /api/v1/applications/{id}` and the profile from
 `GET /api/v1/profile`, and posts its result to `POST /api/v1/applications/{id}/form-result`
-(if that endpoint is unavailable it prints a warning and only prints the result). Before
-any `--submit` it also reads `GET /api/v1/safety` and refuses if the API is unreachable or
-the emergency stop is on.
+(if that endpoint is unavailable it prints a warning and only prints the result). The API
+guard is used for prefill and submission; if the API is unreachable or the emergency stop
+is on, the assistant refuses to fill the page.
 
 ## Limitations
 
-- Tailored CVs are generated inside the Docker private volume. The host CLI cannot see that
-  volume, so it falls back to the original resume in `data/private/resumes/` unless you
-  pass `--cv` with a copy placed under `data/private/`.
+- Tailored CVs are generated inside the Docker private volume. If the host cannot see the
+  approved attachment, the CLI stops; it never substitutes the original resume. Place an
+  exact copy of the approved tailored attachment under `data/private/` or let the human
+  finish the form manually.
 - Host-side approvals: with `--submit`, the CLI asks the local API
   (`POST /api/v1/permissions/check`) for every decision, so approvals recorded in the
   dashboard apply. Any API error is treated as a denial. While `DRY_RUN=true` or
