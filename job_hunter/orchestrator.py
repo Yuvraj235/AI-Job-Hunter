@@ -39,6 +39,7 @@ from job_hunter.config import get_settings
 from job_hunter.models import (
     AgentTask,
     Application,
+    Approval,
     AppSetting,
     AtsBoard,
     AuditEvent,
@@ -785,7 +786,16 @@ class PersistentOrchestrator:
             job.status = "dismissed_by_user"
             job.rejection_reason = "You dismissed this packet; it will not be re-prepared automatically."
             return
-        if existing is not None and existing.status not in {"DRAFT_READY", "prepared", "FAILED", "DISMISSED"}:
+        never_approved = existing is not None and existing.status == "AWAITING_APPROVAL" and not (
+            self.session.scalar(
+                select(func.count(Approval.id)).where(
+                    Approval.entity_type == "application", Approval.entity_id == str(existing.id)
+                )
+            )
+        )
+        if existing is not None and not never_approved and existing.status not in {
+            "DRAFT_READY", "prepared", "FAILED", "DISMISSED"
+        }:
             job.status = "application_ready"
             if existing.status in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
                 self._set_pipeline(job, PipelineStatus.AWAITING_APPROVAL, "Packet still awaiting approval.", run_id)
@@ -876,9 +886,10 @@ class PersistentOrchestrator:
             "submission_attempted": False,
         }
         if existing.status in {"DRAFT_READY", "prepared", "DISMISSED"}:
+            previous_status = existing.status
             existing.status = ApplicationStatus.AWAITING_APPROVAL.value
             record_transition(
-                self.session, entity_type="application", entity_id=existing.id, from_status="DRAFT_READY",
+                self.session, entity_type="application", entity_id=existing.id, from_status=previous_status,
                 to_status="AWAITING_APPROVAL", reason="Packet complete; waiting for human review.",
                 actor="ApplicationAgent",
             )

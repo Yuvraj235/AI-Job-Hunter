@@ -74,7 +74,10 @@ def company_hook_candidates(
             if 40 <= len(sentence) <= 260 and AI_HOOK_RE.search(sentence) and re.search(
                 r"\b(?:we|our|company|team)\b", sentence, re.I
             ) and not BOILERPLATE_RE.search(sentence):
-                candidates.append((len(AI_HOOK_RE.findall(sentence)), sentence, str(job.get("source_url") or ""), "job_posting"))
+                posting_url = str(
+                    job.get("official_vacancy_url") or job.get("application_url") or job.get("source_url") or ""
+                )
+                candidates.append((len(AI_HOOK_RE.findall(sentence)), sentence, posting_url, "job_posting"))
                 break
     candidates.sort(key=lambda item: (-item[0], len(item[1])))
     return [
