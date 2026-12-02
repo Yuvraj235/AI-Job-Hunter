@@ -59,7 +59,7 @@ FastAPI + SQLite + Streamlit + self-hosted n8n in Docker; resume import; determi
 | Contact-form assistance implemented? | **Yes** — dry-run pre-fill with evidence; submission disabled |
 | Email drafts work? | Local drafts **yes** (tested); Gmail drafts implemented and unit-tested, **not live-tested** (Gmail not connected) |
 | Email sending implemented but disabled? | **Yes** — guarded `drafts.send`, requires Gmail `SENT` confirmation |
-| Scheduling works? | **Yes** — n8n weekday 08:00 IST verified; launchd recovery job implemented, not installed |
+| Scheduling works? | **Yes** — n8n weekday 08:00 IST verified; launchd recovery job installed and test-triggered (08:30 IST weekdays) |
 | All outbound controls disabled? | **Yes** — `DRY_RUN=true`, all `*_ENABLED=false`, approvals required (confirmed via `/api/v1/health` and the health check) |
 | Branch / commit | `claude-phase-2`; latest commit hash in the session summary (`git log -1`) |
 | Pushed online? | **No** — the repository has no remote |

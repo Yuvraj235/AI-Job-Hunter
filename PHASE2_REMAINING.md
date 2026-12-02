@@ -5,7 +5,7 @@ Status at the end of the Phase 2 session (2 Dec 2026, branch `claude-phase-2`). 
 ## Needs your action (credentials / decisions)
 
 1. **Gmail OAuth** — not connected. Create the Google OAuth Web client and add it to `.env` (`docs/GMAIL_SETUP.md`). Until then outreach stays as local drafts.
-2. **launchd recovery scheduler** — implemented, not installed (it is persistent configuration on your Mac): `.venv/bin/python scripts/launch_agent.py install-scheduler`.
+2. **launchd recovery scheduler** — installed on 2 Dec 2026 (weekdays 08:30 IST; test run skipped correctly because a scan had just run). Remove with `scripts/launch_agent.py uninstall-scheduler`.
 3. **Decide on automation** — submission, email sending, contact-form submission and follow-up sending are implemented but off. Turn any on only deliberately (`docs/SECURITY.md`); per-item approval stays required unless you also set `OUTBOUND_APPROVAL_REQUIRED=false`.
 4. **Optional local model** — `LLM_PROVIDER=ollama`, `OLLAMA_MODEL=qwen3:8b` (installed; fits the 18 GB M3 Pro). Only used to choose among verified quotes.
 5. **Re-import the n8n workflow** (optional) — the live workflow works unchanged because the API adds new sources; importing `n8n/workflows/daily-discovery.json` makes the definition match the repo (longer timeout, explicit new sources).
