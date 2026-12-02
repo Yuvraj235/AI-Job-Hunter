@@ -199,3 +199,22 @@ def test_high_score_never_overrides_eligibility_or_confidence():
         70,
     )
     assert not ready and "Emergency stop is active." in reasons
+
+
+def test_india_state_restriction_excluding_candidate_drops_below_threshold():
+    twilio = _job(
+        location="Remote - India",
+        description="This role will be remote, and based in India - Karnataka, Tamil Nadu, Telangana State, "
+        "Maharashtra and New Delhi.",
+    )
+    limited = classify_india_eligibility(twilio, candidate_location="Noida, India")
+    assert limited["status"] == E.ELIGIBLE_CONFIRMED.value
+    assert limited["confidence"] < 0.8
+    assert "Noida" in limited["details"]["india_region_restriction"]
+    fine = classify_india_eligibility(twilio, candidate_location="Bengaluru, Karnataka, India")
+    assert fine["confidence"] >= 0.9
+    anywhere = classify_india_eligibility(
+        _job(location="Remote - India", description="Open to candidates anywhere in India."),
+        candidate_location="Noida, India",
+    )
+    assert anywhere["confidence"] >= 0.9

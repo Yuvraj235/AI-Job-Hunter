@@ -464,26 +464,57 @@ class PersistentOrchestrator:
                 }
                 return
 
-    async def _find_official_posting(self, job: Job) -> None:
-        """Company-first: confirm an aggregator listing on the employer's own ATS board."""
+    async def _find_official_posting(self, job: Job) -> bool:
+        """Company-first: confirm an aggregator listing on the employer's own ATS board.
+
+        When found, the employer's own location and text replace the aggregator's (the
+        aggregator copy is kept in metadata) so eligibility is re-judged on official data.
+        """
         if self.official_lookups_remaining <= 0:
-            return
+            return False
         self.official_lookups_remaining -= 1
         try:
             found = await find_official_posting(job.company, job.title)
         except Exception as exc:  # noqa: BLE001
             logger.info("Official posting lookup failed for %s: %s", job.company, type(exc).__name__)
-            return
+            return False
         if not found:
             job.metadata_json = {**(job.metadata_json or {}), "official_posting_lookup": "not_found"}
-            return
+            self.session.commit()
+            return False
+        job.metadata_json = {
+            **(job.metadata_json or {}),
+            "official_posting_lookup": {k: v for k, v in found.items() if k != "content"},
+            "aggregator_listing": {
+                "location": job.location,
+                "country": job.country,
+                "remote_type": job.remote_type,
+                "description": (job.description or "")[:4000],
+                "source_url": job.source_url,
+            },
+            # Structured hints from the aggregator no longer apply to the official posting.
+            "location_restrictions": None,
+            "eligibility_hint": None,
+        }
         job.application_url = found["application_url"][:1000]
         job.official_vacancy_url = found["posting_url"][:1000]
         job.official_vacancy_status = "open"
         job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)
-        job.metadata_json = {**(job.metadata_json or {}), "official_posting_lookup": found}
+        if found.get("location"):
+            job.location = found["location"]
+            job.country = ""
+        if found.get("content"):
+            job.description = found["content"]
+        workplace = str(found.get("workplace") or "").casefold()
+        if "remote" in workplace or "remote" in str(found.get("location") or "").casefold():
+            job.remote_type = "remote"
+        elif "hybrid" in workplace:
+            job.remote_type = "hybrid"
+        elif workplace in {"onsite", "on-site"}:
+            job.remote_type = "onsite"
         self._register_board(found["provider"], found["slug"], job.company, job.company_url or "", found["posting_url"])
         self.session.commit()
+        return True
 
     async def _verify_official_vacancy(self, job: Job) -> None:
         url = job.application_url or (job.source_url if job.source in ATS_PROVIDERS else "")
@@ -656,8 +687,9 @@ class PersistentOrchestrator:
         eligible = is_confirmed_eligible(job.eligibility_status)
         if eligible and job.score >= self.settings.min_application_score and job.is_relevant:
             self._set_pipeline(job, PipelineStatus.MATCHED, f"Score {job.score}/100.", run_id)
-            if not job.application_url:
-                await self._find_official_posting(job)
+            if not job.application_url and await self._find_official_posting(job):
+                # Re-judge everything on the employer's own posting (once: the URL is now set).
+                return await self.process_job(job, correlation_id)
 
         capacity = self._application_slots_remaining()
         app = await self.run_agent(
@@ -673,6 +705,10 @@ class PersistentOrchestrator:
         )
         if app.data.get("ready"):
             await self._prepare_packet(job, profile, research, correlation_id)
+        else:
+            self._withdraw_stale_packets(job, app.data.get("blocked_reasons") or [])
+        if app.data.get("ready"):
+            pass
         elif job.eligibility_status == "INELIGIBLE":
             job.status = "rejected"
             job.rejection_reason = job.eligibility_reason
@@ -703,6 +739,35 @@ class PersistentOrchestrator:
         # Outreach: company-specific email for eligible vacancies with a published contact.
         if eligible and app.data.get("application_status") != "daily_limit_reached" and capacity:
             await self._prepare_outreach(job, profile, research, correlation_id, mode="vacancy")
+
+    def _withdraw_stale_packets(self, job: Job, reasons: list[str]) -> None:
+        """A packet prepared earlier must not stay approvable once its gates fail."""
+        if not reasons or any("Daily application preparation limit" in reason for reason in reasons):
+            return
+        for application in job.applications:
+            if application.status in {"DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "prepared", "draft_only"}:
+                previous = application.status
+                application.status = ApplicationStatus.DISMISSED.value
+                application.authorized_at = None
+                application.next_action = "Withdrawn automatically: " + "; ".join(reasons)[:280]
+                record_transition(
+                    self.session, entity_type="application", entity_id=application.id,
+                    from_status=previous, to_status="DISMISSED",
+                    reason="Gates no longer pass: " + "; ".join(reasons), actor="orchestrator",
+                )
+
+    async def recheck_job(self, job: Job, *, force_official_lookup: bool = True) -> Job:
+        """Re-verify one job against the employer's own posting, then re-run the pipeline."""
+        metadata = dict(job.metadata_json or {})
+        lookup = metadata.get("official_posting_lookup")
+        if force_official_lookup and isinstance(lookup, dict) and "aggregator_listing" not in metadata:
+            # The URL came from an earlier lookup that kept aggregator text: redo it properly.
+            job.application_url = ""
+        if force_official_lookup and not job.application_url:
+            self.official_lookups_remaining = max(self.official_lookups_remaining, 1)
+            await self._find_official_posting(job)
+        await self.process_job(job, uuid4())
+        return job
 
     async def _prepare_packet(
         self, job: Job, profile: dict[str, Any], research: dict[str, Any], correlation_id: UUID
@@ -1204,7 +1269,10 @@ def reevaluate_jobs(session: Session, *, limit: int | None = None) -> dict[str, 
         research = session.scalar(select(CompanyResearch).where(CompanyResearch.company_key == company_key(job.company)))
         evidence = list(research.evidence or []) if research else []
         payload = _job_payload(job)
-        result = classify_india_eligibility(payload, evidence, relocation_enabled=settings.relocation_enabled)
+        result = classify_india_eligibility(
+            payload, evidence, relocation_enabled=settings.relocation_enabled,
+            candidate_location=str(profile.get("location") or ""),
+        )
         job.eligibility_status = normalize_eligibility(result["status"])
         job.eligibility_reason = result["reason"]
         job.eligibility_evidence = result["evidence"]

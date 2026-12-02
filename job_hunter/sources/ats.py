@@ -365,7 +365,7 @@ async def find_official_posting(company: str, title: str) -> dict[str, str] | No
     client = _AtsClient()
     for slug in candidate_board_slugs(company):
         probes = (
-            ("greenhouse", f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", None),
+            ("greenhouse", f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", {"content": "true"}),
             ("lever", f"https://api.lever.co/v0/postings/{slug}", {"mode": "json"}),
             ("ashby", f"https://api.ashbyhq.com/posting-api/job-board/{slug}", None),
         )
@@ -373,22 +373,44 @@ async def find_official_posting(company: str, title: str) -> dict[str, str] | No
             code, payload = await _status_of(client, endpoint, params=params)
             if code != 200 or payload is None:
                 continue
+            from job_hunter.sources.base import strip_html
+
             if provider == "greenhouse":
                 rows = payload.get("jobs", []) if isinstance(payload, dict) else []
-                pairs = [(row.get("title", ""), row.get("absolute_url", ""), row.get("absolute_url", "")) for row in rows]
+                pairs = [
+                    (row.get("title", ""), row.get("absolute_url", ""), row.get("absolute_url", ""),
+                     (row.get("location") or {}).get("name", ""), strip_html(row.get("content")), "")
+                    for row in rows
+                ]
             elif provider == "lever":
                 rows = payload if isinstance(payload, list) else []
-                pairs = [(row.get("text", ""), row.get("hostedUrl", ""), row.get("applyUrl") or row.get("hostedUrl", "")) for row in rows]
+                pairs = [
+                    (row.get("text", ""), row.get("hostedUrl", ""), row.get("applyUrl") or row.get("hostedUrl", ""),
+                     str((row.get("categories") or {}).get("location") or ""),
+                     str(row.get("descriptionPlain") or strip_html(row.get("description"))),
+                     str(row.get("workplaceType") or ""))
+                    for row in rows
+                ]
             else:
                 rows = payload.get("jobs", []) if isinstance(payload, dict) else []
-                pairs = [(row.get("title", ""), row.get("jobUrl", ""), row.get("applyUrl") or row.get("jobUrl", "")) for row in rows if row.get("isListed", True)]
-            for posting_title, posting_url, apply_url in pairs:
+                pairs = [
+                    (row.get("title", ""), row.get("jobUrl", ""), row.get("applyUrl") or row.get("jobUrl", ""),
+                     str(row.get("location") or ""), str(row.get("descriptionPlain") or ""),
+                     "remote" if row.get("isRemote") else str(row.get("workplaceType") or ""))
+                    for row in rows
+                    if row.get("isListed", True)
+                ]
+            for posting_title, posting_url, apply_url, location, content, workplace in pairs:
                 if posting_url and _normalize_title(posting_title) == wanted:
                     return {
                         "provider": provider,
                         "slug": slug,
                         "posting_url": str(posting_url),
                         "application_url": str(apply_url or posting_url),
+                        "title": str(posting_title),
+                        "location": str(location)[:500],
+                        "content": str(content)[:20000],
+                        "workplace": str(workplace),
                         "evidence": f"{provider} board '{slug}' lists '{posting_title}' ({endpoint}).",
                         "checked_at": datetime.now(UTC).isoformat(),
                     }

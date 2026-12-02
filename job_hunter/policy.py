@@ -142,6 +142,41 @@ REGION_MAY_INCLUDE_INDIA_RE = re.compile(
     r"\b(?:apac|asia[- ]pacific|asia|south asia|ist\b|utc\s*\+\s*5:?30|gmt\s*\+\s*5:?30)\b", re.I
 )
 REMOTE_TYPES = {"remote", "fully remote", "remote - worldwide", "worldwide", "remote-first"}
+INDIA_REGIONS = (
+    "karnataka", "tamil nadu", "telangana", "maharashtra", "new delhi", "delhi", "uttar pradesh",
+    "haryana", "gujarat", "kerala", "west bengal", "rajasthan", "punjab", "andhra pradesh",
+    "bengaluru", "bangalore", "hyderabad", "pune", "mumbai", "chennai", "kolkata", "gurugram",
+    "gurgaon", "noida", "ahmedabad",
+)
+ANYWHERE_IN_INDIA_RE = re.compile(r"\b(?:anywhere in india|pan[- ]india|across india|all of india|remote,? india)\b", re.I)
+CANDIDATE_REGION_ALIASES = {
+    "noida": {"noida", "uttar pradesh", "delhi ncr", "ncr"},
+    "delhi": {"delhi", "new delhi", "delhi ncr", "ncr"},
+}
+
+
+def india_region_restriction(text: str, candidate_location: str) -> str:
+    """Return a note when a remote-India role is limited to regions excluding the candidate."""
+    if not candidate_location or ANYWHERE_IN_INDIA_RE.search(text or ""):
+        return ""
+    match = re.search(r"\bindia\b\s*(?:[-–:(]|only in|in the states? of)\s*([^.\n]{5,200})", text or "", re.I)
+    if not match:
+        return ""
+    regions = [region for region in INDIA_REGIONS if region in match.group(1).casefold()]
+    if len(regions) < 1:
+        return ""
+    candidate = candidate_location.casefold()
+    aliases = set()
+    for key, names in CANDIDATE_REGION_ALIASES.items():
+        if key in candidate:
+            aliases |= names
+    aliases |= {part.strip() for part in candidate.split(",") if part.strip() and part.strip() != "india"}
+    if any(region in aliases for region in regions):
+        return ""
+    return (
+        f"Remote in India but limited to: {', '.join(regions)}. Candidate location is {candidate_location}; "
+        "confirm with the employer."
+    )
 
 
 def _now_iso() -> str:
@@ -218,6 +253,7 @@ def classify_india_eligibility(
     company_evidence: list[dict[str, str]] | None = None,
     *,
     relocation_enabled: bool = False,
+    candidate_location: str = "",
 ) -> dict[str, Any]:
     title = str(job.get("title") or "")
     description = str(job.get("description") or "")
@@ -363,6 +399,16 @@ def classify_india_eligibility(
                 details=details,
             )
         if arrangement == "remote" or (arrangement == "unknown" and "remote" in posting_lower):
+            region_note = india_region_restriction(f"{location_text}. {posting}", candidate_location)
+            if region_note:
+                return _result(
+                    E.ELIGIBLE_CONFIRMED,
+                    region_note,
+                    confidence=0.7,
+                    source_url=source_url,
+                    quote=_quote(f"{location_text}. {posting}", re.compile(r"\bindia\b", re.I)) or quote,
+                    details={**details, "work_arrangement": "remote", "india_region_restriction": region_note},
+                )
             return _result(
                 E.ELIGIBLE_CONFIRMED,
                 "Remote role with explicit India eligibility.",

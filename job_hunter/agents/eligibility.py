@@ -16,7 +16,10 @@ class IndiaEligibilityAgent(AgentService):
         research = dict(message.payload.get("company_research") or {})
         evidence = list(research.get("evidence") or [])
         result = classify_india_eligibility(
-            job, evidence, relocation_enabled=get_settings().relocation_enabled
+            job,
+            evidence,
+            relocation_enabled=get_settings().relocation_enabled,
+            candidate_location=str(self.profile(message).get("location") or ""),
         )
         status = (
             TaskStatus.COMPLETED

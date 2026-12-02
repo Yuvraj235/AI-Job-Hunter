@@ -1390,3 +1390,25 @@ async def set_official_application_url(job_id: int, session: SessionDep, payload
     await PersistentOrchestrator(session).process_job(job, uuid4())
     return {"id": job.id, "application_url": job.application_url, "pipeline_status": job.pipeline_status,
             "status": job.status, "reason": job.rejection_reason}
+
+
+@app.post("/api/v1/jobs/{job_id}/recheck")
+async def recheck_job(job_id: int, session: SessionDep):
+    """Re-verify a job on the employer's own ATS posting and re-run every gate."""
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    await PersistentOrchestrator(session).recheck_job(job)
+    session.commit()
+    return {
+        "id": job.id,
+        "location": job.location,
+        "eligibility_status": job.eligibility_status,
+        "eligibility_confidence": job.eligibility_confidence,
+        "eligibility_reason": job.eligibility_reason,
+        "pipeline_status": job.pipeline_status,
+        "application_url": job.application_url,
+        "applications": [{"id": a.id, "channel": a.channel, "status": a.status} for a in job.applications],
+    }

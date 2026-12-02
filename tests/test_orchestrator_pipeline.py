@@ -241,3 +241,21 @@ def test_fingerprint_deduplicates_case_and_spacing():
     a = JobInput(source="a", title="ML  Engineer", company="Example AI", location="Remote", source_url="https://a/1")
     b = JobInput(source="b", title="ml engineer", company="example ai", location="remote", source_url="https://b/2")
     assert orchestrator.fingerprint_job(a) == orchestrator.fingerprint_job(b)
+
+
+@pytest.mark.asyncio
+async def test_packet_is_withdrawn_when_gates_later_fail(env):
+    session = env
+    await orchestrator.run_scan(session, ScanRequest(sources=["jobicy"]))
+    good = session.query(Job).filter_by(title="LLM Engineer").one()
+    packet = session.query(Application).filter_by(job_id=good.id, channel="official_application_url").one()
+    assert packet.status == "AWAITING_APPROVAL"
+    # The employer's own posting turns out to be US-only.
+    good.description = "Build RAG systems with LangChain. You must be authorized to work in the United States."
+    good.location = "Remote - US"
+    session.commit()
+    await orchestrator.PersistentOrchestrator(session).process_job(good, orchestrator.uuid4())
+    session.refresh(packet)
+    assert good.eligibility_status == "INELIGIBLE"
+    assert packet.status == "DISMISSED"
+    assert "Withdrawn automatically" in packet.next_action
