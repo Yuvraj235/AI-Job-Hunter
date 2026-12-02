@@ -54,6 +54,10 @@ def test_daily_discovery_workflow_has_safety_and_reporting_steps():
             "jobicy",
             "remotive",
             "arbeitnow",
+            "himalayas",
+            "remoteok",
+            "weworkremotely",
+            "workingnomads",
             "greenhouse",
             "lever",
             "ashby",
@@ -65,3 +69,4 @@ def test_daily_discovery_workflow_has_safety_and_reporting_steps():
     assert "linkedin" not in sources
     assert "indeed" not in sources
     assert "limit_per_source: 100" in gate_code
+    assert "include_default_sources: true" in gate_code

@@ -1306,3 +1306,31 @@ def contact_forms(session: SessionDep):
 @app.get("/api/v1/scheduler/status")
 def scheduler(session: SessionDep):
     return scheduler_status(session)
+
+
+@app.post("/api/v1/scan/scheduled")
+async def scheduled_scan(
+    session: SessionDep, min_interval_hours: float = Query(default=6.0, ge=0.5, le=72)
+):
+    """Idempotent entry point for the launchd recovery job: runs the default discovery scan
+    unless one completed recently (so n8n and launchd never double-run)."""
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    last = session.scalar(
+        select(AuditEvent.created_at)
+        .where(AuditEvent.event_type == "scan_completed")
+        .order_by(AuditEvent.created_at.desc())
+        .limit(1)
+    )
+    if last is not None:
+        last_utc = last if last.tzinfo else last.replace(tzinfo=UTC)
+        if datetime.now(UTC) - last_utc < timedelta(hours=min_interval_hours):
+            return {"skipped": True, "reason": f"A scan completed at {last_utc.isoformat()}."}
+    try:
+        result = await run_scan(session, ScanRequest())
+    except Exception as exc:  # noqa: BLE001
+        session.add(AuditEvent(event_type="scan_failed", entity_type="scan",
+                               details={"error": f"{type(exc).__name__}: {exc}", "trigger": "launchd"}))
+        session.commit()
+        raise HTTPException(status_code=502, detail=f"Discovery run failed: {type(exc).__name__}.") from exc
+    return {"skipped": False, "result": result.model_dump(mode="json")}

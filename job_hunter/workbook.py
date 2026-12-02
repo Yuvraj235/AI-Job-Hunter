@@ -20,7 +20,13 @@ from job_hunter.models import (
     FollowUp,
     Job,
     JobHistory,
+    SourceRun,
+    StatusTransition,
+    TailoredCV,
 )
+from job_hunter.schemas import ELIGIBLE_STATUSES, normalize_eligibility
+
+AGENT_LOG_LIMIT = 3000
 
 SHEETS = [
     "Dashboard",
@@ -108,12 +114,43 @@ def export_workbook(session: Session, path: Path | str) -> Path:
     for cell in dashboard[2]:
         cell.fill = PatternFill("solid", fgColor=BLUE)
         cell.font = Font(color=WHITE, bold=True)
+    eligibility_counts: dict[str, int] = {}
+    for status, count in session.execute(
+        select(Job.eligibility_status, func.count(Job.id)).group_by(Job.eligibility_status)
+    ).all():
+        key = normalize_eligibility(status)
+        eligibility_counts[key] = eligibility_counts.get(key, 0) + count
     counts = {
         "Jobs discovered": session.scalar(select(func.count(Job.id))) or 0,
-        "Eligible opportunities": session.scalar(
-            select(func.count(Job.id)).where(Job.eligibility_status.like("CONFIRMED_%"))
+        "Eligible opportunities": sum(eligibility_counts.get(key, 0) for key in ELIGIBLE_STATUSES),
+        "  India eligible (confirmed)": eligibility_counts.get("ELIGIBLE_CONFIRMED", 0),
+        "  Contractor eligible": eligibility_counts.get("ELIGIBLE_CONTRACTOR", 0),
+        "  EOR eligible": eligibility_counts.get("ELIGIBLE_EOR", 0),
+        "  Ineligible": eligibility_counts.get("INELIGIBLE", 0),
+        "  Unknown — requires review": eligibility_counts.get("UNKNOWN_REQUIRES_REVIEW", 0),
+        "Average score (AI/ML roles)": round(
+            float(session.scalar(select(func.avg(Job.score)).where(Job.is_relevant.is_(True))) or 0), 1
+        ),
+        "Strong matches (score ≥ 75)": session.scalar(select(func.count(Job.id)).where(Job.score >= 75)) or 0,
+        "CVs tailored": session.scalar(select(func.count(TailoredCV.id))) or 0,
+        "Awaiting approval": session.scalar(
+            select(func.count(Application.id)).where(Application.status == "AWAITING_APPROVAL")
         )
         or 0,
+        "Applications submitted": session.scalar(
+            select(func.count(Application.id)).where(Application.submitted_at.is_not(None))
+        )
+        or 0,
+        "Emails sent (Gmail-confirmed)": session.scalar(
+            select(func.count(Application.id)).where(Application.sent_at.is_not(None))
+        )
+        or 0,
+        "Replies received": session.scalar(
+            select(func.count(Application.id)).where(Application.reply_received_at.is_not(None))
+        )
+        or 0,
+        "Interviews": session.scalar(select(func.count(Job.id)).where(Job.pipeline_status == "INTERVIEW")) or 0,
+        "Offers": session.scalar(select(func.count(Job.id)).where(Job.pipeline_status == "OFFER")) or 0,
         "Rejected opportunities": session.scalar(
             select(func.count(Job.id)).where(Job.status == "rejected")
         )
@@ -131,7 +168,9 @@ def export_workbook(session: Session, path: Path | str) -> Path:
         )
         or 0,
         "Local outreach drafts": session.scalar(
-            select(func.count(Application.id)).where(Application.channel == "local_email_draft")
+            select(func.count(Application.id)).where(
+                Application.channel.in_(["local_email_draft", "speculative_email"])
+            )
         )
         or 0,
         "Generic HR contacts": session.scalar(select(func.count(Contact.id))) or 0,
@@ -140,7 +179,8 @@ def export_workbook(session: Session, path: Path | str) -> Path:
         )
         or 0,
         "Generated at (UTC)": datetime.now(UTC).isoformat(timespec="seconds"),
-        "Safety defaults": "DRY_RUN=true; external sends/submissions disabled; LinkedIn/Indeed blocked",
+        "Safety defaults": "DRY_RUN=true; submission, email, contact-form and follow-up sending off; "
+        "relocation off; English only; LinkedIn/Indeed blocked; per-item approval required",
     }
     for key, value in counts.items():
         dashboard.append([key, value])
@@ -174,6 +214,16 @@ def export_workbook(session: Session, path: Path | str) -> Path:
         "Source URL",
         "Company URL",
         "Rejection Reason",
+        "Pipeline Status",
+        "Eligibility Confidence",
+        "Seniority",
+        "Min Years Required",
+        "Official Vacancy",
+        "Company Size",
+        "Funding Stage",
+        "Startup",
+        "AI/ML Role",
+        "Discovered",
     ]
     all_jobs = _init_sheet(workbook, "All Jobs", headers)
     eligibility = _init_sheet(
@@ -189,6 +239,14 @@ def export_workbook(session: Session, path: Path | str) -> Path:
             "Remote Type",
             "Location",
             "Source URL",
+            "Confidence",
+            "Evidence Quote",
+            "Work Arrangement",
+            "Eligible Countries",
+            "Contractor",
+            "EOR",
+            "Sponsorship / Authorisation",
+            "Verified At",
         ],
     )
     matching = _init_sheet(
@@ -204,6 +262,10 @@ def export_workbook(session: Session, path: Path | str) -> Path:
             "Role Terms",
             "Experience Reason",
             "Quality Status",
+            "Band",
+            "Missing Required",
+            "Disqualifiers",
+            "Explanation",
         ],
     )
     rejected = _init_sheet(
@@ -233,8 +295,19 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 job.source_url,
                 job.company_url,
                 job.rejection_reason,
+                job.pipeline_status,
+                job.eligibility_confidence,
+                job.seniority,
+                job.min_years_required,
+                job.official_vacancy_status,
+                job.company_size,
+                job.company_stage,
+                job.is_startup,
+                job.is_relevant,
+                _date(job.created_at),
             ]
         )
+        details = job.eligibility_details or {}
         eligibility.append(
             [
                 job.id,
@@ -246,6 +319,14 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 job.remote_type,
                 job.country or job.location,
                 job.source_url,
+                job.eligibility_confidence,
+                details.get("evidence_quote", ""),
+                details.get("work_arrangement", ""),
+                ", ".join(details.get("eligible_countries") or []),
+                details.get("contractor_available"),
+                details.get("eor_available"),
+                details.get("sponsorship_or_authorisation", ""),
+                details.get("verified_at", ""),
             ]
         )
         matching.append(
@@ -259,9 +340,13 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 ", ".join((job.match_details or {}).get("role_terms_found", [])),
                 (job.match_details or {}).get("experience_reason", ""),
                 job.quality_status,
+                (job.match_details or {}).get("band", ""),
+                ", ".join((job.match_details or {}).get("missing_required", [])),
+                "; ".join((job.match_details or {}).get("disqualifiers", [])),
+                (job.match_details or {}).get("explanation", ""),
             ]
         )
-        if job.status == "rejected" or job.eligibility_status.startswith("REJECTED_"):
+        if job.status == "rejected" or normalize_eligibility(job.eligibility_status) == "INELIGIBLE":
             rejected.append(
                 [
                     job.id,
@@ -277,18 +362,47 @@ def export_workbook(session: Session, path: Path | str) -> Path:
     companies = _init_sheet(
         workbook,
         "Company Research",
-        ["Company", "Domain", "Careers URL", "Status", "Research", "Evidence", "Updated"],
+        [
+            "Company",
+            "Domain",
+            "Careers URL",
+            "Status",
+            "Research",
+            "Evidence",
+            "Updated",
+            "Official URL",
+            "About",
+            "Headquarters",
+            "Remote Policy",
+            "India Hiring",
+            "Speculative Applications",
+            "Careers Email",
+            "Researched At",
+        ],
     )
     for row in session.scalars(select(CompanyResearch).order_by(CompanyResearch.company)).all():
+        research = row.research or {}
+
+        def text(value):
+            return "; ".join(value) if isinstance(value, list) else str(value or "")
+
         companies.append(
             [
                 row.company,
                 row.domain,
                 row.careers_url,
                 row.status,
-                _json(row.research),
-                _json(row.evidence),
+                _json(research)[:30000],
+                _json(row.evidence)[:30000],
                 _date(row.updated_at),
+                row.official_url,
+                text(research.get("about", "")),
+                text(research.get("headquarters", "")),
+                text(research.get("remote_policy", ""))[:2000],
+                text(research.get("india_hiring", "")),
+                row.speculative_status,
+                text(research.get("careers_email", "")),
+                _date(row.researched_at),
             ]
         )
 
@@ -308,6 +422,13 @@ def export_workbook(session: Session, path: Path | str) -> Path:
             "Application URL",
             "Created",
             "Submitted",
+            "Recipient",
+            "Tailored CV",
+            "Cover Letter",
+            "Gmail Draft",
+            "Sent (Gmail-confirmed)",
+            "Reply Received",
+            "Next Action",
         ],
     )
     outreach = _init_sheet(
@@ -341,9 +462,16 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 row.application_url,
                 _date(row.created_at),
                 _date(row.submitted_at),
+                row.recipient,
+                row.resume_variant,
+                row.cover_letter,
+                row.gmail_draft_id,
+                _date(row.sent_at),
+                _date(row.reply_received_at),
+                row.next_action,
             ]
         )
-        if row.channel == "local_email_draft":
+        if row.channel in {"local_email_draft", "speculative_email"}:
             outreach.append(
                 [
                     row.id,
@@ -355,16 +483,17 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                     row.body,
                     (row.result or {}).get("evidence_url", ""),
                     row.status,
-                    "No",
+                    "Yes" if row.sent_at else "No",
                 ]
             )
 
     contacts = _init_sheet(
         workbook,
         "HR Contacts",
-        ["Company", "Name", "Email", "Role", "Evidence URL", "Type", "Created"],
+        ["Company", "Name", "Email", "Role", "Evidence URL", "Type", "Created", "Channel", "Rank",
+         "Confidence", "Verified At"],
     )
-    for row in session.scalars(select(Contact).order_by(Contact.company)).all():
+    for row in session.scalars(select(Contact).order_by(Contact.company, Contact.rank)).all():
         contacts.append(
             [
                 row.company,
@@ -374,11 +503,17 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 row.evidence_url,
                 row.source_type,
                 _date(row.created_at),
+                row.channel_type,
+                row.rank,
+                row.confidence,
+                _date(row.verified_at),
             ]
         )
 
     followups = _init_sheet(
-        workbook, "Follow-ups", ["ID", "Application ID", "Due", "Draft", "Status", "Sent"]
+        workbook,
+        "Follow-ups",
+        ["ID", "Application ID", "Due", "Draft", "Status", "Sent", "Sequence", "Subject", "Reason"],
     )
     for row in session.scalars(select(FollowUp).order_by(FollowUp.due_at)).all():
         followups.append(
@@ -389,6 +524,9 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 row.draft,
                 row.status,
                 _date(row.sent_at),
+                row.sequence,
+                row.subject,
+                row.reason,
             ]
         )
 
@@ -409,7 +547,9 @@ def export_workbook(session: Session, path: Path | str) -> Path:
             "Output",
         ],
     )
-    for row in session.scalars(select(AgentTask).order_by(AgentTask.created_at.desc())).all():
+    for row in session.scalars(
+        select(AgentTask).order_by(AgentTask.created_at.desc()).limit(AGENT_LOG_LIMIT)
+    ).all():
         logs.append(
             [
                 row.task_id,
@@ -422,7 +562,42 @@ def export_workbook(session: Session, path: Path | str) -> Path:
                 row.error,
                 _date(row.created_at),
                 _date(row.completed_at),
-                _json(row.output_payload),
+                _json(row.output_payload)[:2000],
+            ]
+        )
+    for row in session.scalars(
+        select(StatusTransition).order_by(StatusTransition.created_at.desc()).limit(AGENT_LOG_LIMIT)
+    ).all():
+        logs.append(
+            [
+                "",
+                row.run_id,
+                row.entity_id if row.entity_type == "job" else "",
+                "PipelineStatus",
+                f"{row.entity_type}_transition",
+                row.to_status,
+                "",
+                f"{row.from_status} → {row.to_status}: {row.reason}"[:2000],
+                _date(row.created_at),
+                _date(row.created_at),
+                _json({"actor": row.actor, "entity_type": row.entity_type, "entity_id": row.entity_id}),
+            ]
+        )
+    for row in session.scalars(select(SourceRun).order_by(SourceRun.started_at.desc()).limit(500)).all():
+        logs.append(
+            [
+                "",
+                row.run_id,
+                "",
+                "SourceHealth",
+                row.source,
+                "ok" if row.ok else "failed",
+                "",
+                row.error,
+                _date(row.started_at),
+                _date(row.completed_at),
+                _json({"discovered": row.discovered, "valid": row.valid, "filtered_irrelevant": row.filtered_irrelevant,
+                       "duplicates": row.duplicates, "selected": row.selected, "rate_limited": row.rate_limited}),
             ]
         )
     for row in session.scalars(select(JobHistory).order_by(JobHistory.changed_at.desc())).all():

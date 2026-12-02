@@ -28,7 +28,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from job_hunter.browser.form_assistant import FormAssistant  # noqa: E402
 from job_hunter.config import get_settings  # noqa: E402
-from job_hunter.permissions import PermissionGuard  # noqa: E402
+from job_hunter.permissions import (  # noqa: E402
+    OutboundAction,
+    PermissionDecision,
+    PermissionDenied,
+    PermissionGuard,
+)
 
 DEFAULT_API = "http://127.0.0.1:8000"
 
@@ -92,21 +97,59 @@ def _resolve_cv(args: argparse.Namespace, application: dict | None) -> str:
     return ""
 
 
-def _host_guard(api: str, submit: bool) -> PermissionGuard:
-    settings = get_settings()
-    session = None
-    database = Path(str(settings.database_url).removeprefix("sqlite:///"))
-    if str(settings.database_url).startswith("sqlite:///") and database.is_file():
-        from job_hunter.database import SessionLocal
+class RemotePermissionGuard:
+    """Asks the local API (which owns the approvals database) for every decision.
 
-        session = SessionLocal()
+    Any error or missing API answer is treated as a denial, so the host CLI can never
+    submit on its own authority.
+    """
+
+    def __init__(self, api: str, application_id: int | None):
+        self.api = api
+        self.application_id = application_id
+
+    def check(self, action, **_kwargs) -> PermissionDecision:
+        action = OutboundAction(action)
+        try:
+            response = httpx.post(
+                f"{self.api}/api/v1/permissions/check",
+                json={"action": action.value, "application_id": self.application_id},
+                timeout=15,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            return PermissionDecision(action, bool(payload.get("allowed")), list(payload.get("reasons") or []))
+        except (httpx.HTTPError, ValueError) as exc:
+            return PermissionDecision(action, False, [f"Permission check unavailable: {type(exc).__name__}"])
+
+    def require(self, action, **kwargs) -> PermissionDecision:
+        decision = self.check(action, **kwargs)
+        if not decision.allowed:
+            raise PermissionDenied(decision)
+        return decision
+
+
+def _host_guard(api: str, submit: bool, application_id: int | None = None):
     if submit:
         safety = _api_get(api, "/api/v1/safety")
         if safety is None:
             raise SystemExit("Refusing to submit: the local API safety status is unavailable.")
         if safety.get("emergency_stop"):
             raise SystemExit("Refusing to submit: the emergency stop is active.")
-    return PermissionGuard(settings, session)
+        return RemotePermissionGuard(api, application_id)
+    return PermissionGuard(get_settings(), None)
+
+
+def _flatten_answers(answers: dict) -> dict[str, str]:
+    """API answers look like {"email": {"value": ..., "source": ...}}; keep verified values only."""
+    flat: dict[str, str] = {}
+    for key, value in (answers or {}).items():
+        if isinstance(value, dict):
+            if value.get("value") and value.get("source") != "manual_required":
+                flat[key.replace("_", " ")] = str(value["value"])
+        elif value:
+            flat[key] = str(value)
+    return flat
 
 
 def main() -> None:
@@ -143,7 +186,7 @@ def main() -> None:
 
     assistant = FormAssistant(
         settings,
-        _host_guard(api, args.submit),
+        _host_guard(api, args.submit, args.application_id),
         headless=True if args.headless else settings.form_assist_headless,
     )
     if args.inspect_only:
@@ -158,7 +201,7 @@ def main() -> None:
     candidate.setdefault("location", profile.get("location", ""))
     packet = {
         "cover_letter": (application or {}).get("cover_letter", ""),
-        "answers": (application or {}).get("answers") or {},
+        "answers": _flatten_answers((application or {}).get("answers") or {}),
         "cv_path": _resolve_cv(args, application),
     }
     entity_id = args.application_id if args.application_id is not None else "adhoc"
