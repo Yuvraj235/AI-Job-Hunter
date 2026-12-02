@@ -749,6 +749,7 @@ class PersistentOrchestrator:
                 previous = application.status
                 application.status = ApplicationStatus.DISMISSED.value
                 application.authorized_at = None
+                application.result = {**(application.result or {}), "withdrawn_by_system": True}
                 application.next_action = "Withdrawn automatically: " + "; ".join(reasons)[:280]
                 record_transition(
                     self.session, entity_type="application", entity_id=application.id,
@@ -760,8 +761,9 @@ class PersistentOrchestrator:
         """Re-verify one job against the employer's own posting, then re-run the pipeline."""
         metadata = dict(job.metadata_json or {})
         lookup = metadata.get("official_posting_lookup")
-        if force_official_lookup and isinstance(lookup, dict) and "aggregator_listing" not in metadata:
-            # The URL came from an earlier lookup that kept aggregator text: redo it properly.
+        if force_official_lookup and isinstance(lookup, dict):
+            # The URL came from a company-first lookup: fetch the employer's posting again so its
+            # current location and text (not an aggregator copy) are judged.
             job.application_url = ""
         if force_official_lookup and not job.application_url:
             self.official_lookups_remaining = max(self.official_lookups_remaining, 1)
@@ -776,6 +778,13 @@ class PersistentOrchestrator:
         existing = self.session.scalar(
             select(Application).where(Application.job_id == job.id, Application.channel == "official_application_url")
         )
+        system_withdrawn = existing is not None and existing.status == "DISMISSED" and bool(
+            (existing.result or {}).get("withdrawn_by_system")
+        )
+        if existing is not None and existing.status == "DISMISSED" and not system_withdrawn:
+            job.status = "dismissed_by_user"
+            job.rejection_reason = "You dismissed this packet; it will not be re-prepared automatically."
+            return
         if existing is not None and existing.status not in {"DRAFT_READY", "prepared", "FAILED", "DISMISSED"}:
             job.status = "application_ready"
             if existing.status in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
@@ -859,6 +868,7 @@ class PersistentOrchestrator:
         existing.resume_variant = (tailored_row.pdf_path or tailored_row.docx_path) if tailored_row else "original_cv"
         existing.next_action = "Review the packet, then approve submission or complete it manually."
         existing.result = {
+            "withdrawn_by_system": False,
             "tailoring": {k: tailor.data.get(k) for k in ("key_skills", "changes", "truth_check", "material_change")},
             "packet": {k: packet.data.get(k) for k in (
                 "application_method", "ats", "unresolved_questions", "claim_violations", "cover_letter_hook", "highlights"
@@ -1067,12 +1077,26 @@ class PersistentOrchestrator:
         row.source_job_id = data.source_job_id or row.source_job_id
         row.title = data.title
         row.company = data.company
-        row.location = data.location
-        row.country = data.country
-        row.remote_type = data.remote_type
+        official_in_place = "aggregator_listing" in (row.metadata_json or {}) and data.source not in ATS_PROVIDERS
+        if official_in_place:
+            # The employer's own posting is the source of truth; refresh only the aggregator copy.
+            row.metadata_json = {
+                **(row.metadata_json or {}),
+                "aggregator_listing": {
+                    "location": data.location,
+                    "country": data.country,
+                    "remote_type": data.remote_type,
+                    "description": (data.description or "")[:4000],
+                    "source_url": str(data.source_url),
+                },
+            }
+        else:
+            row.location = data.location
+            row.country = data.country
+            row.remote_type = data.remote_type
+            row.description = data.description
         row.job_type = data.job_type
         row.language = data.language
-        row.description = data.description
         row.source_url = str(data.source_url)
         incoming_application = str(data.application_url or "")
         if incoming_application or not (row.metadata_json or {}).get("official_posting_match"):
@@ -1082,7 +1106,11 @@ class PersistentOrchestrator:
             row.company_url = incoming_company_url
         row.posted_at = _utc_naive(data.posted_at)
         row.industry = data.industry
-        row.metadata_json = {**(row.metadata_json or {}), **data.metadata, "sources_seen": previous_sources}
+        incoming_metadata = dict(data.metadata)
+        if official_in_place:
+            for key in ("location_restrictions", "eligibility_hint", "timezone_restrictions"):
+                incoming_metadata.pop(key, None)
+        row.metadata_json = {**(row.metadata_json or {}), **incoming_metadata, "sources_seen": previous_sources}
         posting_email = str(data.metadata.get("recruiting_email") or "").casefold().strip()
         if "@" in posting_email and data.metadata.get("recruiting_email_evidence_url"):
             key = company_key(data.company)

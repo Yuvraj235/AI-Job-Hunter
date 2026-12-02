@@ -259,3 +259,31 @@ async def test_packet_is_withdrawn_when_gates_later_fail(env):
     assert good.eligibility_status == "INELIGIBLE"
     assert packet.status == "DISMISSED"
     assert "Withdrawn automatically" in packet.next_action
+
+
+@pytest.mark.asyncio
+async def test_rescan_never_overwrites_official_posting_data_or_revives_user_dismissals(env):
+    session = env
+    await orchestrator.run_scan(session, ScanRequest(sources=["jobicy"]))
+    good = session.query(Job).filter_by(title="LLM Engineer").one()
+    # Simulate an official posting that is US-only, linked by the company-first lookup.
+    good.metadata_json = {**good.metadata_json, "aggregator_listing": {"location": "Remote, India"}}
+    good.location = "Remote - US"
+    good.description = "Build RAG systems with LangChain. You must be authorized to work in the United States."
+    session.commit()
+    await orchestrator.run_scan(session, ScanRequest(sources=["jobicy"]))
+    session.refresh(good)
+    assert good.location == "Remote - US"  # the aggregator copy did not overwrite it
+    assert good.eligibility_status == "INELIGIBLE"
+    assert good.metadata_json["aggregator_listing"]["location"] == "Remote, India"
+    packet = session.query(Application).filter_by(job_id=good.id, channel="official_application_url").one()
+    assert packet.status == "DISMISSED"
+
+    # A packet the user dismissed is never revived automatically.
+    good.location, good.description = "Remote, India", "Remote role open to candidates in India. Python, LangChain, RAG."
+    packet.result = {**packet.result, "withdrawn_by_system": False}
+    session.commit()
+    await orchestrator.PersistentOrchestrator(session).process_job(good, orchestrator.uuid4())
+    session.refresh(packet)
+    assert packet.status == "DISMISSED"
+    assert good.status == "dismissed_by_user"
