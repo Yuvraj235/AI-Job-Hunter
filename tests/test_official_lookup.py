@@ -100,6 +100,7 @@ async def test_workable_lookup_reads_region_state_and_checks_account_name(monkey
                 "city": "Bengaluru",
                 "country": "India",
                 "telecommuting": True,
+                "shortcode": "704AC18A49",
                 "url": "https://apply.workable.com/j/704AC18A49",
                 "application_url": "https://apply.workable.com/j/704AC18A49/apply",
                 "description": "<p>Automate workflows with LLMs.</p>",
@@ -115,6 +116,7 @@ async def test_workable_lookup_reads_region_state_and_checks_account_name(monkey
     assert found["application_url"].endswith("/apply")
     assert found["location"] == "Bengaluru, Karnataka, India"
     assert found["workplace"] == "remote"
+    assert found["content"] == "Automate workflows with LLMs."
 
     account["name"] = "Some Other Company"
     assert await ats.find_official_posting("Pavago", "AI Engineer / AI Automation Specialist") is None
@@ -168,16 +170,31 @@ async def test_same_title_in_several_places_prefers_the_single_india_posting(mon
 
 @pytest.mark.asyncio
 async def test_known_boards_are_checked_first_and_cached(monkeypatch):
-    board = {"name": "Acme", "jobs": [{"title": "LLM Engineer", "url": "https://apply.workable.com/j/ABCDE12345"}]}
+    board = {"name": "Acme", "jobs": [{"title": "LLM Engineer", "shortcode": "ABCDE12345",
+                                       "url": "https://apply.workable.com/j/ABCDE12345",
+                                       "description": "<p>Build LLM agents.</p>"}]}
     calls = fake_boards(monkeypatch, {WK.format("acme-careers"): board})
     cache: dict = {}
     found = await ats.find_official_posting(
         "Acme", "LLM Engineer", known_boards=[("workable", "acme-careers")], cache=cache
     )
     assert found["slug"] == "acme-careers" and found["board_source"] == "known"
-    assert calls == [WK.format("acme-careers")]  # no name guessing needed
+    assert found["content"] == "Build LLM agents."
+    # One list call, one description call; no name guessing needed.
+    assert calls == [WK.format("acme-careers")] * 2
     await ats.find_official_posting("Acme", "LLM Engineer", known_boards=[("workable", "acme-careers")], cache=cache)
-    assert calls == [WK.format("acme-careers")]  # served from the scan cache
+    assert calls == [WK.format("acme-careers")] * 2  # served from the scan cache
+
+    # A match whose description cannot be fetched is reported as retryable, not as found.
+    async def list_only(client, url, *, params=None, text=False):
+        return (200, board) if not params else (503, None)
+
+    monkeypatch.setattr(ats, "_status_of", list_only)
+    report: dict = {}
+    assert await ats.find_official_posting(
+        "Acme", "LLM Engineer", known_boards=[("workable", "acme-careers")], report=report
+    ) is None
+    assert report["transient_failures"] == 1
     # Unsupported providers and malformed slugs in the known list are ignored.
     assert await ats.find_official_posting(
         "Nobody", "LLM Engineer", known_boards=[("recruitee", "x"), ("workable", "bad/slug")]
@@ -334,3 +351,56 @@ async def test_vacancy_check_keeps_the_human_posting_url(env, monkeypatch):  # n
     job.official_vacancy_url = "https://api.smartrecruiters.com/v1/companies/winbold/postings/1"
     await orch._verify_official_vacancy(job)
     assert job.official_vacancy_url == page + "?oga=true"
+
+
+@pytest.mark.asyncio
+async def test_recheck_keeps_verified_link_unless_the_board_confirms_it_is_gone(env, monkeypatch):  # noqa: F811
+    session = env
+    url = "https://apply.workable.com/j/704AC18A49/apply"
+    job = Job(fingerprint="f4", source="himalayas", source_job_id="4", title="AI Engineer",
+              company="Pavago", description="", source_url="https://himalayas.app/p", application_url=url,
+              metadata_json={"official_posting_lookup": {"provider": "workable", "slug": "pavago"}})
+    session.add(job)
+    session.commit()
+    orch = orchestrator.PersistentOrchestrator(session)
+    monkeypatch.setattr(orch, "process_job", AsyncMock())
+
+    async def unreachable(company, title, *, known_boards=None, cache=None, report=None):
+        report.update({"boards_checked": 1, "transient_failures": 1})
+        return None
+
+    monkeypatch.setattr(orchestrator, "find_official_posting", unreachable)
+    await orch.recheck_job(job)
+    assert job.application_url == url  # board unreadable: verified link kept
+
+    async def gone(company, title, *, known_boards=None, cache=None, report=None):
+        report.update({"boards_checked": 6})
+        return None
+
+    monkeypatch.setattr(orchestrator, "find_official_posting", gone)
+    await orch.recheck_job(job)
+    assert job.application_url == ""  # confirmed absent from the employer's board
+    assert job.metadata_json["official_posting_lookup"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_large_boards_are_kept_for_lookups_but_not_scanned(env, monkeypatch):  # noqa: F811
+    session = env
+    job = Job(fingerprint="f5", source="himalayas", source_job_id="5", title="AI Engineer",
+              company="Pavago", description="", source_url="https://himalayas.app/q")
+    session.add(job)
+    session.commit()
+
+    async def found(company, title, *, known_boards=None, cache=None, report=None):
+        return {"provider": "workable", "slug": "pavago", "posting_url": "https://apply.workable.com/j/X1",
+                "application_url": "https://apply.workable.com/j/X1/apply", "title": title,
+                "location": "India", "content": "Build agents.", "workplace": "remote",
+                "match": "exact", "board_source": "company_name", "board_size": 2616, "evidence": "e"}
+
+    monkeypatch.setattr(orchestrator, "find_official_posting", found)
+    orch = orchestrator.PersistentOrchestrator(session)
+    assert await orch._find_official_posting(job) is True
+    board = session.query(AtsBoard).filter_by(provider="workable", slug="pavago").one()
+    assert board.status == "lookup_only" and board.last_job_count == 2616
+    assert "workable" not in orch.discovered_boards()  # not scanned daily
+    assert orch._known_boards(job) == [("workable", "pavago")]  # still checked first in lookups

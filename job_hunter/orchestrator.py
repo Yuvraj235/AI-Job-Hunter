@@ -86,6 +86,8 @@ logger = logging.getLogger("job_hunter.orchestrator")
 AGENT_RETRY_LIMIT = 3
 APPLICATION_CHANNELS = ("official_application_url", "local_email_draft", "speculative_email")
 ATS_PROVIDERS = {"greenhouse", "lever", "ashby", "smartrecruiters", "workable", "personio"}
+# Boards this large (e.g. staffing agencies) are used for lookups only, never scanned daily.
+LARGE_BOARD_POSTINGS = 500
 
 
 def _is_api_url(url: str) -> bool:
@@ -198,6 +200,7 @@ class PersistentOrchestrator:
         self._research_cache: dict[str, dict[str, Any]] = {}
         self.speculative_remaining = SPECULATIVE_DRAFTS_PER_SCAN
         self.official_lookups_remaining = max(0, self.settings.official_lookup_budget)
+        self.last_lookup_outcome = ""
         self._board_cache: dict[tuple[str, str], Any] = {}
 
     # ------------------------------------------------------------------ agents
@@ -413,7 +416,10 @@ class PersistentOrchestrator:
         await asyncio.gather(*(research(job) for job in unique.values()))
 
     # ---------------------------------------------------------------- ATS
-    def _register_board(self, provider: str, slug: str, company: str, company_url: str = "", evidence_url: str = "") -> None:
+    def _register_board(
+        self, provider: str, slug: str, company: str, company_url: str = "", evidence_url: str = "",
+        *, job_count: int = 0,
+    ) -> None:
         if provider not in ATS_PROVIDERS or not slug:
             return
         board = self.session.scalar(select(AtsBoard).where(AtsBoard.provider == provider, AtsBoard.slug == slug))
@@ -429,6 +435,11 @@ class PersistentOrchestrator:
             self.session.add(board)
         elif company_url and not board.company_url:
             board.company_url = company_url
+        if job_count:
+            board.last_job_count = job_count
+            board.last_checked_at = datetime.now(UTC).replace(tzinfo=None)
+            if job_count > LARGE_BOARD_POSTINGS and board.status in {None, "", "active"}:
+                board.status = "lookup_only"
 
     def discovered_boards(self) -> dict[str, list[dict[str, str]]]:
         boards: dict[str, list[dict[str, str]]] = {}
@@ -483,7 +494,9 @@ class PersistentOrchestrator:
     def _known_boards(self, job: Job) -> list[tuple[str, str]]:
         """ATS boards already tied to this company (from its website or an earlier match)."""
         rows = self.session.scalars(
-            select(AtsBoard).where(AtsBoard.company_key == company_key(job.company), AtsBoard.status == "active")
+            select(AtsBoard).where(
+                AtsBoard.company_key == company_key(job.company), AtsBoard.status.in_(["active", "lookup_only"])
+            )
         ).all()
         return [(row.provider, row.slug) for row in rows]
 
@@ -507,10 +520,12 @@ class PersistentOrchestrator:
         aggregator copy is kept in metadata) so eligibility is re-judged on official data.
         A miss is not retried for ``OFFICIAL_LOOKUP_RETRY_DAYS`` unless forced (recheck).
         """
+        self.last_lookup_outcome = "skipped"
         if not force and self._recently_not_found(job):
             return False
         if self.official_lookups_remaining <= 0:
             return False
+        self.last_lookup_outcome = "incomplete"
         self.official_lookups_remaining -= 1
         known = self._known_boards(job)
         report: dict[str, Any] = {}
@@ -527,6 +542,7 @@ class PersistentOrchestrator:
                         job.company, report["transient_failures"])
             return False
         if not found:
+            self.last_lookup_outcome = "not_found"
             job.metadata_json = {
                 **(job.metadata_json or {}),
                 "official_posting_lookup": "not_found",
@@ -569,7 +585,11 @@ class PersistentOrchestrator:
             job.remote_type = "hybrid"
         elif workplace in {"onsite", "on-site"}:
             job.remote_type = "onsite"
-        self._register_board(found["provider"], found["slug"], job.company, job.company_url or "", found["posting_url"])
+        self._register_board(
+            found["provider"], found["slug"], job.company, job.company_url or "", found["posting_url"],
+            job_count=int(found.get("board_size") or 0),
+        )
+        self.last_lookup_outcome = "found"
         self.session.commit()
         return True
 
@@ -820,13 +840,18 @@ class PersistentOrchestrator:
         """Re-verify one job against the employer's own posting, then re-run the pipeline."""
         metadata = dict(job.metadata_json or {})
         lookup = metadata.get("official_posting_lookup")
+        previous_url = ""
         if force_official_lookup and isinstance(lookup, dict):
             # The URL came from a company-first lookup: fetch the employer's posting again so its
             # current location and text (not an aggregator copy) are judged.
-            job.application_url = ""
+            previous_url, job.application_url = job.application_url, ""
         if force_official_lookup and not job.application_url:
             self.official_lookups_remaining = max(self.official_lookups_remaining, 1)
             await self._find_official_posting(job, force=True)
+            if previous_url and not job.application_url and self.last_lookup_outcome != "not_found":
+                # The board could not be read this time: keep the link verified earlier. Only a
+                # confirmed absence from the employer's board removes it.
+                job.application_url = previous_url
         await self.process_job(job, uuid4())
         return job
 

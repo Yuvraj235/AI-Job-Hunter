@@ -477,8 +477,9 @@ async def _load_board(client: _AtsClient, provider: str, slug: str, title: str) 
             )
         return {"endpoint": endpoint, "board_name": next(iter(names)) if len(names) == 1 else "", "postings": postings}
     if provider == "workable":
+        # The list without descriptions is small; descriptions are fetched only after a match.
         endpoint = f"https://www.workable.com/api/accounts/{slug}"
-        code, payload = await _status_of(client, endpoint, params={"details": "true"})
+        code, payload = await _status_of(client, endpoint)
         if code != 200 or not isinstance(payload, dict):
             return _unavailable(code)
         postings = []
@@ -487,8 +488,8 @@ async def _load_board(client: _AtsClient, provider: str, slug: str, title: str) 
                 continue
             postings.append(
                 _posting(row.get("title"), row.get("url") or row.get("shortlink"), row.get("application_url"),
-                         workable_location(row), strip_html(row.get("description")),
-                         "remote" if row.get("telecommuting") else "")
+                         workable_location(row), "", "remote" if row.get("telecommuting") else "",
+                         row.get("shortcode"))
             )
         return {"endpoint": endpoint, "board_name": str(payload.get("name") or ""), "postings": postings}
     if provider == "personio":
@@ -522,14 +523,47 @@ async def _load_board(client: _AtsClient, provider: str, slug: str, title: str) 
     return None
 
 
-async def _smartrecruiters_details(client: _AtsClient, slug: str, posting: dict[str, str]) -> dict[str, str]:
+DETAILS_TIMEOUT_SECONDS = 60.0
+
+
+async def _workable_descriptions(client: _AtsClient, slug: str) -> dict[str, str] | None:
+    """Shortcode -> description for one Workable account (the widget API has no per-job call)."""
+    from job_hunter.sources.base import strip_html
+
+    endpoint = f"https://www.workable.com/api/accounts/{slug}"
+    code, payload = await _status_of(client, endpoint, params={"details": "true"})
+    if code != 200 or not isinstance(payload, dict):
+        return None
+    return {
+        str(row.get("shortcode")).upper(): strip_html(row.get("description"))[:20000]
+        for row in payload.get("jobs", [])
+        if isinstance(row, dict) and row.get("shortcode")
+    }
+
+
+async def _workable_details(
+    client: _AtsClient, slug: str, posting: dict[str, str], cache: BoardCache
+) -> dict[str, str] | None:
+    if not posting["ref"]:
+        return None
+    key = ("workable_descriptions", slug)
+    if key not in cache:
+        cache[key] = await _workable_descriptions(client, slug)
+    descriptions = cache[key]
+    text = (descriptions or {}).get(posting["ref"].upper())
+    return {**posting, "content": text} if text else None
+
+
+async def _smartrecruiters_details(
+    client: _AtsClient, slug: str, posting: dict[str, str], cache: BoardCache
+) -> dict[str, str] | None:
     """Fill in a SmartRecruiters match from the posting endpoint (text, URLs, location)."""
     from job_hunter.sources.base import strip_html
 
     endpoint = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting['ref']}"
     code, payload = await _status_of(client, endpoint)
     if code != 200 or not isinstance(payload, dict):
-        return posting
+        return None
     sections = ((payload.get("jobAd") or {}).get("sections") or {})
     text = "\n\n".join(
         strip_html(section.get("text")) for section in sections.values() if isinstance(section, dict)
@@ -556,6 +590,9 @@ async def _load_board_bounded(client: _AtsClient, provider: str, slug: str, titl
         return TRANSIENT_BOARD
 
 
+DETAIL_FETCHERS = {"smartrecruiters": _smartrecruiters_details, "workable": _workable_details}
+
+
 def _choose(postings: list[dict[str, str]], title: str) -> tuple[dict[str, str], str] | None:
     wanted, relaxed = _normalize_title(title), _relaxed_title(title)
     exact = [row for row in postings if row["posting_url"] and _normalize_title(row["title"]) == wanted]
@@ -579,7 +616,7 @@ async def find_official_posting(
     known_boards: list[tuple[str, str]] | None = None,
     cache: BoardCache | None = None,
     report: dict[str, Any] | None = None,
-) -> dict[str, str] | None:
+) -> dict[str, Any] | None:
     """Look for the same vacancy on the employer's own public ATS board.
 
     Boards already known for this company are checked first, then boards named after the
@@ -627,8 +664,20 @@ async def find_official_posting(
             board_name = board.get("board_name") or ""
             if board_name and not same_employer(company, board_name):
                 continue
-            if provider == "smartrecruiters":
-                posting = await _smartrecruiters_details(client, slug, posting)
+            if provider in DETAIL_FETCHERS:
+                # The employer's own text is required: without it the listing would be judged on a
+                # mix of official location and aggregator text. A failure here is retryable.
+                try:
+                    detailed = await asyncio.wait_for(
+                        DETAIL_FETCHERS[provider](client, slug, posting, cache), DETAILS_TIMEOUT_SECONDS
+                    )
+                except TimeoutError:
+                    detailed = None
+                if detailed is None:
+                    if report is not None:
+                        report["transient_failures"] = report.get("transient_failures", 0) + 1
+                    return None
+                posting = detailed
             named = f" (board employer: {board_name})" if board_name else ""
             return {
                 "provider": provider,
@@ -641,6 +690,7 @@ async def find_official_posting(
                 "workplace": posting["workplace"],
                 "match": match,
                 "board_source": "known" if (provider, slug) in known else "company_name",
+                "board_size": len(board["postings"]),
                 "evidence": f"{provider} board '{slug}' lists '{posting['title']}' "
                 f"({match} title match{named}; {board['endpoint']}).",
                 "checked_at": datetime.now(UTC).isoformat(),
