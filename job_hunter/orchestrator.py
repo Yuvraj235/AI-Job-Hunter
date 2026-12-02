@@ -776,8 +776,10 @@ class PersistentOrchestrator:
         existing = self.session.scalar(
             select(Application).where(Application.job_id == job.id, Application.channel == "official_application_url")
         )
-        if existing is not None and existing.status not in {"DRAFT_READY", "prepared", "FAILED"}:
+        if existing is not None and existing.status not in {"DRAFT_READY", "prepared", "FAILED", "DISMISSED"}:
             job.status = "application_ready"
+            if existing.status in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
+                self._set_pipeline(job, PipelineStatus.AWAITING_APPROVAL, "Packet still awaiting approval.", run_id)
             return  # Never overwrite a packet that is awaiting approval or already acted on.
         self._set_pipeline(job, PipelineStatus.PREPARATION_PENDING, "All preparation gates passed.", run_id)
         tailor = await self.run_agent(
@@ -863,7 +865,7 @@ class PersistentOrchestrator:
             )},
             "submission_attempted": False,
         }
-        if existing.status in {"DRAFT_READY", "prepared"}:
+        if existing.status in {"DRAFT_READY", "prepared", "DISMISSED"}:
             existing.status = ApplicationStatus.AWAITING_APPROVAL.value
             record_transition(
                 self.session, entity_type="application", entity_id=existing.id, from_status="DRAFT_READY",

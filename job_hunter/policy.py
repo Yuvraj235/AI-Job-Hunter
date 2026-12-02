@@ -162,7 +162,8 @@ def india_region_restriction(text: str, candidate_location: str) -> str:
     match = re.search(r"\bindia\b\s*(?:[-–:(]|only in|in the states? of)\s*([^.\n]{5,200})", text or "", re.I)
     if not match:
         return ""
-    regions = [region for region in INDIA_REGIONS if region in match.group(1).casefold()]
+    scope = match.group(1).casefold()
+    regions = [region for region in INDIA_REGIONS if re.search(rf"(?<!new ){re.escape(region)}", scope)]
     if len(regions) < 1:
         return ""
     candidate = candidate_location.casefold()
