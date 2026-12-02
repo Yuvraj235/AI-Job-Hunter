@@ -73,6 +73,26 @@ def test_reviewed_gmail_draft_attaches_private_resume_and_is_audited(
             )
             return "gmail-draft-abc"
 
+        def get_draft_message(self, draft_id):
+            assert draft_id == "gmail-draft-abc"
+            return {
+                "recipients": ["jobs@example.com"],
+                "cc": [],
+                "bcc": [],
+                "to_header": ["jobs@example.com"],
+                "cc_headers": [],
+                "bcc_headers": [],
+                "subject": "Role-specific introduction",
+                "body": "Hello recruiting team\n",
+                "attachments": [
+                    {
+                        "filename": "source.pdf",
+                        "sha256": hashlib.sha256(b"%PDF-private-resume").hexdigest(),
+                    }
+                ],
+                "unexpected_mime_parts": [],
+            }
+
     monkeypatch.setattr(api, "get_settings", lambda: settings)
     monkeypatch.setattr(api, "GmailDraftClient", FakeGmailDraftClient)
     with session_factory() as session:
@@ -101,16 +121,22 @@ def test_reviewed_gmail_draft_attaches_private_resume_and_is_audited(
             result={
                 "recipient": "jobs@example.com",
                 "evidence_url": "https://example.com/careers",
-                "human_review": {"decision": "reviewed"},
             },
         )
         session.add(application)
         session.commit()
 
+        review = api.review_application(
+            application.id,
+            api.ApplicationReviewRequest(decision="reviewed"),
+            session,
+        )
+        assert review["human_review"]["content_sha256"]
+
         result = api.create_application_gmail_draft(application.id, session)
 
         session.refresh(application)
-        audit = session.query(AuditEvent).one()
+        audits = session.query(AuditEvent).order_by(AuditEvent.id).all()
         assert result == {
             "id": application.id,
             "gmail_draft_id": "gmail-draft-abc",
@@ -125,13 +151,64 @@ def test_reviewed_gmail_draft_attaches_private_resume_and_is_audited(
             "call_count": 1,
         }
         assert application.result["gmail_draft_id"] == "gmail-draft-abc"
-        assert audit.event_type == "gmail_draft_created"
-        assert audit.details["sent"] is False
+        assert [audit.event_type for audit in audits] == [
+            "application_packet_reviewed",
+            "gmail_draft_created",
+        ]
+        assert audits[-1].details["sent"] is False
 
         repeated_result = api.create_application_gmail_draft(application.id, session)
         assert repeated_result["created"] is False
         assert observed["call_count"] == 1
-        assert session.query(AuditEvent).count() == 1
+        assert session.query(AuditEvent).count() == 2
+    engine.dispose()
+
+
+def test_gmail_draft_review_is_invalidated_when_attachment_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    engine, session_factory = _session_factory()
+    resume_dir = tmp_path / "resumes"
+    resume_dir.mkdir()
+    resume_path = resume_dir / "source.pdf"
+    resume_path.write_bytes(b"reviewed resume")
+    settings = Settings(_env_file=None, private_data_dir=tmp_path)
+    calls = []
+
+    class FakeGmailDraftClient:
+        def __init__(self, _settings):
+            pass
+
+        def create_draft(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "should-not-be-created"
+
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(api, "GmailDraftClient", FakeGmailDraftClient)
+    with session_factory() as session:
+        job = Job(fingerprint="gmail-changed-resume", source="hackernews", title="AI Engineer", company="Example AI")
+        session.add(job)
+        session.flush()
+        session.add(CandidateProfile(id=1, full_name="Candidate", resume_hash="h", resume_path="resumes/source.pdf"))
+        application = Application(
+            job_id=job.id,
+            channel="local_email_draft",
+            status="draft_only",
+            subject="Intro",
+            body="Hello",
+            recipient="jobs@example.com",
+            result={"evidence_url": "https://example.com/careers"},
+        )
+        session.add(application)
+        session.commit()
+        api.review_application(application.id, api.ApplicationReviewRequest(decision="reviewed"), session)
+        resume_path.write_bytes(b"changed after review")
+
+        with pytest.raises(HTTPException) as error:
+            api.create_application_gmail_draft(application.id, session)
+
+        assert error.value.status_code == 409
+        assert calls == []
     engine.dispose()
 
 

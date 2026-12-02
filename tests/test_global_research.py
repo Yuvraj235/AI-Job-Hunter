@@ -28,7 +28,7 @@ class FakeSource:
 @pytest.mark.asyncio
 async def test_scan_cap_is_shared_across_sources(monkeypatch):
     sources = [FakeSource("startupjobs", 5), FakeSource("remotive", 5), FakeSource("arbeitnow", 5)]
-    monkeypatch.setattr(global_research, "configured_sources", lambda _names: sources)
+    monkeypatch.setattr(global_research, "configured_sources", lambda _names, **_kwargs: sources)
     monkeypatch.setattr(
         global_research,
         "get_settings",

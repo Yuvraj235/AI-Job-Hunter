@@ -4,6 +4,7 @@ import ipaddress
 import json
 import re
 import socket
+from datetime import UTC, datetime
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
@@ -12,14 +13,103 @@ from bs4 import BeautifulSoup
 
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
+from job_hunter.forms import EXPLICIT_JOB_ENQUIRY, forms_in_html
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
 from job_hunter.sources.api_sources import USER_AGENT
+from job_hunter.sources.ats import detect_ats
+from job_hunter.taxonomy import detect_tech
 
 GENERIC_EMAIL_PREFIXES = ("hr", "jobs", "careers", "talent", "recruiting", "people")
+RECRUITMENT_EMAIL_PREFIXES = {
+    "hr",
+    "jobs",
+    "job",
+    "careers",
+    "career",
+    "talent",
+    "recruiting",
+    "recruitment",
+    "recruiter",
+    "hiring",
+    "people",
+    "apply",
+    "applications",
+    "joinus",
+    "join",
+    "work",
+    "workwithus",
+}
+EXCLUDED_EMAIL_PREFIXES = {
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "privacy",
+    "legal",
+    "security",
+    "abuse",
+    "press",
+    "media",
+    "sales",
+    "billing",
+    "invoice",
+    "invoices",
+    "dpo",
+    "gdpr",
+    "compliance",
+    "accounts",
+    "marketing",
+    "partners",
+    "partnerships",
+}
+PERSON_ROLE_RE = re.compile(
+    r"\b(?:recruit(?:er|ing|ment)|talent|people (?:ops|operations|partner)|human resources|"
+    r"founder|co-?founder|ceo|cto|chief technology officer|vp(?: of)? engineering|"
+    r"head of (?:engineering|ai|ml|machine learning|talent|people))\b",
+    re.I,
+)
+SPECULATIVE_POSITIVE_RE = re.compile(
+    r"\b(?:don'?t see (?:a|the|an) (?:role|position|job|opening)[^.]{0,80}|"
+    r"send (?:us )?your (?:cv|resume|r[ée]sum[ée])|open application|general application|"
+    r"speculative application|always (?:looking|keen|happy) (?:for|to (?:hear|meet))|"
+    r"talent (?:pool|community|network)|apply (?:anyway|in general)|even if there(?:'s| is) no)\b",
+    re.I,
+)
+SPECULATIVE_NEGATIVE_RE = re.compile(
+    r"\b(?:do not|don'?t|we no longer) accept (?:any )?(?:unsolicited|speculative) "
+    r"(?:applications?|cvs?|resumes?)(?![^.]{0,60}\b(?:agenc|recruit(?:er|ment) firm|third[- ]part))",
+    re.I,
+)
+REMOTE_POLICY_RE = re.compile(
+    r"\b(?:remote[- ]first|fully remote|remote team|distributed team|work remotely|"
+    r"hybrid|in[- ]office|office in|offices in|headquartered in|based in)\b",
+    re.I,
+)
+MULTI_PART_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "co.in", "org.in", "co.jp", "co.kr",
+    "com.sg", "com.br", "co.nz", "com.cn", "com.tw", "co.za", "com.mx", "com.tr",
+}
+EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)
 MAX_PAGE_BYTES = 1_000_000
 MAX_ROBOTS_BYTES = 256_000
-MAX_EXTRA_PAGES = 3
-COMPANY_RESEARCH_VERSION = 2
+MAX_EXTRA_PAGES = 5
+MAX_REDIRECTS = 3
+COMPANY_RESEARCH_VERSION = 4
+CAREERS_PATH_SEGMENTS = {
+    "career",
+    "careers",
+    "job",
+    "jobs",
+    "open-positions",
+    "open-roles",
+    "work-with-us",
+}
+
+
+def base_domain(host: str) -> str:
+    labels = host.casefold().strip(".").split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in MULTI_PART_TLDS:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
 PAGE_PRIORITY = {
     "career": 0,
     "careers": 0,
@@ -169,6 +259,13 @@ def _internal_research_links(soup: BeautifulSoup, page_url: str, host: str) -> l
     return [url for _, url in candidates[:MAX_EXTRA_PAGES]]
 
 
+def _is_careers_evidence_page(page_url: str, task_type: str) -> bool:
+    if task_type == "eligibility_followup_research":
+        return True
+    segments = {segment.casefold() for segment in urlparse(page_url).path.split("/") if segment}
+    return bool(segments & CAREERS_PATH_SEGMENTS)
+
+
 def _iter_jsonld(value):
     if isinstance(value, list):
         for item in value:
@@ -209,6 +306,17 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
         "open_positions": [],
         "careers_links": [],
         "contacts": [],
+        "contact_forms": [],
+        "ats_links": [],
+        "tech_mentions": [],
+        "speculative_positive": [],
+        "speculative_negative": [],
+        "remote_policy_evidence": [],
+        "people": [],
+        "headquarters": "",
+        "is_product_page": bool(
+            re.search(r"/(?:products?|platform|solutions?|services|features)(?:/|$)", urlparse(page_url).path, re.I)
+        ),
     }
     for sentence in sentences:
         shortened = sentence[:600]
@@ -279,13 +387,25 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
                 {"url": destination, "label": label[:200], "source_url": page_url}
             )
 
-    for match in re.findall(r"mailto:([^\"? >]+)", page_html, flags=re.I):
-        email = match.split("?", 1)[0].strip().casefold()
-        prefix = email.split("@", 1)[0].split("+", 1)[0]
-        if "@" in email and prefix in GENERIC_EMAIL_PREFIXES:
-            facts["contacts"].append(
-                {"email": email, "evidence_url": page_url, "source_type": "generic_company_contact"}
+    facts["contacts"] = _page_contacts(page_html, " ".join(sentences), page_url, host)
+    facts["contact_forms"] = forms_in_html(page_html, page_url)
+    facts["ats_links"] = []
+    for link in soup.find_all("a", href=True):
+        destination = urljoin(page_url, str(link.get("href")))
+        ats = detect_ats(destination)
+        if ats:
+            facts["ats_links"].append(
+                {"provider": ats[0], "slug": ats[1], "url": destination, "evidence_url": page_url}
             )
+    facts["tech_mentions"] = sorted(detect_tech(text))
+    for sentence in sentences:
+        shortened = sentence[:400]
+        if SPECULATIVE_POSITIVE_RE.search(sentence) or EXPLICIT_JOB_ENQUIRY.search(sentence):
+            facts["speculative_positive"].append(shortened)
+        if SPECULATIVE_NEGATIVE_RE.search(sentence):
+            facts["speculative_negative"].append(shortened)
+        if REMOTE_POLICY_RE.search(sentence) and len(sentence) < 400:
+            facts["remote_policy_evidence"].append(shortened)
 
     for item in _jsonld_objects(soup):
         item_type = item.get("@type", [])
@@ -298,6 +418,39 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
                     "evidence_url": page_url,
                 }
             )
+        if "Person" in types and item.get("name") and PERSON_ROLE_RE.search(str(item.get("jobTitle") or "")):
+            facts["people"].append(
+                {
+                    "name": str(item["name"])[:200],
+                    "role": str(item.get("jobTitle"))[:200],
+                    "email": str(item.get("email") or "").removeprefix("mailto:")[:320],
+                    "evidence_url": page_url,
+                    "source": "structured_data",
+                }
+            )
+        if "Organization" in types:
+            for founder in item.get("founder") or item.get("founders") or []:
+                if isinstance(founder, dict) and founder.get("name"):
+                    facts["people"].append(
+                        {
+                            "name": str(founder["name"])[:200],
+                            "role": "Founder",
+                            "email": "",
+                            "evidence_url": page_url,
+                            "source": "structured_data",
+                        }
+                    )
+            address = item.get("address")
+            if isinstance(address, list):
+                address = address[0] if address else {}
+            if isinstance(address, dict):
+                place = ", ".join(
+                    str(address.get(key))
+                    for key in ("addressLocality", "addressRegion", "addressCountry")
+                    if address.get(key) and isinstance(address.get(key), str)
+                )
+                if place:
+                    facts["headquarters"] = place[:200]
         if "Organization" in types and item.get("numberOfEmployees"):
             count = item["numberOfEmployees"]
             if isinstance(count, dict):
@@ -311,20 +464,84 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
     return facts
 
 
-async def _fetch_public_html(client: httpx.AsyncClient, url: str) -> tuple[str | None, str]:
-    async with client.stream("GET", url) as response:
-        if response.status_code != 200:
-            return None, f"http_{response.status_code}"
-        if "html" not in response.headers.get("content-type", "").casefold():
-            return None, "not_html"
-        page_bytes = await _read_limited(response, MAX_PAGE_BYTES)
-        if page_bytes is None:
-            return None, "page_too_large"
-        return page_bytes.decode(response.encoding or "utf-8", errors="replace"), ""
+def _page_contacts(page_html: str, page_text: str, page_url: str, host: str) -> list[dict]:
+    """Recruitment emails published on an official page, classified by the contact hierarchy."""
+    site_base = base_domain(host)
+    careers_page = bool(re.search(r"career|jobs?|join|work-with-us|hiring", urlparse(page_url).path, re.I))
+    found: dict[str, dict] = {}
+    candidates = [m.split("?", 1)[0] for m in re.findall(r"mailto:([^\"'? >]+)", page_html, flags=re.I)]
+    candidates += EMAIL_RE.findall(page_text)
+    for raw in candidates:
+        email = raw.strip().strip(".,;:").casefold()
+        if email.count("@") != 1 or email in found:
+            continue
+        local, domain = email.split("@", 1)
+        prefix = local.split("+", 1)[0]
+        if prefix in EXCLUDED_EMAIL_PREFIXES or domain.endswith((".png", ".jpg", ".svg", ".webp")):
+            continue
+        context_match = re.search(rf".{{0,160}}{re.escape(email)}.{{0,80}}", page_text, re.I)
+        context = context_match.group(0) if context_match else ""
+        apply_context = bool(re.search(r"\b(?:cv|resume|apply|application|career|job|hiring|recruit)", context, re.I))
+        domain_matches = base_domain(domain) == site_base
+        if prefix in RECRUITMENT_EMAIL_PREFIXES:
+            channel, rank, confidence = "official_recruitment_email", 1, 0.9 if domain_matches else 0.7
+        elif careers_page and apply_context:
+            channel, rank, confidence = "official_careers_contact", 2, 0.8 if domain_matches else 0.6
+        else:
+            continue
+        found[email] = {
+            "email": email,
+            "evidence_url": page_url,
+            "source_type": "generic_company_contact" if prefix in GENERIC_EMAIL_PREFIXES else "official_company_contact",
+            "channel_type": channel,
+            "rank": rank,
+            "confidence": confidence,
+            "domain_matches_site": domain_matches,
+            "context": context[:240],
+        }
+    return list(found.values())
+
+
+async def _fetch_public_html(
+    client: httpx.AsyncClient, url: str, allowed_base: str | None = None
+) -> tuple[str | None, str]:
+    html, error, _final = await _fetch_public_html_final(client, url, allowed_base)
+    return html, error
+
+
+async def _fetch_public_html_final(
+    client: httpx.AsyncClient, url: str, allowed_base: str | None = None
+) -> tuple[str | None, str, str]:
+    """GET a public HTML page, following at most three redirects inside the same site."""
+    current = url
+    allowed = allowed_base or base_domain(urlparse(url).hostname or "")
+    for _hop in range(MAX_REDIRECTS + 1):
+        async with client.stream("GET", current) as response:
+            if response.status_code in {301, 302, 303, 307, 308}:
+                location = response.headers.get("location", "")
+                if not location:
+                    return None, f"http_{response.status_code}", current
+                target = urljoin(current, location)
+                checked = _safe_official_url(target)
+                if not checked or base_domain(checked[2]) != allowed:
+                    return None, "redirect_off_site", current
+                current = checked[0]
+                continue
+            if response.status_code != 200:
+                return None, f"http_{response.status_code}", current
+            if "html" not in response.headers.get("content-type", "").casefold():
+                return None, "not_html", current
+            page_bytes = await _read_limited(response, MAX_PAGE_BYTES)
+            if page_bytes is None:
+                return None, "page_too_large", current
+            return page_bytes.decode(response.encoding or "utf-8", errors="replace"), "", current
+    return None, "too_many_redirects", current
 
 
 class CompanyWebsiteIntelligenceAgent(AgentService):
     agent_name = "CompanyWebsiteIntelligenceAgent"
+    max_attempts = 2
+    uses_network = True
     description = (
         "Reads a supplied official company page after robots.txt and public-address checks."
     )
@@ -394,13 +611,34 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                         reason="robots.txt disallows access; no page was fetched.",
                     )
 
-                homepage_html, page_error = await _fetch_public_html(client, target_url)
+                homepage_html, page_error, final_url = await _fetch_public_html_final(
+                    client, target_url
+                )
                 if homepage_html is None:
                     return AgentOutcome(
                         status=TaskStatus.NEEDS_RESEARCH,
                         data={"status": page_error, "contacts": []},
-                        reason="Official page could not be fetched as bounded HTML; redirects are not followed.",
+                        reason="Official page could not be fetched as bounded HTML (only same-site redirects are followed).",
                     )
+                final_host = (urlparse(final_url).hostname or host).casefold()
+                if final_host != host:
+                    # A same-site redirect (e.g. apex -> www): honour that host's robots.txt too.
+                    final_robots_url = urljoin(f"{urlparse(final_url).scheme}://{final_host}/", "robots.txt")
+                    async with client.stream("GET", final_robots_url) as final_robots_response:
+                        if final_robots_response.status_code == 200:
+                            body = await _read_limited(final_robots_response, MAX_ROBOTS_BYTES)
+                            parser = RobotFileParser()
+                            parser.set_url(final_robots_url)
+                            parser.parse((body or b"").decode("utf-8", errors="replace").splitlines())
+                            robots, robots_status = parser, 200
+                            if not robots.can_fetch(USER_AGENT, final_url):
+                                return AgentOutcome(
+                                    status=TaskStatus.NEEDS_RESEARCH,
+                                    data={"status": "robots_disallow", "contacts": []},
+                                    reason="robots.txt disallows access; no page was fetched.",
+                                )
+                    host = final_host
+                    target_url = final_url
                 pages.append({"url": target_url, "html": homepage_html})
                 homepage_soup = BeautifulSoup(homepage_html, "html.parser")
                 for candidate_url in _internal_research_links(homepage_soup, target_url, host):
@@ -411,7 +649,9 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                     if robots_status == 200 and not robots.can_fetch(USER_AGENT, page_url):
                         skipped_pages.append({"url": page_url, "reason": "robots_disallow"})
                         continue
-                    page_html, page_error = await _fetch_public_html(client, page_url)
+                    page_html, page_error = await _fetch_public_html(
+                        client, page_url, base_domain(host)
+                    )
                     if page_html is None:
                         skipped_pages.append({"url": page_url, "reason": page_error})
                         continue
@@ -461,8 +701,8 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                         "url": page_url,
                         "claim": claim,
                         "source": "employer_careers_page"
-                        if message.task_type == "eligibility_followup_research"
-                        else "company_website_job_eligibility",
+                        if _is_careers_evidence_page(page_url, message.task_type)
+                        else "company_website",
                     }
                     for claim in facts["india_eligibility_evidence"]
                 )
@@ -553,6 +793,97 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
             ]
             careers_links = [link for facts in page_facts for link in facts["careers_links"]]
             home_facts = page_facts[0]
+            researched_at = datetime.now(UTC).isoformat(timespec="seconds")
+
+            product_claims: list[dict[str, str]] = []
+            for facts in page_facts:
+                if facts["is_product_page"] or facts is home_facts:
+                    if facts["summary"]:
+                        product_claims.append({"url": facts["page_url"], "claim": facts["summary"][:600]})
+            for claim in product_claims:
+                evidence.append({**claim, "source": "company_website_products"})
+
+            contact_forms: list[dict] = []
+            seen_forms: set[str] = set()
+            for facts in page_facts:
+                for form in facts["contact_forms"]:
+                    if form["url"] in seen_forms:
+                        continue
+                    seen_forms.add(form["url"])
+                    contact_forms.append(form)
+                    evidence.append(
+                        {
+                            "url": form["url"],
+                            "claim": f"Official {form['purpose'].replace('_', ' ')} form found "
+                            f"({'appropriate' if form['appropriate_for_recruitment'] else 'not appropriate'} for recruitment"
+                            f"{'; CV upload supported' if form['supports_file_upload'] else ''}"
+                            f"{'; CAPTCHA present' if form['captcha_detected'] else ''}).",
+                            "source": "company_website_contact_form",
+                        }
+                    )
+            ats_boards = list(
+                {
+                    (link["provider"], link["slug"]): link
+                    for facts in page_facts
+                    for link in facts["ats_links"]
+                }.values()
+            )
+            for board in ats_boards:
+                evidence.append(
+                    {
+                        "url": board["evidence_url"],
+                        "claim": f"Official careers page links to the employer's {board['provider']} board ({board['url']}).",
+                        "source": "company_website_ats_link",
+                    }
+                )
+            speculative_positive = [c for facts in page_facts for c in facts["speculative_positive"]]
+            speculative_negative = [c for facts in page_facts for c in facts["speculative_negative"]]
+            if speculative_negative:
+                speculative_status = "not_accepted"
+            elif speculative_positive:
+                speculative_status = "invited"
+            else:
+                speculative_status = "unknown"
+            for claim in speculative_positive[:3] + speculative_negative[:3]:
+                evidence.append(
+                    {"url": careers_url or target_url, "claim": claim, "source": "company_website_speculative"}
+                )
+            people = list(
+                {
+                    (person["name"], person["role"]): person
+                    for facts in page_facts
+                    for person in facts["people"]
+                }.values()
+            )
+            for person in people:
+                if person.get("email") and "@" in person["email"]:
+                    role = person["role"].casefold()
+                    channel = (
+                        "talent_acquisition"
+                        if re.search(r"talent|people|human resources", role)
+                        else "recruiter"
+                        if "recruit" in role
+                        else "founder_cto"
+                    )
+                    contacts_by_email.setdefault(
+                        person["email"].casefold(),
+                        {
+                            "email": person["email"].casefold(),
+                            "name": person["name"],
+                            "role": person["role"],
+                            "evidence_url": person["evidence_url"],
+                            "source_type": "official_company_contact",
+                            "channel_type": channel,
+                            "rank": {"talent_acquisition": 3, "recruiter": 4}.get(channel, 5),
+                            "confidence": 0.8,
+                        },
+                    )
+            tech_mentions = sorted({tech for facts in page_facts for tech in facts["tech_mentions"]})
+            remote_policy = list(dict.fromkeys(c for facts in page_facts for c in facts["remote_policy_evidence"]))[:6]
+            headquarters = next((facts["headquarters"] for facts in page_facts if facts["headquarters"]), "")
+            india_hiring_evidence = [
+                item for facts in page_facts for item in facts["india_eligibility_evidence"]
+            ]
 
             return AgentOutcome(
                 status=TaskStatus.COMPLETED,
@@ -581,9 +912,31 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                     "india_eligibility_evidence": [
                         item for facts in page_facts for item in facts["india_eligibility_evidence"]
                     ],
-                    "contacts": list(contacts_by_email.values()),
+                    "contacts": sorted(
+                        contacts_by_email.values(), key=lambda item: item.get("rank", 99)
+                    ),
                     "pages_researched": [row["url"] for row in pages],
                     "pages_skipped": skipped_pages,
+                    # Phase 2 company intelligence. Unverified facts stay "unknown".
+                    "official_url": target_url,
+                    "researched_at": researched_at,
+                    "about": home_facts["summary"] or "unknown",
+                    "ai_ml_capabilities": technology_evidence[:8] or "unknown",
+                    "tech_stack_mentions": tech_mentions or "unknown",
+                    "tech_stack_note": "Technologies mentioned on the official site; not proof of internal use.",
+                    "headquarters": headquarters or "unknown",
+                    "remote_policy": remote_policy or "unknown",
+                    "hiring_geography": india_hiring_evidence or "unknown",
+                    "india_hiring": "evidence_found" if india_hiring_evidence else "unknown",
+                    "contact_forms": contact_forms,
+                    "ats_boards": ats_boards,
+                    "speculative_status": speculative_status,
+                    "speculative_evidence": (speculative_positive + speculative_negative)[:6],
+                    "people": people,
+                    "careers_email": next(
+                        (c["email"] for c in contacts_by_email.values() if c.get("channel_type") == "official_recruitment_email"),
+                        "unknown",
+                    ),
                 },
                 evidence=evidence,
                 reason=f"Fetched {len(pages)} same-origin public pages after robots.txt and address checks; redirects and protected pages are not followed.",

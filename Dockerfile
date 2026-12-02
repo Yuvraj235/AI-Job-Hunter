@@ -5,6 +5,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 WORKDIR /app
+# DejaVu provides Unicode glyphs for tailored-CV PDFs (en dashes, bullets, ₹ …).
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml requirements.txt ./
 COPY job_hunter ./job_hunter
 COPY alembic.ini ./alembic.ini

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -12,7 +13,7 @@ from typing import Annotated
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -23,23 +24,43 @@ from job_hunter.gmail import GMAIL_COMPOSE_SCOPE, GmailDraftClient, GmailIntegra
 from job_hunter.models import (
     AgentTask,
     Application,
+    Approval,
     AppSetting,
+    AtsBoard,
     AuditEvent,
     CandidateProfile,
     CompanyResearch,
     Contact,
+    ContactForm,
     FollowUp,
     Job,
     JobHistory,
+    SourceRun,
+    StatusTransition,
+    TailoredCV,
 )
-from job_hunter.orchestrator import _job_payload, run_scan
+from job_hunter.orchestrator import PersistentOrchestrator, _job_payload, reevaluate_jobs, run_scan
+from job_hunter.permissions import OutboundAction, PermissionDenied, PermissionGuard, content_sha256
 from job_hunter.resume_import import import_resume
 from job_hunter.schemas import (
+    ELIGIBLE_STATUSES,
     ApplicationReviewRequest,
+    ApprovalRequest,
     JobSummary,
+    PipelineStatusUpdate,
     SafetyControls,
     ScanRequest,
     ScanResponse,
+    normalize_eligibility,
+)
+from job_hunter.sources import NOT_IMPLEMENTED_SOURCES, SOURCE_REGISTRY
+from job_hunter.statuses import (
+    ApplicationStatus,
+    InvalidTransition,
+    PipelineStatus,
+    record_transition,
+    transition_application,
+    transition_job,
 )
 from job_hunter.workbook import export_workbook
 
@@ -50,7 +71,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="YUVRAJ AI JOB HUNTER API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="YUVRAJ AI JOB HUNTER API", version="0.2.0", lifespan=lifespan)
 SessionDep = Annotated[Session, Depends(get_session)]
 
 
@@ -68,9 +89,14 @@ def health(session: SessionDep):
         "contact_form_submit_enabled": settings.contact_form_submit_enabled,
         "follow_up_send_enabled": settings.follow_up_send_enabled,
         "min_application_score": settings.min_application_score,
+        "min_eligibility_confidence": settings.min_eligibility_confidence,
+        "relocation_enabled": settings.relocation_enabled,
+        "english_only": settings.english_only,
+        "outbound_approval_required": settings.outbound_approval_required,
         "emergency_stop": _emergency_stop(session, settings.emergency_stop),
         "linkedin_automation": False,
         "indeed_automation": False,
+        "scheduler": scheduler_status(session),
     }
 
 
@@ -79,80 +105,137 @@ def _emergency_stop(session: Session, fallback: bool = False) -> bool:
     return bool(setting.value.get("enabled", fallback)) if setting else fallback
 
 
-@app.get("/api/v1/stats")
-def stats(session: SessionDep):
-    settings = get_settings()
-    total = session.scalar(select(func.count(Job.id))) or 0
+def _today_cutoff(settings) -> datetime:
     local_midnight = datetime.now(ZoneInfo(settings.timezone)).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    today_cutoff = local_midnight.astimezone(UTC).replace(tzinfo=None)
-    discovered_today = (
-        session.scalar(select(func.count(Job.id)).where(Job.created_at >= today_cutoff)) or 0
+    return local_midnight.astimezone(UTC).replace(tzinfo=None)
+
+
+def _count(session: Session, query) -> int:
+    return int(session.scalar(query) or 0)
+
+
+def scheduler_status(session: Session) -> dict:
+    """Last scan time and whether a weekday 08:00 IST run looks overdue."""
+    settings = get_settings()
+    last = session.scalar(
+        select(AuditEvent.created_at)
+        .where(AuditEvent.event_type == "scan_completed")
+        .order_by(AuditEvent.created_at.desc())
+        .limit(1)
     )
-    eligible = (
-        session.scalar(
-            select(func.count(Job.id)).where(
-                Job.eligibility_status.in_(
-                    [
-                        "CONFIRMED_REMOTE_INDIA",
-                        "CONFIRMED_INTERNATIONAL_CONTRACTOR",
-                        "CONFIRMED_INDIA_EOR",
-                    ]
-                )
-            )
+    tz = ZoneInfo(settings.timezone)
+    now_local = datetime.now(tz)
+    # Most recent weekday 08:00 local time that has already passed.
+    expected = now_local.replace(hour=8, minute=0, second=0, microsecond=0)
+    if expected > now_local:
+        expected -= timedelta(days=1)
+    while expected.weekday() >= 5:
+        expected -= timedelta(days=1)
+    next_run = now_local.replace(hour=8, minute=0, second=0, microsecond=0)
+    if next_run <= now_local:
+        next_run += timedelta(days=1)
+    while next_run.weekday() >= 5:
+        next_run += timedelta(days=1)
+    last_local = (
+        (last if last.tzinfo else last.replace(tzinfo=UTC)).astimezone(tz) if last else None
+    )
+    grace = expected + timedelta(hours=2)
+    overdue = now_local > grace and (last_local is None or last_local < expected)
+    failures = _count(
+        session,
+        select(func.count(AuditEvent.id)).where(
+            AuditEvent.event_type == "scan_failed", AuditEvent.created_at >= _today_cutoff(settings)
+        ),
+    )
+    return {
+        "schedule": "Weekdays 08:00 Asia/Kolkata (n8n; optional launchd fallback)",
+        "last_scan_at": last_local.isoformat() if last_local else None,
+        "expected_last_run": expected.isoformat(),
+        "next_run": next_run.isoformat(),
+        "overdue": overdue,
+        "scan_failures_today": failures,
+        "note": "Runs only while the Mac is awake and Docker/OrbStack is running.",
+    }
+
+
+def source_health_summary(session: Session, runs_per_source: int = 20) -> list[dict]:
+    rows = session.scalars(select(SourceRun).order_by(SourceRun.started_at.desc()).limit(2000)).all()
+    grouped: dict[str, list[SourceRun]] = {}
+    for row in rows:
+        grouped.setdefault(row.source, []).append(row)
+    summary = []
+    for name, items in sorted(grouped.items()):
+        recent = items[:runs_per_source]
+        last_ok = next((item for item in recent if item.ok), None)
+        last_fail = next((item for item in recent if not item.ok), None)
+        family = name.split(":", 1)[0]
+        summary.append(
+            {
+                "source": name,
+                "retrieval_method": recent[0].method or SOURCE_REGISTRY.get(family, {}).get("method", ""),
+                "last_run_at": recent[0].started_at.isoformat() if recent[0].started_at else None,
+                "last_success_at": last_ok.started_at.isoformat() if last_ok else None,
+                "last_failure_at": last_fail.started_at.isoformat() if last_fail else None,
+                "last_error": last_fail.error if last_fail else "",
+                "jobs_discovered": recent[0].discovered,
+                "valid_jobs": recent[0].valid,
+                "filtered_irrelevant": recent[0].filtered_irrelevant,
+                "duplicates": recent[0].duplicates,
+                "selected": recent[0].selected,
+                "rate_limited": recent[0].rate_limited,
+                "reliability": round(sum(1 for item in recent if item.ok) / len(recent), 2),
+                "runs_considered": len(recent),
+            }
         )
-        or 0
+    return summary
+
+
+@app.get("/api/v1/stats")
+def stats(session: SessionDep):
+    settings = get_settings()
+    today = _today_cutoff(settings)
+    total = _count(session, select(func.count(Job.id)))
+    by_eligibility = dict(
+        session.execute(select(Job.eligibility_status, func.count(Job.id)).group_by(Job.eligibility_status)).all()
     )
-    eligible_below_threshold = (
-        session.scalar(
-            select(func.count(Job.id)).where(
-                Job.eligibility_status.in_(
-                    [
-                        "CONFIRMED_REMOTE_INDIA",
-                        "CONFIRMED_INTERNATIONAL_CONTRACTOR",
-                        "CONFIRMED_INDIA_EOR",
-                    ]
-                ),
-                Job.score < settings.min_application_score,
-            )
-        )
-        or 0
+    normalized: dict[str, int] = {}
+    for key, value in by_eligibility.items():
+        normalized[normalize_eligibility(key)] = normalized.get(normalize_eligibility(key), 0) + value
+    eligible = sum(normalized.get(key, 0) for key in ELIGIBLE_STATUSES)
+    eligible_below_threshold = _count(
+        session,
+        select(func.count(Job.id)).where(
+            Job.eligibility_status.in_(sorted(ELIGIBLE_STATUSES)),
+            Job.score < settings.min_application_score,
+        ),
     )
-    rejected = session.scalar(select(func.count(Job.id)).where(Job.status == "rejected")) or 0
-    needs_review = (
-        session.scalar(
-            select(func.count(Job.id)).where(Job.status.in_(["needs_review", "needs_profile"]))
-        )
-        or 0
+    app_status = dict(
+        session.execute(select(Application.status, func.count(Application.id)).group_by(Application.status)).all()
     )
-    ready = session.scalar(select(func.count(Job.id)).where(Job.status == "application_ready")) or 0
-    applications = (
-        session.scalar(select(func.count(Application.id)).where(Application.status == "prepared"))
-        or 0
+    pipeline = dict(
+        session.execute(select(Job.pipeline_status, func.count(Job.id)).group_by(Job.pipeline_status)).all()
     )
-    submitted = (
-        session.scalar(select(func.count(Application.id)).where(Application.status == "submitted"))
-        or 0
-    )
-    replies = (
-        session.scalar(
-            select(func.count(Application.id)).where(Application.status == "reply_received")
-        )
-        or 0
-    )
-    interviews = (
-        session.scalar(select(func.count(Application.id)).where(Application.status == "interview"))
-        or 0
-    )
-    followups = (
-        session.scalar(select(func.count(FollowUp.id)).where(FollowUp.status == "queued")) or 0
-    )
+    email_channels = ["local_email_draft", "speculative_email"]
     tasks = session.execute(
         select(AgentTask.agent_name, AgentTask.status, func.count(AgentTask.id)).group_by(
             AgentTask.agent_name, AgentTask.status
         )
     ).all()
+    failed_recent = session.execute(
+        select(AgentTask.agent_name, func.count(AgentTask.id))
+        .where(AgentTask.status == "failed", AgentTask.created_at >= datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1))
+        .group_by(AgentTask.agent_name)
+    ).all()
+    agent_health = {}
+    for agent, status, count in tasks:
+        row = agent_health.setdefault(agent, {"agent": agent, "total": 0, "failed": 0, "failed_24h": 0})
+        row["total"] += count
+        if status == "failed":
+            row["failed"] += count
+    for agent, count in failed_recent:
+        agent_health.setdefault(agent, {"agent": agent, "total": 0, "failed": 0, "failed_24h": 0})["failed_24h"] = count
     source_rows = session.execute(select(Job.source, func.count(Job.id)).group_by(Job.source)).all()
     recent_scan = session.scalar(
         select(AgentTask)
@@ -164,55 +247,124 @@ def stats(session: SessionDep):
     if recent_scan:
         output = recent_scan.output_payload.get("data", {}) if recent_scan.output_payload else {}
         source_health = output.get("source_health", {})
+    guard = PermissionGuard(settings, session)
+    prepared_today = _count(
+        session,
+        select(func.count(func.distinct(Application.job_id))).where(Application.created_at >= today),
+    )
     return {
         "jobs_discovered": total,
-        "jobs_discovered_today": discovered_today,
-        "international_jobs": session.scalar(
-            select(func.count(Job.id)).where(
-                Job.country != "", Job.eligibility_status.like("CONFIRMED_%")
-            )
-        )
-        or 0,
-        "startups_discovered": session.scalar(
-            select(func.count(func.distinct(func.lower(Job.company)))).where(
-                Job.is_startup.is_(True)
-            )
-        )
-        or 0,
-        "companies_investigated": session.scalar(
-            select(func.count(CompanyResearch.id)).where(CompanyResearch.status == "researched")
-        )
-        or 0,
+        "jobs_discovered_today": _count(session, select(func.count(Job.id)).where(Job.created_at >= today)),
+        "international_jobs": _count(
+            session,
+            select(func.count(Job.id)).where(Job.country != "", Job.eligibility_status.in_(sorted(ELIGIBLE_STATUSES))),
+        ),
+        "startups_discovered": _count(
+            session, select(func.count(func.distinct(func.lower(Job.company)))).where(Job.is_startup.is_(True))
+        ),
+        "companies_investigated": _count(
+            session, select(func.count(CompanyResearch.id)).where(CompanyResearch.status == "researched")
+        ),
         "eligible_opportunities": eligible,
+        "eligible_confirmed": normalized.get("ELIGIBLE_CONFIRMED", 0),
+        "eligible_contractor": normalized.get("ELIGIBLE_CONTRACTOR", 0),
+        "eligible_eor": normalized.get("ELIGIBLE_EOR", 0),
+        "ineligible": normalized.get("INELIGIBLE", 0),
+        "unknown_eligibility": normalized.get("UNKNOWN_REQUIRES_REVIEW", 0),
         "eligible_below_application_threshold": eligible_below_threshold,
         "min_application_score": settings.min_application_score,
-        "rejected_opportunities": rejected,
-        "needs_review": needs_review,
-        "speculative_applications": session.scalar(
-            select(func.count(Application.id)).where(Application.channel == "local_email_draft")
-        )
-        or 0,
-        "direct_hr_emails": session.scalar(
-            select(func.count(Contact.id)).where(Contact.source_type == "generic_company_contact")
-        )
-        or 0,
-        "job_posting_contacts": session.scalar(
-            select(func.count(Contact.id)).where(Contact.source_type == "job_posting_contact")
-        )
-        or 0,
-        "contact_form_submissions": 0,
-        "applications_completed": submitted,
-        "applications_prepared": applications,
-        "application_ready_jobs": ready,
-        "replies_received": replies,
-        "interviews": interviews,
-        "follow_up_queue": followups,
+        "average_match_score": round(float(session.scalar(select(func.avg(Job.score))) or 0), 1),
+        "average_relevant_match_score": round(
+            float(session.scalar(select(func.avg(Job.score)).where(Job.is_relevant.is_(True))) or 0), 1
+        ),
+        "strong_matches": _count(session, select(func.count(Job.id)).where(Job.score >= 75)),
+        "rejected_opportunities": _count(session, select(func.count(Job.id)).where(Job.status == "rejected")),
+        "needs_review": _count(
+            session, select(func.count(Job.id)).where(Job.status.in_(["needs_review", "needs_profile"]))
+        ),
+        "cvs_tailored": _count(session, select(func.count(TailoredCV.id))),
+        "applications_prepared": _count(
+            session,
+            select(func.count(Application.id)).where(
+                Application.channel == "official_application_url",
+                Application.status.in_(["DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "prepared"]),
+            ),
+        ),
+        "applications_awaiting_approval": app_status.get("AWAITING_APPROVAL", 0),
+        "applications_submitted": _count(
+            session,
+            select(func.count(Application.id)).where(
+                Application.channel == "official_application_url", Application.submitted_at.is_not(None)
+            ),
+        ),
+        "emails_drafted": _count(
+            session, select(func.count(Application.id)).where(Application.channel.in_(email_channels))
+        ),
+        "gmail_drafts": _count(session, select(func.count(Application.id)).where(Application.gmail_draft_id != "")),
+        "emails_sent": _count(session, select(func.count(Application.id)).where(Application.sent_at.is_not(None))),
+        "replies_received": _count(
+            session, select(func.count(Application.id)).where(Application.reply_received_at.is_not(None))
+        ),
+        "interviews": pipeline.get("INTERVIEW", 0),
+        "offers": pipeline.get("OFFER", 0),
+        "pipeline_status_counts": pipeline,
+        "application_status_counts": app_status,
+        "speculative_applications": _count(
+            session, select(func.count(Application.id)).where(Application.channel == "speculative_email")
+        ),
+        "direct_hr_emails": _count(
+            session,
+            select(func.count(Contact.id)).where(
+                Contact.channel_type.in_(["official_recruitment_email", "official_careers_contact"])
+            ),
+        ),
+        "job_posting_contacts": _count(
+            session, select(func.count(Contact.id)).where(Contact.source_type == "job_posting_contact")
+        ),
+        "recruitment_contact_forms": _count(
+            session, select(func.count(ContactForm.id)).where(ContactForm.appropriate_for_recruitment.is_(True))
+        ),
+        "ats_boards_known": _count(session, select(func.count(AtsBoard.id))),
+        "contact_form_submissions": _count(
+            session,
+            select(func.count(StatusTransition.id)).where(
+                StatusTransition.entity_type == "application",
+                StatusTransition.to_status == "SUBMITTED",
+                StatusTransition.actor == "contact_form",
+            ),
+        ),
+        "applications_completed": _count(
+            session, select(func.count(Application.id)).where(Application.submitted_at.is_not(None))
+        ),
+        "application_ready_jobs": _count(
+            session, select(func.count(Job.id)).where(Job.status == "application_ready")
+        ),
+        "follow_up_queue": _count(
+            session, select(func.count(FollowUp.id)).where(FollowUp.status.in_(["queued", "draft_only"]))
+        ),
+        "daily_quota": {
+            "limit": settings.effective_daily_application_limit,
+            "prepared_today": prepared_today,
+            "external_actions_today": guard.external_actions_today(),
+        },
+        "failed_workflows": {
+            "scan_failures_today": _count(
+                session,
+                select(func.count(AuditEvent.id)).where(
+                    AuditEvent.event_type == "scan_failed", AuditEvent.created_at >= today
+                ),
+            ),
+            "failed_agent_tasks_24h": sum(count for _, count in failed_recent),
+        },
         "source_counts": dict(source_rows),
         "source_health": source_health,
+        "source_health_history": source_health_summary(session),
+        "agent_health": sorted(agent_health.values(), key=lambda row: row["agent"]),
         "agent_execution_status": [
             {"agent": agent, "status": status, "count": count} for agent, status, count in tasks
         ],
-        "emergency_stop": _emergency_stop(session, get_settings().emergency_stop),
+        "scheduler": scheduler_status(session),
+        "emergency_stop": _emergency_stop(session, settings.emergency_stop),
         "generated_at": datetime.now(UTC).isoformat(),
     }
 
@@ -270,22 +422,49 @@ def list_jobs(
     source: str | None = None,
     country: str | None = None,
     title: str | None = None,
+    company: str | None = None,
+    remote_type: str | None = None,
+    pipeline_status: str | None = None,
+    seniority: str | None = None,
+    max_years_required: int | None = Query(default=None, ge=0, le=30),
+    company_stage: str | None = None,
+    startup_only: bool = False,
+    relevant_only: bool = False,
     company_min_size: int | None = Query(default=None, ge=1),
     company_max_size: int | None = Query(default=None, ge=1),
     min_score: int = Query(default=0, ge=0, le=100),
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=100, ge=1, le=1000),
 ):
     query = select(Job).where(Job.score >= min_score)
     if status:
         query = query.where(Job.status == status)
     if eligibility:
-        query = query.where(Job.eligibility_status == eligibility)
+        if eligibility == "ELIGIBLE_ANY":
+            query = query.where(Job.eligibility_status.in_(sorted(ELIGIBLE_STATUSES)))
+        else:
+            query = query.where(Job.eligibility_status == normalize_eligibility(eligibility))
     if source:
         query = query.where(Job.source == source)
     if country:
-        query = query.where(Job.country.ilike(f"%{country}%"))
+        query = query.where((Job.country.ilike(f"%{country}%")) | (Job.location.ilike(f"%{country}%")))
     if title:
         query = query.where(Job.title.ilike(f"%{title}%"))
+    if company:
+        query = query.where(Job.company.ilike(f"%{company}%"))
+    if remote_type:
+        query = query.where(Job.remote_type.ilike(f"%{remote_type}%"))
+    if pipeline_status:
+        query = query.where(Job.pipeline_status == pipeline_status)
+    if seniority:
+        query = query.where(Job.seniority == seniority)
+    if max_years_required is not None:
+        query = query.where((Job.min_years_required.is_(None)) | (Job.min_years_required <= max_years_required))
+    if company_stage:
+        query = query.where(Job.company_stage.ilike(f"%{company_stage}%"))
+    if startup_only:
+        query = query.where(Job.is_startup.is_(True))
+    if relevant_only:
+        query = query.where(Job.is_relevant.is_(True))
     if company_min_size is not None:
         query = query.where(Job.company_size >= company_min_size)
     if company_max_size is not None:
@@ -320,6 +499,28 @@ def get_job(job_id: int, session: SessionDep):
                 "changed_at": row.changed_at.isoformat(),
             }
             for row in history
+        ],
+        "pipeline_transitions": [
+            {
+                "from_status": row.from_status,
+                "to_status": row.to_status,
+                "reason": row.reason,
+                "actor": row.actor,
+                "created_at": row.created_at.isoformat(),
+            }
+            for row in session.scalars(
+                select(StatusTransition)
+                .where(StatusTransition.entity_type == "job", StatusTransition.entity_id == str(job_id))
+                .order_by(StatusTransition.created_at.desc())
+                .limit(50)
+            ).all()
+        ],
+        "applications": [
+            {"id": row.id, "channel": row.channel, "status": row.status} for row in job.applications
+        ],
+        "tailored_cvs": [
+            {"id": row.id, "version": row.version, "review_status": row.review_status}
+            for row in session.scalars(select(TailoredCV).where(TailoredCV.job_id == job_id)).all()
         ],
     }
 
@@ -411,6 +612,13 @@ def list_applications(session: SessionDep, limit: int = Query(default=200, ge=1,
             "application_url": row.application_url,
             "resume_variant": row.resume_variant,
             "result": row.result,
+            "recipient": row.recipient,
+            "gmail_draft_id": row.gmail_draft_id or (row.result or {}).get("gmail_draft_id", ""),
+            "sent_at": row.sent_at.isoformat() if row.sent_at else None,
+            "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
+            "reply_received_at": row.reply_received_at.isoformat() if row.reply_received_at else None,
+            "next_action": row.next_action,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
         }
         for row in rows
     ]
@@ -419,11 +627,18 @@ def list_applications(session: SessionDep, limit: int = Query(default=200, ge=1,
 @app.get("/api/v1/gmail/status")
 def gmail_status():
     client = GmailDraftClient(get_settings())
+    settings = get_settings()
     return {
         "configured": client.configured,
         "connected": client.connected,
         "scope": GMAIL_COMPOSE_SCOPE,
-        "capability": "create_drafts_only",
+        "scopes_requested": client.scopes,
+        "reply_tracking_enabled": settings.gmail_reply_tracking_enabled,
+        "reply_tracking_ready": client.reply_tracking_ready,
+        "capability": "create_drafts; send only via PermissionGuard (currently "
+        + ("allowed" if PermissionGuard(settings).check(OutboundAction.EMAIL_SEND).allowed else "blocked")
+        + ")",
+        "email_send_enabled": settings.email_send_enabled,
     }
 
 
@@ -504,24 +719,31 @@ def create_application_gmail_draft(application_id: int, session: SessionDep):
     application = session.get(Application, application_id)
     if not application:
         raise HTTPException(status_code=404, detail="Application packet not found.")
-    if application.channel != "local_email_draft" or application.status != "draft_only":
+    if application.channel not in {"local_email_draft", "speculative_email"} or application.status not in {
+        "draft_only",
+        "DRAFT_READY",
+        "AWAITING_APPROVAL",
+        "APPROVED",
+    }:
         raise HTTPException(
             status_code=409,
             detail="Only a local outreach email draft can be copied to Gmail.",
         )
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
     result = dict(application.result or {})
-    if result.get("gmail_draft_id"):
-        return {
-            "id": application.id,
-            "gmail_draft_id": result["gmail_draft_id"],
-            "created": False,
-        }
     if result.get("human_review", {}).get("decision") != "reviewed":
         raise HTTPException(
             status_code=409,
             detail="Review this local draft before creating a Gmail draft.",
         )
-    recipient = str(result.get("recipient") or "").strip()
+    recipient = str(application.recipient or result.get("recipient") or "").strip()
+    content_hash = _application_content_hash(application, session)
+    if result.get("human_review", {}).get("content_sha256") != content_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="The reviewed packet changed; review the current recipient, content and attachment again.",
+        )
     parsed_name, parsed_address = parseaddr(recipient, strict=True) if recipient else ("", "")
     if (
         not recipient
@@ -541,26 +763,42 @@ def create_application_gmail_draft(application_id: int, session: SessionDep):
             status_code=409,
             detail="The saved local draft is missing its subject or body.",
         )
-    profile = session.get(CandidateProfile, 1)
-    if not profile or not profile.resume_path:
-        raise HTTPException(
-            status_code=409, detail="Import the candidate resume before drafting outreach."
-        )
     private_dir = get_settings().private_data_dir.resolve()
-    resume_path = (private_dir / profile.resume_path).resolve()
-    if not resume_path.is_relative_to(private_dir) or not resume_path.is_file():
+    resume_path = _gmail_attachment_for(application, session, private_dir)
+    if resume_path is None:
         raise HTTPException(
-            status_code=409, detail="The private resume file is missing or outside private storage."
+            status_code=409, detail="The approved private resume attachment is missing."
         )
+    gmail = GmailDraftClient(get_settings())
+    if result.get("gmail_draft_id"):
+        try:
+            existing_draft = gmail.get_draft_message(result["gmail_draft_id"])
+        except GmailIntegrationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if not _gmail_draft_matches_application(
+            existing_draft, application, session, private_dir
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The existing Gmail draft differs from the reviewed packet; replace it before continuing.",
+            )
+        return {
+            "id": application.id,
+            "gmail_draft_id": result["gmail_draft_id"],
+            "created": False,
+        }
     try:
-        draft_id = GmailDraftClient(get_settings()).create_draft(
+        draft_id = gmail.create_draft(
             recipient, application.subject, application.body, attachment_path=resume_path
         )
     except GmailIntegrationError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     result["gmail_draft_id"] = draft_id
     result["gmail_draft_created_at"] = datetime.now(UTC).isoformat()
+    result["gmail_draft_attachment"] = resume_path.name
     application.result = result
+    application.gmail_draft_id = draft_id
+    application.recipient = recipient
     session.add(
         AuditEvent(
             event_type="gmail_draft_created",
@@ -582,7 +820,7 @@ def review_application(
     application = session.get(Application, application_id)
     if not application:
         raise HTTPException(status_code=404, detail="Application packet not found.")
-    reviewable_statuses = {"prepared", "draft_only"}
+    reviewable_statuses = {"prepared", "draft_only", "DRAFT_READY", "AWAITING_APPROVAL", "APPROVED"}
     if application.status not in reviewable_statuses:
         raise HTTPException(
             status_code=409,
@@ -595,8 +833,13 @@ def review_application(
         "decision": request.decision,
         "reviewed_at": reviewed_at,
         "scope": "local review only; no message or application was transmitted",
+        "content_sha256": _application_content_hash(application, session),
     }
     application.result = result
+    if request.decision == "dismissed":
+        transition_application(
+            session, application, ApplicationStatus.DISMISSED, reason="Dismissed in local review.", actor="local_user"
+        )
     session.add(
         AuditEvent(
             event_type="application_packet_reviewed",
@@ -649,6 +892,9 @@ def safety_controls(session: SessionDep):
         contact_form_submit_enabled=settings.contact_form_submit_enabled,
         follow_up_send_enabled=settings.follow_up_send_enabled,
         emergency_stop=_emergency_stop(session, settings.emergency_stop),
+        relocation_enabled=settings.relocation_enabled,
+        english_only=settings.english_only,
+        outbound_approval_required=settings.outbound_approval_required,
     )
 
 
@@ -682,3 +928,604 @@ def download_workbook(session: SessionDep):
         filename=output.name,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+# --------------------------------------------------------------------------- Phase 2
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _attachment_for(application: Application, session: Session, private_dir: Path) -> Path | None:
+    """The job's tailored CV (PDF, else DOCX) when one exists inside private storage."""
+    if not application.tailored_cv_id:
+        return None
+    tailored = session.get(TailoredCV, application.tailored_cv_id)
+    if tailored is None:
+        return None
+    for relative in (tailored.pdf_path, tailored.docx_path):
+        if not relative:
+            continue
+        candidate = (private_dir / relative).resolve()
+        if candidate.is_relative_to(private_dir) and candidate.is_file():
+            return candidate
+    return None
+
+
+def _gmail_attachment_for(
+    application: Application, session: Session, private_dir: Path
+) -> Path | None:
+    """The exact private file that Gmail draft creation attaches for this packet."""
+    tailored = _attachment_for(application, session, private_dir)
+    if tailored is not None:
+        return tailored
+    profile = session.get(CandidateProfile, 1)
+    if not profile or not profile.resume_path:
+        return None
+    candidate = (private_dir / profile.resume_path).resolve()
+    return candidate if candidate.is_relative_to(private_dir) and candidate.is_file() else None
+
+
+def _application_attachment_for(
+    application: Application, session: Session, private_dir: Path
+) -> Path | None:
+    if application.channel in {"local_email_draft", "speculative_email"}:
+        return _gmail_attachment_for(application, session, private_dir)
+    return _attachment_for(application, session, private_dir)
+
+
+def _application_content_hash(
+    application: Application, session: Session, attachment_sha256: str | None = None
+) -> str:
+    """Hash of exactly what a human approves; any edit invalidates the approval."""
+    tailored = session.get(TailoredCV, application.tailored_cv_id) if application.tailored_cv_id else None
+    attachment_path = _application_attachment_for(
+        application, session, get_settings().private_data_dir.resolve()
+    )
+    if attachment_sha256 is None:
+        attachment_sha256 = _file_sha256(attachment_path) if attachment_path else ""
+    return content_sha256(
+        application.channel,
+        application.application_url,
+        application.recipient or (application.result or {}).get("recipient", ""),
+        application.subject,
+        application.body,
+        application.cover_letter,
+        json.dumps(application.answers or {}, sort_keys=True),
+        json.dumps((application.result or {}).get("candidate_snapshot") or {}, sort_keys=True),
+        application.tailored_cv_id or "",
+        tailored.content_sha256 if tailored else "",
+        attachment_sha256,
+    )
+
+
+def _gmail_draft_matches_application(
+    message: dict, application: Application, session: Session, private_dir: Path
+) -> bool:
+    """Return whether the remote Gmail draft is still the exact reviewed packet."""
+    recipient = str(application.recipient or (application.result or {}).get("recipient", "")).strip()
+    body = application.body.replace("\r\n", "\n").replace("\r", "\n")
+    if not body.endswith("\n"):
+        body += "\n"  # EmailMessage.set_content adds the MIME line ending when creating the draft.
+    attachment_path = _gmail_attachment_for(application, session, private_dir)
+    expected_attachments = []
+    if attachment_path is not None:
+        expected_attachments.append(
+            {"filename": attachment_path.name, "sha256": _file_sha256(attachment_path)}
+        )
+    return (
+        message.get("recipients") == [recipient]
+        and message.get("to_header") == [recipient]
+        and not message.get("cc")
+        and not message.get("bcc")
+        and not message.get("cc_headers")
+        and not message.get("bcc_headers")
+        and message.get("subject") == application.subject
+        and message.get("body") == body
+        and message.get("attachments") == expected_attachments
+        and not message.get("unexpected_mime_parts")
+    )
+
+
+def _application_or_404(session: Session, application_id: int) -> Application:
+    application = session.get(Application, application_id)
+    if not application:
+        raise HTTPException(status_code=404, detail="Application packet not found.")
+    return application
+
+
+@app.get("/api/v1/applications/{application_id}")
+def get_application(application_id: int, session: SessionDep):
+    application = _application_or_404(session, application_id)
+    tailored = session.get(TailoredCV, application.tailored_cv_id) if application.tailored_cv_id else None
+    approvals = session.scalars(
+        select(Approval)
+        .where(Approval.entity_type == "application", Approval.entity_id == str(application_id))
+        .order_by(Approval.created_at.desc())
+    ).all()
+    transitions = session.scalars(
+        select(StatusTransition)
+        .where(StatusTransition.entity_type == "application", StatusTransition.entity_id == str(application_id))
+        .order_by(StatusTransition.created_at.desc())
+    ).all()
+    guard = PermissionGuard(get_settings(), session)
+    action = (
+        OutboundAction.EMAIL_SEND
+        if application.channel in {"local_email_draft", "speculative_email"}
+        else OutboundAction.APPLICATION_SUBMIT
+    )
+    private_dir = get_settings().private_data_dir.resolve()
+    tailored_attachment_path = _attachment_for(application, session, private_dir)
+    outbound_attachment_path = _application_attachment_for(application, session, private_dir)
+    outbound_attachment_sha256 = (
+        _file_sha256(outbound_attachment_path) if outbound_attachment_path else ""
+    )
+    tailored_attachment_sha256 = (
+        _file_sha256(tailored_attachment_path) if tailored_attachment_path else ""
+    )
+    content_hash = _application_content_hash(application, session, outbound_attachment_sha256)
+    return {
+        "id": application.id,
+        "job_id": application.job_id,
+        "job": _job_payload(application.job),
+        "channel": application.channel,
+        "status": application.status,
+        "application_url": application.application_url,
+        "recipient": application.recipient or (application.result or {}).get("recipient", ""),
+        "subject": application.subject,
+        "body": application.body,
+        "cover_letter": application.cover_letter,
+        "answers": application.answers or {},
+        "result": application.result or {},
+        "next_action": application.next_action,
+        "gmail_draft_id": application.gmail_draft_id,
+        "tailored_cv": (
+            {
+                "id": tailored.id,
+                "version": tailored.version,
+                "markdown_path": tailored.markdown_path,
+                "docx_path": tailored.docx_path,
+                "pdf_path": tailored.pdf_path,
+                "changes": tailored.changes,
+                "truth_check": tailored.truth_check,
+                "material_change": tailored.material_change,
+                "review_status": tailored.review_status,
+                "attachment_sha256": tailored_attachment_sha256,
+                "attachment_format": (
+                    tailored_attachment_path.suffix.removeprefix(".")
+                    if tailored_attachment_path
+                    else ""
+                ),
+            }
+            if tailored
+            else None
+        ),
+        "content_sha256": content_hash,
+        "approvals": [
+            {"action": row.action, "decision": row.decision, "created_at": row.created_at.isoformat(),
+             "content_matches": row.content_sha256 == content_hash, "note": row.note}
+            for row in approvals
+        ],
+        "transitions": [
+            {"from": row.from_status, "to": row.to_status, "reason": row.reason, "actor": row.actor,
+             "at": row.created_at.isoformat()}
+            for row in transitions
+        ],
+        "permission": guard.check(
+            action, entity_type="application", entity_id=application.id, content_hash=content_hash
+        ).as_dict(),
+    }
+
+
+@app.get("/api/v1/applications/{application_id}/cv")
+def download_tailored_cv(
+    application_id: int, session: SessionDep, format: str = Query(default="pdf", pattern="^(pdf|docx|md)$")
+):
+    application = _application_or_404(session, application_id)
+    tailored = session.get(TailoredCV, application.tailored_cv_id) if application.tailored_cv_id else None
+    if tailored is None:
+        raise HTTPException(status_code=404, detail="No tailored CV exists for this packet.")
+    relative = {"pdf": tailored.pdf_path, "docx": tailored.docx_path, "md": tailored.markdown_path}[format]
+    private_dir = get_settings().private_data_dir.resolve()
+    path = (private_dir / relative).resolve() if relative else None
+    if not path or not path.is_relative_to(private_dir) or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"The {format} file is not available.")
+    return FileResponse(path, filename=path.name)
+
+
+@app.post("/api/v1/applications/{application_id}/approve")
+def approve_application(application_id: int, request: ApprovalRequest, session: SessionDep):
+    """Record a human decision for one exact packet and one action. Nothing is transmitted."""
+    application = _application_or_404(session, application_id)
+    content_hash = _application_content_hash(application, session)
+    session.add(
+        Approval(
+            entity_type="application",
+            entity_id=str(application.id),
+            action=request.action,
+            decision=request.decision,
+            content_sha256=content_hash,
+            note=request.note,
+            expires_at=datetime.now(UTC) + timedelta(days=14),
+        )
+    )
+    try:
+        if request.decision == "approved":
+            transition_application(session, application, ApplicationStatus.APPROVED,
+                                   reason=f"Approved for {request.action}.", actor="local_user")
+            application.authorized_at = datetime.now(UTC)
+            if application.tailored_cv_id:
+                tailored = session.get(TailoredCV, application.tailored_cv_id)
+                if tailored:
+                    tailored.review_status = "approved"
+        else:
+            transition_application(session, application, ApplicationStatus.AWAITING_APPROVAL,
+                                   reason="Approval revoked.", actor="local_user")
+            application.authorized_at = None
+    except InvalidTransition as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.add(AuditEvent(event_type="approval_recorded", entity_type="application", entity_id=str(application.id),
+                           details={"action": request.action, "decision": request.decision, "transmitted": False}))
+    session.commit()
+    decision = PermissionGuard(get_settings(), session).check(
+        request.action, entity_type="application", entity_id=application.id, content_hash=content_hash
+    )
+    return {"id": application.id, "status": application.status, "permission_now": decision.as_dict()}
+
+
+@app.post("/api/v1/applications/{application_id}/form-result")
+def record_form_result(application_id: int, session: SessionDep, result: dict = Body(...)):  # noqa: B008
+    """Store the Playwright assistant's outcome. SUBMITTED is recorded only on a confirmed
+    submission that the central guard allowed."""
+    application = _application_or_404(session, application_id)
+    status = str(result.get("status") or "")
+    summary = {k: result.get(k) for k in (
+        "status", "url", "final_url", "screenshot_path", "post_submit_screenshot_path", "unresolved_required",
+        "captcha_detected", "submitted", "confirmation_evidence", "blocked_reasons", "manual_completion_url",
+        "started_at", "completed_at",
+    )}
+    data = dict(application.result or {})
+    data.setdefault("form_runs", []).append(summary)
+    application.result = data
+    kind = "contact_form" if application.channel not in {"official_application_url"} else "application"
+    action = OutboundAction.CONTACT_FORM_SUBMIT if kind == "contact_form" else OutboundAction.APPLICATION_SUBMIT
+    try:
+        if status == "submitted_confirmed" and result.get("submitted"):
+            decision = PermissionGuard(get_settings(), session).check(
+                action, entity_type="application", entity_id=application.id,
+                content_hash=_application_content_hash(application, session),
+            )
+            if not decision.allowed:
+                raise HTTPException(status_code=403, detail={"blocked": decision.reasons})
+            transition_application(session, application, ApplicationStatus.SUBMITTED,
+                                   reason="Employer form confirmed the submission.", actor=kind)
+            application.submitted_at = datetime.now(UTC)
+            transition_job(session, application.job, PipelineStatus.SUBMITTED,
+                           reason="Application submitted through the official form.", actor=kind)
+        elif status in {"manual_action_required", "prefilled_awaiting_approval", "submit_unconfirmed"}:
+            if application.status in {"AWAITING_APPROVAL", "APPROVED"} and status == "manual_action_required":
+                transition_application(session, application, ApplicationStatus.MANUAL_ACTION_REQUIRED,
+                                       reason="Form needs manual completion (CAPTCHA, login or unresolved fields).",
+                                       actor="form_assistant")
+            application.next_action = (
+                "Finish the form manually at " + str(result.get("manual_completion_url") or result.get("url") or "")
+                if status != "prefilled_awaiting_approval"
+                else "Form pre-filled; approve submission or complete it yourself."
+            )
+    except InvalidTransition as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.add(AuditEvent(event_type="form_assistant_result", entity_type="application", entity_id=str(application.id),
+                           details={"status": status, "submitted": bool(result.get("submitted"))}))
+    session.commit()
+    return {"id": application.id, "status": application.status, "next_action": application.next_action}
+
+
+@app.post("/api/v1/applications/{application_id}/send-email")
+def send_application_email(application_id: int, session: SessionDep):
+    """Send an approved Gmail draft. Blocked unless every central permission passes."""
+    application = _application_or_404(session, application_id)
+    if application.channel not in {"local_email_draft", "speculative_email"}:
+        raise HTTPException(status_code=409, detail="Only outreach email packets can be sent.")
+    draft_id = application.gmail_draft_id or (application.result or {}).get("gmail_draft_id", "")
+    if not draft_id:
+        raise HTTPException(status_code=409, detail="Create and review the Gmail draft first.")
+    if application.sent_at:
+        return {"id": application.id, "sent": True, "already_sent": True}
+    guard = PermissionGuard(get_settings(), session)
+    try:
+        decision = guard.require(
+            OutboundAction.EMAIL_SEND,
+            entity_type="application",
+            entity_id=application.id,
+            content_hash=_application_content_hash(application, session),
+        )
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
+    try:
+        client = GmailDraftClient(get_settings())
+        remote_draft = client.get_draft_message(draft_id)
+        if not _gmail_draft_matches_application(
+            remote_draft, application, session, get_settings().private_data_dir.resolve()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The Gmail draft changed after review; update the local packet and approval before sending.",
+            )
+        decision = guard.require(
+            OutboundAction.EMAIL_SEND,
+            entity_type="application",
+            entity_id=application.id,
+            content_hash=_application_content_hash(application, session),
+        )
+        sent = client.send_draft(draft_id, permission=decision)
+    except HTTPException:
+        raise
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
+    except GmailIntegrationError as exc:
+        application.result = {**(application.result or {}), "last_send_error": str(exc)}
+        session.commit()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    application.gmail_message_id = sent["message_id"]
+    application.gmail_thread_id = sent["thread_id"]
+    application.sent_at = datetime.now(UTC)
+    transition_application(session, application, ApplicationStatus.SENT, reason="Gmail confirmed SENT.", actor="gmail")
+    session.add(AuditEvent(event_type="email_sent", entity_type="application", entity_id=str(application.id),
+                           details={"gmail_message_id": sent["message_id"], "confirmed_by": "gmail_api"}))
+    session.commit()
+    return {"id": application.id, "sent": True, "gmail_message_id": sent["message_id"]}
+
+
+@app.post("/api/v1/gmail/sync-replies")
+def sync_gmail_replies(session: SessionDep):
+    client = GmailDraftClient(get_settings())
+    if not client.reply_tracking_ready:
+        return {"checked": 0, "replies": 0, "note": "Reply tracking is off or Gmail lacks the read-only scope."}
+    checked = replies = 0
+    rows = session.scalars(
+        select(Application).where(Application.gmail_thread_id != "", Application.reply_received_at.is_(None))
+    ).all()
+    for application in rows:
+        checked += 1
+        try:
+            reply = client.thread_reply(application.gmail_thread_id)
+        except GmailIntegrationError:
+            continue
+        if reply:
+            replies += 1
+            application.reply_received_at = datetime.now(UTC)
+            application.result = {**(application.result or {}), "reply": reply}
+            if application.status in {"SENT", "SUBMITTED"}:
+                transition_application(session, application, ApplicationStatus.REPLY_RECEIVED,
+                                       reason=f"Reply from {reply.get('from', '')}", actor="gmail")
+            for follow_up in session.scalars(select(FollowUp).where(FollowUp.application_id == application.id)).all():
+                if follow_up.status in {"queued", "draft_only"}:
+                    follow_up.status = "cancelled_reply_received"
+    session.commit()
+    return {"checked": checked, "replies": replies}
+
+
+@app.post("/api/v1/jobs/{job_id}/status")
+def update_job_outcome(job_id: int, request: PipelineStatusUpdate, session: SessionDep):
+    """Manual outcomes entered by the user (e.g. they applied themselves, or got an interview)."""
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if request.status == "SUBMITTED":
+        duplicate = session.scalar(
+            select(Application).where(Application.job_id == job_id, Application.submitted_at.is_not(None))
+        )
+        if duplicate:
+            raise HTTPException(status_code=409, detail="This job is already recorded as submitted.")
+    changed = transition_job(session, job, request.status, reason=request.note or "Updated by the user.",
+                             actor="local_user")
+    if request.status in {"REJECTED", "CLOSED"}:
+        for application in job.applications:
+            if application.status not in {"CLOSED", "DISMISSED"}:
+                try:
+                    transition_application(session, application, ApplicationStatus.CLOSED,
+                                           reason=f"Job marked {request.status}.", actor="local_user")
+                except InvalidTransition:
+                    pass
+            for follow_up in session.scalars(select(FollowUp).where(FollowUp.application_id == application.id)).all():
+                if follow_up.status in {"queued", "draft_only"}:
+                    follow_up.status = "cancelled_closed"
+    if request.status == "SUBMITTED":
+        packet = next((a for a in job.applications if a.channel == "official_application_url"), None)
+        if packet is not None and packet.submitted_at is None:
+            packet.submitted_at = datetime.now(UTC)
+            try:
+                transition_application(session, packet, ApplicationStatus.SUBMITTED,
+                                       reason="User reported a manual submission.", actor="local_user")
+            except InvalidTransition:
+                record_transition(session, entity_type="application", entity_id=packet.id,
+                                  from_status=packet.status, to_status="SUBMITTED",
+                                  reason="User reported a manual submission.", actor="local_user")
+                packet.status = "SUBMITTED"
+    session.add(AuditEvent(event_type="job_outcome_recorded", entity_type="job", entity_id=str(job_id),
+                           details={"status": request.status, "changed": changed}))
+    session.commit()
+    return {"id": job.id, "pipeline_status": job.pipeline_status, "changed": changed}
+
+
+@app.post("/api/v1/jobs/reevaluate")
+def reevaluate(session: SessionDep, limit: int | None = Query(default=None, ge=1, le=100000)):
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    return reevaluate_jobs(session, limit=limit)
+
+
+@app.post("/api/v1/follow-ups/run")
+async def run_follow_ups(session: SessionDep):
+    from uuid import uuid4
+
+    created = await PersistentOrchestrator(session).process_follow_ups(uuid4())
+    return {"created": created}
+
+
+@app.get("/api/v1/permissions")
+def permissions(session: SessionDep):
+    return PermissionGuard(get_settings(), session).snapshot()
+
+
+@app.post("/api/v1/permissions/check")
+def permission_check(session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Used by the host-side form assistant so approvals in the API database apply."""
+    action = str(payload.get("action") or "")
+    try:
+        OutboundAction(action)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Unknown action.") from exc
+    application_id = payload.get("application_id")
+    content_hash = ""
+    if application_id:
+        application = _application_or_404(session, int(application_id))
+        content_hash = _application_content_hash(application, session)
+    return PermissionGuard(get_settings(), session).check(
+        action, entity_type="application", entity_id=str(application_id or ""), content_hash=content_hash
+    ).as_dict()
+
+
+@app.get("/api/v1/sources/health")
+def sources_health(session: SessionDep):
+    return {
+        "sources": source_health_summary(session),
+        "registry": SOURCE_REGISTRY,
+        "not_implemented": NOT_IMPLEMENTED_SOURCES,
+    }
+
+
+@app.get("/api/v1/ats-boards")
+def ats_boards(session: SessionDep):
+    return [
+        {"provider": row.provider, "slug": row.slug, "company": row.company, "company_url": row.company_url,
+         "discovered_from_url": row.discovered_from_url, "status": row.status}
+        for row in session.scalars(select(AtsBoard).order_by(AtsBoard.company)).all()
+    ]
+
+
+@app.get("/api/v1/contact-forms")
+def contact_forms(session: SessionDep):
+    return [
+        {"company": row.company, "url": row.url, "purpose": row.purpose,
+         "appropriate_for_recruitment": row.appropriate_for_recruitment,
+         "supports_file_upload": row.supports_file_upload, "captcha_detected": row.captcha_detected,
+         "fields": row.fields, "evidence": row.evidence}
+        for row in session.scalars(select(ContactForm).order_by(ContactForm.company)).all()
+    ]
+
+
+@app.get("/api/v1/scheduler/status")
+def scheduler(session: SessionDep):
+    return scheduler_status(session)
+
+
+@app.post("/api/v1/scan/scheduled")
+async def scheduled_scan(
+    session: SessionDep, min_interval_hours: float = Query(default=6.0, ge=0.5, le=72)
+):
+    """Idempotent entry point for the launchd recovery job: runs the default discovery scan
+    unless one completed recently (so n8n and launchd never double-run)."""
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    last = session.scalar(
+        select(AuditEvent.created_at)
+        .where(AuditEvent.event_type == "scan_completed")
+        .order_by(AuditEvent.created_at.desc())
+        .limit(1)
+    )
+    if last is not None:
+        last_utc = last if last.tzinfo else last.replace(tzinfo=UTC)
+        if datetime.now(UTC) - last_utc < timedelta(hours=min_interval_hours):
+            return {"skipped": True, "reason": f"A scan completed at {last_utc.isoformat()}."}
+    try:
+        result = await run_scan(session, ScanRequest())
+    except Exception as exc:  # noqa: BLE001
+        session.add(AuditEvent(event_type="scan_failed", entity_type="scan",
+                               details={"error": f"{type(exc).__name__}: {exc}", "trigger": "launchd"}))
+        session.commit()
+        raise HTTPException(status_code=502, detail=f"Discovery run failed: {type(exc).__name__}.") from exc
+    return {"skipped": False, "result": result.model_dump(mode="json")}
+
+
+@app.get("/api/v1/llm/status")
+async def llm_status():
+    from job_hunter.llm import ollama_status
+
+    settings = get_settings()
+    return {
+        "provider": settings.llm_provider,
+        "used_for": "Constrained choices among verified evidence only; core pipeline is deterministic.",
+        "ollama": await ollama_status(settings) if settings.llm_provider == "ollama" else None,
+        "openai_configured": bool(settings.openai_api_key and settings.openai_model),
+    }
+
+
+AGGREGATOR_HOSTS = (
+    "himalayas.app", "remotive.com", "jobicy.com", "arbeitnow.com", "startup.jobs", "remoteok.com",
+    "remoteok.io", "weworkremotely.com", "workingnomads.com", "wellfound.com", "angel.co",
+    "news.ycombinator.com", "workatastartup.com", "glassdoor.com", "ziprecruiter.com", "monster.com",
+    "naukri.com", "linkedin.com", "indeed.com",
+)
+
+
+@app.post("/api/v1/jobs/{job_id}/official-url")
+async def set_official_application_url(job_id: int, session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Record the employer's own application page (found by you on the employer's site) and
+    re-run the pipeline for this job. Aggregator, LinkedIn and Indeed URLs are refused."""
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    from job_hunter.policy import is_forbidden_application_url
+
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    url = str(payload.get("url") or "").strip()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise HTTPException(status_code=422, detail="Provide the employer's https application URL.")
+    if is_forbidden_application_url(url) or any(host == h or host.endswith(f".{h}") for h in AGGREGATOR_HOSTS):
+        raise HTTPException(status_code=422, detail="That is a job board or a blocked platform, not the employer's page.")
+    previous = job.application_url
+    job.application_url = url[:1000]
+    job.metadata_json = {
+        **(job.metadata_json or {}),
+        "official_url_source": {"set_by": "local_user", "previous": previous, "at": datetime.now(UTC).isoformat()},
+    }
+    session.add(AuditEvent(event_type="official_url_recorded", entity_type="job", entity_id=str(job_id),
+                           details={"host": host}))
+    session.commit()
+    await PersistentOrchestrator(session).process_job(job, uuid4())
+    return {"id": job.id, "application_url": job.application_url, "pipeline_status": job.pipeline_status,
+            "status": job.status, "reason": job.rejection_reason}
+
+
+@app.post("/api/v1/jobs/{job_id}/recheck")
+async def recheck_job(job_id: int, session: SessionDep):
+    """Re-verify a job on the employer's own ATS posting and re-run every gate."""
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    await PersistentOrchestrator(session).recheck_job(job)
+    session.commit()
+    return {
+        "id": job.id,
+        "location": job.location,
+        "eligibility_status": job.eligibility_status,
+        "eligibility_confidence": job.eligibility_confidence,
+        "eligibility_reason": job.eligibility_reason,
+        "pipeline_status": job.pipeline_status,
+        "application_url": job.application_url,
+        "applications": [{"id": a.id, "channel": a.channel, "status": a.status} for a in job.applications],
+    }

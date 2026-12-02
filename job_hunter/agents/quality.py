@@ -3,7 +3,9 @@ from __future__ import annotations
 import re
 
 from job_hunter.agents.base import AgentService
+from job_hunter.config import get_settings
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
+from job_hunter.taxonomy import non_english_language_requirement
 
 ENGLISH_MARKERS = {
     "the",
@@ -127,16 +129,23 @@ class QualityAssuranceAgent(AgentService):
             errors.append("A valid source URL is missing.")
         if not job.get("source"):
             errors.append("Source attribution is missing.")
-        if status == "reject":
+        english_only = get_settings().english_only
+        if english_only and status == "reject":
             errors.append(language_reason)
-        elif status == "unknown":
+        elif english_only and status == "unknown":
             errors.append(language_reason)
+        required_language = non_english_language_requirement(
+            f"{job.get('title', '')} {job.get('description', '')}"
+        )
+        if english_only and required_language:
+            errors.append(f"The posting requires {required_language}; ENGLISH_ONLY is on.")
         result_status = (
             "pass"
             if not errors
             else (
                 "reject"
-                if status == "reject" or any("missing" in item.casefold() for item in errors)
+                if (english_only and status == "reject")
+                or any("missing" in item.casefold() for item in errors)
                 else "manual_review"
             )
         )

@@ -1,6 +1,16 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -57,7 +67,7 @@ class Job(Base):
     company_stage: Mapped[str] = mapped_column(String(100), default="unknown")
     is_startup: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     eligibility_status: Mapped[str] = mapped_column(
-        String(80), default="UNKNOWN_REQUIRES_INVESTIGATION"
+        String(80), default="UNKNOWN_REQUIRES_REVIEW"
     )
     eligibility_reason: Mapped[str] = mapped_column(Text, default="")
     eligibility_evidence: Mapped[list] = mapped_column(JSON, default=list)
@@ -67,6 +77,21 @@ class Job(Base):
     match_details: Mapped[dict] = mapped_column(JSON, default=dict)
     rejection_reason: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(50), default="discovered")
+    # Phase 2: canonical lifecycle (see job_hunter.statuses.PipelineStatus).
+    pipeline_status: Mapped[str] = mapped_column(String(40), default="DISCOVERED", index=True)
+    eligibility_details: Mapped[dict] = mapped_column(JSON, default=dict)
+    eligibility_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    eligibility_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    seniority: Mapped[str] = mapped_column(String(40), default="unknown")
+    min_years_required: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_relevant: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    official_vacancy_status: Mapped[str] = mapped_column(String(30), default="unknown")
+    official_vacancy_url: Mapped[str] = mapped_column(String(1000), default="")
+    official_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     metadata_json: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
@@ -133,6 +158,9 @@ class CompanyResearch(Base):
     research: Mapped[dict] = mapped_column(JSON, default=dict)
     evidence: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(40), default="pending")
+    official_url: Mapped[str] = mapped_column(String(1000), default="")
+    speculative_status: Mapped[str] = mapped_column(String(40), default="unknown")
+    researched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
@@ -150,6 +178,11 @@ class Contact(Base):
     role: Mapped[str] = mapped_column(String(200), default="")
     evidence_url: Mapped[str] = mapped_column(String(1000), default="")
     source_type: Mapped[str] = mapped_column(String(60), default="generic_company_contact")
+    # Phase 2: contact hierarchy (lower rank = preferred channel) and verification.
+    channel_type: Mapped[str] = mapped_column(String(60), default="")
+    rank: Mapped[int] = mapped_column(Integer, default=99)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -168,7 +201,22 @@ class Application(Base):
     authorized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     result: Mapped[dict] = mapped_column(JSON, default=dict)
+    tailored_cv_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cover_letter: Mapped[str] = mapped_column(Text, default="")
+    answers: Mapped[dict] = mapped_column(JSON, default=dict)
+    recipient: Mapped[str] = mapped_column(String(320), default="")
+    gmail_draft_id: Mapped[str] = mapped_column(String(200), default="")
+    gmail_message_id: Mapped[str] = mapped_column(String(200), default="")
+    gmail_thread_id: Mapped[str] = mapped_column(String(200), default="")
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reply_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_action: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=True
+    )
 
     job: Mapped[Job] = relationship(back_populates="applications")
 
@@ -184,6 +232,9 @@ class FollowUp(Base):
     draft: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(40), default="queued")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sequence: Mapped[int] = mapped_column(Integer, default=1)
+    subject: Mapped[str] = mapped_column(String(500), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -206,3 +257,119 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
+
+
+class StatusTransition(Base):
+    """Every lifecycle change for jobs and applications, with timestamp and reason."""
+
+    __tablename__ = "status_transitions"
+    __table_args__ = (Index("ix_status_transitions_entity", "entity_type", "entity_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(40))
+    entity_id: Mapped[str] = mapped_column(String(100))
+    from_status: Mapped[str] = mapped_column(String(40), default="")
+    to_status: Mapped[str] = mapped_column(String(40))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(100), default="system")
+    run_id: Mapped[str] = mapped_column(String(36), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class Approval(Base):
+    """A human decision about one exact item (content hash) for one outbound action."""
+
+    __tablename__ = "approvals"
+    __table_args__ = (Index("ix_approvals_entity", "entity_type", "entity_id", "action"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(40))
+    entity_id: Mapped[str] = mapped_column(String(100))
+    action: Mapped[str] = mapped_column(String(40))
+    decision: Mapped[str] = mapped_column(String(20), default="approved")
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    actor: Mapped[str] = mapped_column(String(100), default="local_user")
+    note: Mapped[str] = mapped_column(Text, default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class SourceRun(Base):
+    """Per-source health for every discovery run."""
+
+    __tablename__ = "source_runs"
+    __table_args__ = (Index("ix_source_runs_source_started", "source", "started_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36), index=True)
+    source: Mapped[str] = mapped_column(String(120))
+    method: Mapped[str] = mapped_column(String(120), default="")
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    rate_limited: Mapped[bool] = mapped_column(Boolean, default=False)
+    discovered: Mapped[int] = mapped_column(Integer, default=0)
+    valid: Mapped[int] = mapped_column(Integer, default=0)
+    filtered_irrelevant: Mapped[int] = mapped_column(Integer, default=0)
+    duplicates: Mapped[int] = mapped_column(Integer, default=0)
+    selected: Mapped[int] = mapped_column(Integer, default=0)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AtsBoard(Base):
+    """An employer's official ATS board, discovered from an application URL or configured."""
+
+    __tablename__ = "ats_boards"
+    __table_args__ = (UniqueConstraint("provider", "slug", name="uq_ats_board"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40))
+    slug: Mapped[str] = mapped_column(String(200))
+    company: Mapped[str] = mapped_column(String(300), default="")
+    company_key: Mapped[str] = mapped_column(String(300), default="", index=True)
+    company_url: Mapped[str] = mapped_column(String(1000), default="")
+    discovered_from_url: Mapped[str] = mapped_column(String(1000), default="")
+    status: Mapped[str] = mapped_column(String(30), default="active")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_job_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class TailoredCV(Base):
+    """A job-specific CV version. The original CV file is never modified."""
+
+    __tablename__ = "tailored_cvs"
+    __table_args__ = (UniqueConstraint("job_id", "content_sha256", name="uq_tailored_cv_content"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    source_resume_sha256: Mapped[str] = mapped_column(String(64), default="")
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    markdown_path: Mapped[str] = mapped_column(String(500), default="")
+    docx_path: Mapped[str] = mapped_column(String(500), default="")
+    pdf_path: Mapped[str] = mapped_column(String(500), default="")
+    changes: Mapped[dict] = mapped_column(JSON, default=dict)
+    truth_check: Mapped[dict] = mapped_column(JSON, default=dict)
+    material_change: Mapped[bool] = mapped_column(Boolean, default=True)
+    review_status: Mapped[str] = mapped_column(String(30), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ContactForm(Base):
+    """An official contact or careers form found on an employer website."""
+
+    __tablename__ = "contact_forms"
+    __table_args__ = (UniqueConstraint("company_key", "url", name="uq_contact_form"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_key: Mapped[str] = mapped_column(String(300), index=True)
+    company: Mapped[str] = mapped_column(String(300), default="")
+    url: Mapped[str] = mapped_column(String(1000))
+    purpose: Mapped[str] = mapped_column(String(40), default="unknown")
+    appropriate_for_recruitment: Mapped[bool] = mapped_column(Boolean, default=False)
+    supports_file_upload: Mapped[bool] = mapped_column(Boolean, default=False)
+    captcha_detected: Mapped[bool] = mapped_column(Boolean, default=False)
+    fields: Mapped[list] = mapped_column(JSON, default=list)
+    evidence: Mapped[str] = mapped_column(Text, default="")
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -6,7 +6,10 @@ YUVRAJ AI JOB HUNTER is a local-first job discovery and application-preparation 
 
 ## Non-negotiable safety rules
 
-- Keep `DRY_RUN=true`, `AUTO_SUBMIT_ENABLED=false`, `EMAIL_SEND_ENABLED=false`, `CONTACT_FORM_SUBMIT_ENABLED=false`, and `FOLLOW_UP_SEND_ENABLED=false` by default.
+- Keep `DRY_RUN=true`, `AUTO_SUBMIT_ENABLED=false`, `EMAIL_SEND_ENABLED=false`, `CONTACT_FORM_SUBMIT_ENABLED=false`, `FOLLOW_UP_SEND_ENABLED=false`, `RELOCATION_ENABLED=false`, `ENGLISH_ONLY=true` and `OUTBOUND_APPROVAL_REQUIRED=true` by default.
+- Every external action must go through `job_hunter.permissions.PermissionGuard` (`check`/`require`) with the item's content hash. Record success only after confirmation (Gmail `SENT` label, employer confirmation page).
+- The candidate stays in India. Eligibility uses the taxonomy ELIGIBLE_CONFIRMED / ELIGIBLE_CONTRACTOR / ELIGIBLE_EOR / INELIGIBLE / UNKNOWN_REQUIRES_REVIEW with quote, URL, confidence and date; a match score never overrides eligibility.
+- Tailored CVs may only reorder and select existing CV content; `cv_tailor.verify_tailored_cv` must pass. Outreach must quote verified company evidence; `writing.check_claims` must pass.
 - Never automate LinkedIn or Indeed applications, scrape logged-in/protected content, or change the candidate's social profiles. Public LinkedIn facts may only be recorded as user-supplied profile evidence; the pipeline must not log in to LinkedIn.
 - Never send messages, submit applications, upload a CV to an employer, or transmit personal data without a specific approval gate.
 - Only confirm India eligibility when the posting or employer explicitly supports India. Unknown remains blocked from the application queue.
@@ -21,4 +24,6 @@ YUVRAJ AI JOB HUNTER is a local-first job discovery and application-preparation 
 - n8n workflows must be exported to `n8n/workflows/` and reviewed as code. Do not commit credentials inside workflow exports.
 - Keep DB operations idempotent and deduplicate on canonical job identity.
 - Add tests for deterministic policy/scoring logic and run the test suite when asked (the project brief explicitly asks for tests).
+- Schema changes need an additive, reversible Alembic migration tested on a copy of the database. Back up the live Docker database before deploying.
+- Runtime agents live in `job_hunter/agents/` with contracts in `agents/contracts.py`; development-time Claude Code subagents live in `.claude/agents/`. Do not confuse the two.
 - Prefer explicit configuration, structured logs, bounded retries, and actionable failure states.

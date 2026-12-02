@@ -47,6 +47,18 @@ class FakeClient:
         return FakeResponse(url, body, content_type)
 
 
+def test_eligibility_evidence_scope_requires_a_careers_page_or_followup():
+    assert not company_research._is_careers_evidence_page(
+        "https://example.com/", "official_company_homepage_research"
+    )
+    assert company_research._is_careers_evidence_page(
+        "https://example.com/careers", "official_company_homepage_research"
+    )
+    assert company_research._is_careers_evidence_page(
+        "https://example.com/", "eligibility_followup_research"
+    )
+
+
 @pytest.mark.asyncio
 async def test_company_agent_researches_bounded_same_origin_pages(monkeypatch):
     homepage = """<html><head><title>Example AI</title>

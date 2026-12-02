@@ -15,6 +15,10 @@ class SourceFetchResult:
     fetched_at: datetime | None = None
     attribution: str = ""
     page_count: int = 1
+    # Phase 2 health fields.
+    rate_limited: bool = False
+    method: str = ""
+    raw_count: int = 0  # raw items seen before adapter-level parsing/filtering
 
 
 class JobSource(Protocol):

@@ -156,6 +156,12 @@ def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[s
             current_experience["bullets"].append(clean)
     if current_experience:
         experience.append(current_experience)
+    # PDF text wraps long bullets; re-join continuation lines and parenthesised skill lists.
+    from job_hunter.cv_tailor import merge_wrapped_lines, normalize_skill_groups
+
+    for entry in experience:
+        entry["bullets"] = merge_wrapped_lines(entry["bullets"])
+    skill_groups = normalize_skill_groups(skill_groups)
 
     education = _list_items(sections.get("EDUCATION", []))
     projects = _list_items(sections.get("KEY PROJECTS", []))
