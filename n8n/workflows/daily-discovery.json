@@ -1,0 +1,66 @@
+{
+  "name": "YUVRAJ AI JOB HUNTER — Daily Discovery",
+  "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0000",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0001",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 280]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0002",
+      "name": "Weekday at 8 AM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/scan",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"sources\": [\"startupjobs\", \"hackernews\", \"jobicy\", \"remotive\", \"arbeitnow\"],\n  \"limit_per_source\": 100\n}",
+        "options": {
+          "timeout": 900000
+        }
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0003",
+      "name": "Discover public jobs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [560, 380]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [[{"node": "Discover public jobs", "type": "main", "index": 0}]]
+    },
+    "Weekday at 8 AM IST": {
+      "main": [[{"node": "Discover public jobs", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "versionId": "f79f33ad-1794-4ad1-a4a9-a7e93bda0004",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

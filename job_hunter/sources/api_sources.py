@@ -1,0 +1,755 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from job_hunter.config import get_settings
+from job_hunter.schemas import JobInput
+from job_hunter.sources.base import SourceFetchResult, strip_html
+
+USER_AGENT = "YuvrajAIJobHunter/0.1 (+local personal job research; source attribution preserved)"
+AI_ROLE_TERMS = re.compile(
+    r"\b(ai|artificial intelligence|machine learning|ml|deep learning|llm|large language models?|nlp|computer vision|data scientist|mlops|generative ai|rag)\b",
+    re.I,
+)
+POSTING_EMAIL = re.compile(
+    r"\b(?:apply|email|send (?:your )?(?:cv|resume)|contact)\b[^@\n]{0,160}?([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})",
+    re.I,
+)
+
+
+def _published(value: Any) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, UTC)
+        except (ValueError, OSError):
+            return None
+    text = str(value).strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed
+    except ValueError:
+        return None
+
+
+def _remote_hint(*values: Any) -> str:
+    text = " ".join(str(value or "") for value in values).casefold()
+    if any(word in text for word in ("hybrid", "remote-first")):
+        return "hybrid" if "hybrid" in text else "remote"
+    if any(word in text for word in ("remote", "work from anywhere", "distributed")):
+        return "remote"
+    return "unknown"
+
+
+def _jobicy(raw: dict[str, Any]) -> JobInput | None:
+    title = raw.get("jobTitle") or raw.get("title")
+    company = raw.get("companyName") or raw.get("company")
+    url = raw.get("url") or raw.get("jobUrl")
+    if not title or not company or not url:
+        return None
+    return JobInput(
+        source="jobicy",
+        source_job_id=str(raw.get("id") or url),
+        title=str(title),
+        company=str(company),
+        location=str(raw.get("jobGeo") or raw.get("location") or "Remote; geography unspecified"),
+        country=str(raw.get("jobGeo") or ""),
+        remote_type="remote",
+        job_type=", ".join(raw.get("jobType") or [])
+        if isinstance(raw.get("jobType"), list)
+        else str(raw.get("jobType") or ""),
+        language=str(raw.get("language") or ""),
+        description=strip_html(raw.get("jobDescription") or raw.get("description")),
+        source_url=str(url),
+        application_url=str(raw.get("applyUrl") or ""),
+        company_url=str(raw.get("companyWebsite") or raw.get("companyUrl") or ""),
+        posted_at=_published(raw.get("pubDate") or raw.get("publishedAt")),
+        industry=", ".join(raw.get("jobIndustry") or [])
+        if isinstance(raw.get("jobIndustry"), list)
+        else str(raw.get("jobIndustry") or ""),
+        metadata={
+            "attribution": "Jobicy",
+            "salary_min": raw.get("annualSalaryMin"),
+            "salary_max": raw.get("annualSalaryMax"),
+            "salary_currency": raw.get("salaryCurrency"),
+            "source_api": "public",
+        },
+    )
+
+
+def _remotive(raw: dict[str, Any]) -> JobInput | None:
+    title = raw.get("title")
+    company = raw.get("company_name")
+    source_url = raw.get("url")
+    if not title or not company or not source_url:
+        return None
+    tags = raw.get("tags") or []
+    return JobInput(
+        source="remotive",
+        source_job_id=str(raw.get("id") or source_url),
+        title=str(title),
+        company=str(company),
+        location=str(raw.get("candidate_required_location") or "Remote; geography unspecified"),
+        country=str(raw.get("candidate_required_location") or ""),
+        remote_type="remote",
+        job_type=str(raw.get("job_type") or ""),
+        language=str(raw.get("language") or ""),
+        description=strip_html(raw.get("description")),
+        source_url=str(source_url),
+        # This is Remotive's listing page, not a verified employer application URL.
+        application_url="",
+        company_url=str(raw.get("company_url") or ""),
+        posted_at=_published(raw.get("publication_date")),
+        industry=str(raw.get("category") or ""),
+        metadata={
+            "attribution": "Remotive",
+            "tags": tags,
+            "salary": raw.get("salary") or "",
+            "notice": "Remotive API listings may be delayed by 24 hours.",
+        },
+    )
+
+
+def _arbeitnow(raw: dict[str, Any]) -> JobInput | None:
+    title = raw.get("title")
+    company = raw.get("company_name") or raw.get("company")
+    source_url = raw.get("url") or raw.get("job_url")
+    if not title or not company or not source_url:
+        return None
+    tags = raw.get("tags") or []
+    remote_flag = bool(raw.get("remote"))
+    location = str(raw.get("location") or "")
+    return JobInput(
+        source="arbeitnow",
+        source_job_id=str(raw.get("slug") or source_url),
+        title=str(title),
+        company=str(company),
+        location=location,
+        country=location,
+        remote_type="remote"
+        if remote_flag
+        else _remote_hint(title, location, raw.get("description")),
+        job_type=str(raw.get("job_types") or raw.get("job_type") or ""),
+        language=str(raw.get("language") or ""),
+        description=strip_html(raw.get("description")),
+        source_url=str(source_url),
+        application_url=str(raw.get("apply_url") or ""),
+        company_url=str(raw.get("company_url") or ""),
+        posted_at=_published(raw.get("created_at") or raw.get("createdAt")),
+        industry=", ".join(tags) if isinstance(tags, list) else str(tags),
+        metadata={
+            "attribution": "Arbeitnow",
+            "remote_flag": remote_flag,
+            "visa_sponsorship": raw.get("visa_sponsorship"),
+        },
+    )
+
+
+class _HttpSource:
+    name = "source"
+    attribution = ""
+
+    async def _get_response(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        accept: str = "application/json",
+    ) -> httpx.Response:
+        settings = get_settings()
+        attempts = max(1, settings.source_retry_attempts)
+        for attempt in range(attempts):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(settings.source_timeout_seconds),
+                    follow_redirects=True,
+                    headers={"User-Agent": USER_AGENT, "Accept": accept},
+                ) as client:
+                    response = await client.get(url, params=params)
+                if response.status_code == 429 or response.status_code >= 500:
+                    if attempt + 1 < attempts:
+                        retry_after = response.headers.get("Retry-After", "")
+                        try:
+                            delay = min(max(float(retry_after), 0), 8)
+                        except ValueError:
+                            delay = min(2**attempt, 8)
+                        await asyncio.sleep(delay)
+                        continue
+                response.raise_for_status()
+                return response
+            except httpx.RequestError:
+                if attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(min(2**attempt, 8))
+            except httpx.HTTPStatusError:
+                raise
+        raise RuntimeError("Source request failed after bounded retries.")
+
+    async def _get_json(self, url: str, *, params: dict[str, Any] | None = None) -> Any:
+        response = await self._get_response(url, params=params)
+        return response.json()
+
+    async def _get_text(self, url: str, *, params: dict[str, Any] | None = None) -> str:
+        response = await self._get_response(
+            url, params=params, accept="application/rss+xml, application/xml, text/xml"
+        )
+        return response.text
+
+
+class StartupJobsSource(_HttpSource):
+    name = "startupjobs"
+    attribution = "Startup Jobs (RSS attribution required)"
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            feed = await self._get_text(
+                "https://startup.jobs/feeds/jobs",
+                params={"role": "engineering", "workplace": "remote"},
+            )
+            root = ET.fromstring(feed)
+            results: list[JobInput] = []
+            for item in root.findall(".//item")[: min(limit, 50)]:
+                title_text = item.findtext("title") or ""
+                if " at " not in title_text:
+                    continue
+                title, company = title_text.rsplit(" at ", 1)
+                url = item.findtext("link") or ""
+                if (
+                    not title.strip()
+                    or not company.strip()
+                    or not url.startswith("https://startup.jobs/")
+                ):
+                    continue
+                description = strip_html(item.findtext("description") or "")
+                if not AI_ROLE_TERMS.search(f"{title} {description}"):
+                    continue
+                categories = [node.text or "" for node in item.findall("category")]
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=item.findtext("guid") or url,
+                        title=title.strip(),
+                        company=company.strip(),
+                        location="Remote; geography unspecified",
+                        remote_type="remote",
+                        description=description,
+                        source_url=url,
+                        application_url="",
+                        posted_at=_published(item.findtext("pubDate")),
+                        industry=", ".join(filter(None, categories)),
+                        metadata={
+                            "attribution": self.attribution,
+                            "source_feed": "Startup Jobs RSS",
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name,
+                results,
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+                page_count=1,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class HackerNewsHiringSource(_HttpSource):
+    name = "hackernews"
+    attribution = "Hacker News public hiring comments"
+    ai_terms = AI_ROLE_TERMS
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            hiring_month = datetime.now(UTC).strftime("%B %Y")
+            thread_title = f"Ask HN: Who is hiring? ({hiring_month})"
+            stories = await self._get_json(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={
+                    "query": thread_title,
+                    "tags": "story",
+                    "hitsPerPage": 10,
+                },
+            )
+            hit = next(
+                (
+                    row
+                    for row in stories.get("hits", [])
+                    if str(row.get("title") or "").casefold() == thread_title.casefold()
+                ),
+                None,
+            )
+            if not hit:
+                return SourceFetchResult(
+                    self.name, fetched_at=datetime.now(UTC), attribution=self.attribution
+                )
+            story_id = str(hit.get("objectID") or "")
+            comments = await self._get_json(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={"tags": f"comment,story_{story_id}", "hitsPerPage": min(limit * 3, 1000)},
+            )
+            results: list[JobInput] = []
+            for row in comments.get("hits", []):
+                if str(row.get("parent_id") or "") != story_id:
+                    continue
+                body = strip_html(row.get("comment_text") or "")
+                fields = [field.strip() for field in body.split("|")]
+                if len(fields) < 2 or not self.ai_terms.search(body):
+                    continue
+                company, title = fields[0], fields[1]
+                if not company or not title or len(company) > 160 or len(title) > 240:
+                    continue
+                comment_id = str(row.get("objectID") or "")
+                if not comment_id.isdigit():
+                    continue
+                location = fields[2] if len(fields) > 2 else ""
+                source_url = f"https://news.ycombinator.com/item?id={comment_id}"
+                recruiting_email_match = POSTING_EMAIL.search(body)
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=comment_id,
+                        title=title,
+                        company=company,
+                        location=location,
+                        country=location,
+                        remote_type=_remote_hint(body),
+                        description=body,
+                        source_url=source_url,
+                        application_url="",
+                        posted_at=_published(row.get("created_at")),
+                        metadata={
+                            "attribution": self.attribution,
+                            "thread_title": hit.get("title", ""),
+                            "thread_url": f"https://news.ycombinator.com/item?id={story_id}",
+                            "comment_id": comment_id,
+                            "recruiting_email": (
+                                recruiting_email_match.group(1).casefold()
+                                if recruiting_email_match
+                                else ""
+                            ),
+                            "recruiting_email_evidence_url": source_url,
+                        },
+                    )
+                )
+                if len(results) >= min(limit, 100):
+                    break
+            return SourceFetchResult(
+                self.name,
+                results,
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+                page_count=2,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class JobicySource(_HttpSource):
+    name = "jobicy"
+    attribution = "Jobicy"
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                "https://jobicy.com/api/jobs", params={"count": min(limit, 100)}
+            )
+            jobs = [_jobicy(row) for row in payload.get("jobs", []) if isinstance(row, dict)]
+            return SourceFetchResult(
+                self.name,
+                [job for job in jobs if job],
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class RemotiveSource(_HttpSource):
+    name = "remotive"
+    attribution = "Remotive"
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                "https://remotive.com/api/remote-jobs", params={"limit": min(limit, 100)}
+            )
+            jobs = [_remotive(row) for row in payload.get("jobs", []) if isinstance(row, dict)]
+            return SourceFetchResult(
+                self.name,
+                [job for job in jobs if job],
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class ArbeitnowSource(_HttpSource):
+    name = "arbeitnow"
+    attribution = "Arbeitnow"
+    endpoint = "https://www.arbeitnow.com/api/job-board-api"
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        results: list[JobInput] = []
+        page_count = 0
+        url = self.endpoint
+        params: dict[str, Any] | None = {"page": 1}
+        try:
+            while url and len(results) < min(limit, 100) and page_count < 10:
+                payload = await self._get_json(url, params=params)
+                params = None
+                page_count += 1
+                for row in payload.get("data", []):
+                    if isinstance(row, dict):
+                        job = _arbeitnow(row)
+                        if job:
+                            results.append(job)
+                            if len(results) >= min(limit, 100):
+                                break
+                next_url = payload.get("links", {}).get("next") or payload.get("next_page_url")
+                if next_url and urlparse(str(next_url)).netloc == "www.arbeitnow.com":
+                    url = str(next_url)
+                    await asyncio.sleep(0.25)
+                else:
+                    url = ""
+            return SourceFetchResult(
+                self.name,
+                results,
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+                page_count=page_count,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                results,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+                page_count=page_count,
+            )
+
+
+class GreenhouseBoardSource(_HttpSource):
+    name = "greenhouse"
+    attribution = "Greenhouse job board"
+
+    def __init__(self, board_token: str, company_name: str = ""):
+        self.board_token = board_token
+        self.company_name = company_name or board_token
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                f"https://boards-api.greenhouse.io/v1/boards/{self.board_token}/jobs",
+                params={"content": "true"},
+            )
+            results = []
+            for row in payload.get("jobs", [])[:limit]:
+                location = row.get("location", {}).get("name", "")
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=str(row.get("id", "")),
+                        title=str(row.get("title") or ""),
+                        company=self.company_name,
+                        location=str(location),
+                        remote_type=_remote_hint(row.get("title"), location, row.get("content")),
+                        description=strip_html(row.get("content")),
+                        source_url=str(row.get("absolute_url") or ""),
+                        application_url=str(row.get("absolute_url") or ""),
+                        metadata={
+                            "attribution": self.attribution,
+                            "board_token": self.board_token,
+                            "department": row.get("departments", []),
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name, results, fetched_at=datetime.now(UTC), attribution=self.attribution
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class LeverBoardSource(_HttpSource):
+    name = "lever"
+    attribution = "Lever job board"
+
+    def __init__(self, site: str, company_name: str = "", region: str = "global"):
+        self.site = site
+        self.company_name = company_name or site
+        self.region = "eu" if region.casefold() == "eu" else "global"
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        base = "https://api.eu.lever.co" if self.region == "eu" else "https://api.lever.co"
+        try:
+            payload = await self._get_json(
+                f"{base}/v0/postings/{self.site}", params={"mode": "json", "limit": min(limit, 100)}
+            )
+            results = []
+            for row in payload[:limit] if isinstance(payload, list) else []:
+                categories = row.get("categories") or {}
+                location = str(
+                    categories.get("location") or ", ".join(categories.get("allLocations") or [])
+                )
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=str(row.get("id") or ""),
+                        title=str(row.get("text") or ""),
+                        company=self.company_name,
+                        location=location,
+                        country=str(row.get("country") or ""),
+                        remote_type=str(
+                            row.get("workplaceType")
+                            or _remote_hint(row.get("text"), location, row.get("descriptionPlain"))
+                        ),
+                        job_type=str(categories.get("commitment") or ""),
+                        description=str(
+                            row.get("descriptionPlain") or strip_html(row.get("description"))
+                        ),
+                        source_url=str(row.get("hostedUrl") or ""),
+                        application_url=str(row.get("applyUrl") or row.get("hostedUrl") or ""),
+                        posted_at=_published(row.get("createdAt")),
+                        metadata={
+                            "attribution": self.attribution,
+                            "team": categories.get("team"),
+                            "department": categories.get("department"),
+                            "level": categories.get("level"),
+                            "salary": row.get("salaryRange"),
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name, results, fetched_at=datetime.now(UTC), attribution=self.attribution
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class AshbyBoardSource(_HttpSource):
+    name = "ashby"
+    attribution = "Ashby job board"
+
+    def __init__(self, board_name: str, company_name: str = ""):
+        self.board_name = board_name
+        self.company_name = company_name or board_name
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                f"https://api.ashbyhq.com/posting-api/job-board/{self.board_name}",
+                params={"includeCompensation": "true"},
+            )
+            results = []
+            for row in payload.get("jobs", [])[:limit]:
+                if row.get("isListed") is False:
+                    continue
+                location = str(row.get("location") or "")
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=str(row.get("id") or row.get("jobUrl") or ""),
+                        title=str(row.get("title") or ""),
+                        company=self.company_name,
+                        location=location,
+                        remote_type="remote"
+                        if row.get("isRemote")
+                        else _remote_hint(
+                            row.get("workplaceType"), location, row.get("descriptionPlain")
+                        ),
+                        job_type=str(row.get("employmentType") or ""),
+                        language=str(row.get("language") or ""),
+                        description=str(
+                            row.get("descriptionPlain") or strip_html(row.get("descriptionHtml"))
+                        ),
+                        source_url=str(row.get("jobUrl") or ""),
+                        application_url=str(row.get("applyUrl") or row.get("jobUrl") or ""),
+                        posted_at=_published(row.get("publishedAt")),
+                        industry=", ".join(row.get("team") or [])
+                        if isinstance(row.get("team"), list)
+                        else str(row.get("team") or ""),
+                        metadata={
+                            "attribution": self.attribution,
+                            "is_listed": row.get("isListed"),
+                            "compensation": row.get("compensation"),
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name, results, fetched_at=datetime.now(UTC), attribution=self.attribution
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class SmartRecruitersBoardSource(_HttpSource):
+    name = "smartrecruiters"
+    attribution = "SmartRecruiters public Posting API"
+
+    def __init__(self, company_identifier: str, company_name: str = ""):
+        self.company_identifier = company_identifier
+        self.company_name = company_name or company_identifier
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                f"https://api.smartrecruiters.com/v1/companies/{self.company_identifier}/postings",
+                params={"limit": min(limit, 100)},
+            )
+            results: list[JobInput] = []
+            for row in payload.get("content", [])[: min(limit, 100)]:
+                location_data = row.get("location") or {}
+                location = ", ".join(
+                    str(value)
+                    for value in (
+                        location_data.get("city"),
+                        location_data.get("region"),
+                        location_data.get("country"),
+                    )
+                    if value
+                )
+                ref = str(row.get("ref") or row.get("id") or "")
+                if not row.get("name") or not ref:
+                    continue
+                job_url = str(
+                    row.get("postingUrl")
+                    or f"https://jobs.smartrecruiters.com/{self.company_identifier}/{ref}"
+                )
+                results.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=ref,
+                        title=str(row["name"]),
+                        company=self.company_name,
+                        location=location,
+                        country=str(location_data.get("country") or ""),
+                        remote_type=_remote_hint(row.get("name"), location),
+                        job_type=str((row.get("typeOfEmployment") or {}).get("label") or ""),
+                        source_url=job_url,
+                        application_url=job_url,
+                        posted_at=_published(row.get("releasedDate")),
+                        industry=str((row.get("industry") or {}).get("label") or ""),
+                        metadata={
+                            "attribution": self.attribution,
+                            "board": self.company_identifier,
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name,
+                results,
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+                page_count=1,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+def _load_board_registry(value: str | Path) -> dict[str, list[dict[str, str]]]:
+    try:
+        if isinstance(value, Path):
+            if not value.exists():
+                return {}
+            raw = value.read_text(encoding="utf-8")
+        else:
+            raw = value
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def configured_sources(names: list[str]) -> list[Any]:
+    sources: dict[str, Any] = {
+        "startupjobs": StartupJobsSource(),
+        "hackernews": HackerNewsHiringSource(),
+        "jobicy": JobicySource(),
+        "remotive": RemotiveSource(),
+        "arbeitnow": ArbeitnowSource(),
+    }
+    settings = get_settings()
+    board_source = (
+        settings.source_boards_json
+        if settings.source_boards_json.strip()
+        else settings.private_data_dir / "source_boards.json"
+    )
+    boards = _load_board_registry(board_source)
+    for board in boards.get("greenhouse", []):
+        if board.get("slug"):
+            sources[f"greenhouse:{board['slug']}"] = GreenhouseBoardSource(
+                board["slug"], board.get("company", "")
+            )
+    for board in boards.get("lever", []):
+        if board.get("slug"):
+            sources[f"lever:{board['slug']}"] = LeverBoardSource(
+                board["slug"], board.get("company", ""), board.get("region", "global")
+            )
+    for board in boards.get("ashby", []):
+        if board.get("slug"):
+            sources[f"ashby:{board['slug']}"] = AshbyBoardSource(
+                board["slug"], board.get("company", "")
+            )
+    for board in boards.get("smartrecruiters", []):
+        if board.get("slug"):
+            sources[f"smartrecruiters:{board['slug']}"] = SmartRecruitersBoardSource(
+                board["slug"], board.get("company", "")
+            )
+    return [
+        source
+        for name, source in sources.items()
+        if name in names or getattr(source, "name", "") in names
+    ]
