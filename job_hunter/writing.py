@@ -1,0 +1,201 @@
+"""Deterministic composition of cover letters and recruiter emails from verified facts.
+
+Every company reference is an exact quotation from the employer's own site or job
+posting, with its URL. Every candidate statement is copied from the imported CV.
+``check_claims`` rejects drafts containing numbers or technologies that do not appear
+in those sources.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import urlparse
+
+from job_hunter.cv_tailor import group_projects, merge_wrapped_lines
+from job_hunter.taxonomy import TECH_ALIASES, detect_tech
+
+AI_HOOK_RE = re.compile(
+    r"\b(?:ai|artificial intelligence|machine learning|ml|llms?|language models?|agents?|agentic|"
+    r"rag|nlp|computer vision|models?|automation|platform|product)\b",
+    re.I,
+)
+BOILERPLATE_RE = re.compile(
+    r"\b(?:cookie|privacy policy|terms of (?:use|service)|all rights reserved|subscribe|sign up|"
+    r"log ?in|javascript|copyright|©)\b",
+    re.I,
+)
+
+
+def _first_name(profile: dict[str, Any]) -> str:
+    return str(profile.get("full_name") or "").strip()
+
+
+def _degree_line(profile: dict[str, Any]) -> str:
+    education = [str(item) for item in profile.get("education") or []]
+    if not education:
+        return ""
+    return education[0].split("|", 1)[0].strip()
+
+
+def pick_company_hook(
+    research: dict[str, Any], job: dict[str, Any] | None, profile: dict[str, Any]
+) -> dict[str, str] | None:
+    """Choose one verified sentence about what the company builds (exact quote + URL)."""
+    candidates: list[tuple[int, str, str, str]] = []
+    cv_tech = detect_tech(" ".join(str(s) for s in profile.get("skills") or []))
+    for item in research.get("evidence") or []:
+        source = str(item.get("source", ""))
+        if source not in {
+            "company_website_ai_ml",
+            "company_website_meta_description",
+            "company_website_products",
+        }:
+            continue
+        sentence = " ".join(str(item.get("claim", "")).split())
+        url = str(item.get("url", ""))
+        if not (40 <= len(sentence) <= 280) or BOILERPLATE_RE.search(sentence) or not url:
+            continue
+        score = len(AI_HOOK_RE.findall(sentence)) + 2 * len(detect_tech(sentence) & cv_tech)
+        if source == "company_website_ai_ml":
+            score += 2
+        candidates.append((score, sentence, url, source))
+    if job and job.get("description"):
+        for sentence in re.split(r"(?<=[.!?])\s+", str(job["description"])):
+            sentence = " ".join(sentence.split())
+            if 40 <= len(sentence) <= 260 and AI_HOOK_RE.search(sentence) and re.search(
+                r"\b(?:we|our|company|team)\b", sentence, re.I
+            ) and not BOILERPLATE_RE.search(sentence):
+                candidates.append((len(AI_HOOK_RE.findall(sentence)), sentence, str(job.get("source_url") or ""), "job_posting"))
+                break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], len(item[1])))
+    score, sentence, url, source = candidates[0]
+    if score <= 0:
+        return None
+    return {"quote": sentence, "url": url, "source": source}
+
+
+def pick_highlights(profile: dict[str, Any], job: dict[str, Any], limit: int = 2) -> list[str]:
+    """One or two verified CV statements most relevant to the job (verbatim)."""
+    job_terms = detect_tech(f"{job.get('title', '')} {job.get('description', '')}")
+    pool: list[tuple[int, str]] = []
+    for role in profile.get("experience") or []:
+        for bullet in merge_wrapped_lines(role.get("bullets", [])):
+            pool.append((len(detect_tech(bullet) & job_terms) * 2 + 1, f"{bullet} ({role.get('title', '')}, {role.get('company', '')})"))
+    for project in group_projects(profile.get("projects") or []):
+        name = project["header"].split("|", 1)[0].strip()
+        text = f"{name}: {project['description']}" if project["description"] else name
+        pool.append((len(detect_tech(text) & job_terms) * 2, text))
+    pool.sort(key=lambda item: -item[0])
+    return [text for _, text in pool[:limit]]
+
+
+def compose_cover_letter(
+    profile: dict[str, Any],
+    job: dict[str, Any],
+    research: dict[str, Any] | None = None,
+    highlights: list[str] | None = None,
+) -> dict[str, Any]:
+    name = _first_name(profile)
+    hook = pick_company_hook(research or {}, job, profile)
+    highlights = highlights or pick_highlights(profile, job)
+    degree = _degree_line(profile)
+    location = str(profile.get("location") or "")
+    parts = [
+        f"Dear {job.get('company', '')} hiring team,",
+        "",
+        f"I am applying for the {job.get('title', '')} role. I am an AI engineer based in {location}"
+        + (f" and hold an {degree}." if degree else "."),
+    ]
+    if hook:
+        host = urlparse(hook["url"]).hostname or ""
+        parts += ["", f'Your {"site" if hook["source"] != "job_posting" else "posting"} describes: "{hook["quote"]}" ({host}). That is the kind of work I want to contribute to.']
+    if highlights:
+        parts += ["", "Relevant work from my CV:"] + [f"- {item}" for item in highlights]
+    parts += [
+        "",
+        "I am looking for remote work from India and my CV is attached. I would welcome the chance to discuss the role.",
+        "",
+        "Kind regards,",
+        name,
+    ]
+    return {"text": "\n".join(parts), "hook": hook, "highlights": highlights}
+
+
+def compose_outreach(
+    profile: dict[str, Any],
+    company: str,
+    research: dict[str, Any],
+    contact: dict[str, Any],
+    *,
+    job: dict[str, Any] | None = None,
+    mode: str = "vacancy",
+) -> dict[str, Any] | None:
+    """Company-specific recruiter email. Returns None when no verified hook exists."""
+    hook = pick_company_hook(research, job, profile)
+    if hook is None:
+        return None
+    name = _first_name(profile)
+    highlights = pick_highlights(profile, job or {"title": "AI engineer", "description": hook["quote"]})
+    degree = _degree_line(profile)
+    greeting_name = str(contact.get("name") or "").strip()
+    greeting = f"Dear {greeting_name}," if greeting_name else f"Dear {company} team,"
+    host = urlparse(hook["url"]).hostname or ""
+    if mode == "vacancy" and job:
+        subject = f"Application: {job.get('title', '')} — {name}"
+        ask = f"I am writing about the {job.get('title', '')} opening."
+        close = f"Would you consider me for the {job.get('title', '')} role? My CV is attached."
+    else:
+        subject = f"AI/ML engineer interested in {company} — {name}"
+        ask = f"I am writing to ask whether {company} is considering AI/ML engineers for current or future roles."
+        close = "If there is a relevant current or future opening, I would be grateful to be considered. My CV is attached."
+    links = " · ".join(
+        link for key, link in (profile.get("links") or {}).items() if link and key in {"github", "website"}
+    )
+    lines = [
+        greeting,
+        "",
+        f"I am {name}, an AI engineer based in {profile.get('location', '')}"
+        + (f" ({degree})." if degree else ".")
+        + f" {ask}",
+        "",
+        f'What drew me to {company}: your {"site" if hook["source"] != "job_posting" else "posting"} describes "{hook["quote"]}" ({host}).',
+    ]
+    if highlights:
+        lines += ["", "Relevant work from my CV:"] + [f"- {item}" for item in highlights]
+    lines += ["", close, "", "Kind regards,", name, str(profile.get("email") or "")]
+    if links:
+        lines.append(links)
+    body = "\n".join(line for line in lines if line is not None)
+    return {
+        "subject": subject,
+        "body": body.strip() + "\n",
+        "hook": hook,
+        "highlights": highlights,
+        "evidence_used": [hook, *[{"quote": item, "source": "candidate_cv"} for item in highlights]],
+    }
+
+
+def check_claims(text: str, *, profile: dict[str, Any], sources: list[str]) -> list[str]:
+    """Return violations: numbers or technologies not present in the CV or quoted sources."""
+    cv_text = " ".join(
+        [str(profile.get(key) or "") for key in ("full_name", "summary", "location", "email", "phone", "headline")]
+        + [str(item) for item in profile.get("skills") or []]
+        + [str(item) for item in profile.get("projects") or []]
+        + [str(item) for item in profile.get("education") or []]
+        + [str(link) for link in (profile.get("links") or {}).values()]
+        + [f"{r.get('title', '')} {r.get('company', '')} {r.get('dates', '')} {' '.join(r.get('bullets', []))}" for r in profile.get("experience") or []]
+    )
+    allowed = " ".join([cv_text, *sources])
+    allowed_compact = " ".join(allowed.split())
+    violations: list[str] = []
+    for number in set(re.findall(r"\b\d+(?:[.,]\d+)?%?", text)):
+        if number not in allowed_compact:
+            violations.append(f"Number not found in CV or cited sources: {number}")
+    allowed_tech = detect_tech(allowed_compact)
+    for tech in detect_tech(text) - allowed_tech:
+        if tech in TECH_ALIASES:
+            violations.append(f"Technology not found in CV or cited sources: {tech}")
+    return violations

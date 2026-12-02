@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 from job_hunter.agents.base import AgentService
+from job_hunter.config import get_settings
+from job_hunter.cv_tailor import (
+    merge_wrapped_lines,
+    tailor_cv,
+    verify_tailored_cv,
+    write_tailored_cv,
+)
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
 
 
 class ResumeTailoringAgent(AgentService):
     agent_name = "ResumeTailoringAgent"
     description = (
-        "Selects verified resume evidence for a role; never fabricates or edits source claims."
+        "Builds a job-specific CV (Markdown/DOCX/PDF) by reordering and prioritising verified CV "
+        "content only; the original CV is never modified and every line is traced back to it."
     )
 
     async def execute(self, message: AgentTaskMessage) -> AgentOutcome:
@@ -15,39 +23,47 @@ class ResumeTailoringAgent(AgentService):
         profile = self.profile(message)
         match = dict(job.get("match_details") or {})
         matched = [str(item) for item in match.get("matched_skills", [])]
-        skill_groups = profile.get("skill_groups") or {}
-        relevant_groups = []
-        for group, skills in skill_groups.items():
-            if any(skill.casefold() in {item.casefold() for item in matched} for skill in skills):
-                relevant_groups.append(group)
-        experiences = profile.get("experience") or []
-        projects = profile.get("projects") or []
-        evidence_bullets: list[str] = []
-        preferred_tokens = [item.casefold() for item in matched]
-        for entry in experiences:
-            for bullet in entry.get("bullets", []):
-                if (
-                    any(token in bullet.casefold() for token in preferred_tokens[:8])
-                    and bullet not in evidence_bullets
-                ):
-                    evidence_bullets.append(bullet)
-        project_evidence = [
-            str(item)
-            for item in projects
-            if any(token in str(item).casefold() for token in preferred_tokens[:8])
-        ]
-        if not evidence_bullets and experiences:
-            evidence_bullets = [
-                bullet for item in experiences[:2] for bullet in item.get("bullets", [])[:1]
-            ]
-        chosen = (evidence_bullets + project_evidence)[:5]
+        write_files = bool(message.payload.get("write_files", False))
+        cv = tailor_cv(profile, job, match)
+        truth = verify_tailored_cv(cv, profile)
+        selected = [
+            bullet for role in cv.experience for bullet in role["bullets"][:2]
+        ][:5] or merge_wrapped_lines(
+            [b for role in profile.get("experience") or [] for b in role.get("bullets", [])]
+        )[:3]
         data = {
-            "resume_variant": "base_resume",
-            "source_resume_path": profile.get("profile_sources", [{}])[0].get("relative_path", ""),
+            "resume_variant": "tailored" if write_files else "selection_only",
+            "source_resume_path": (profile.get("profile_sources") or [{}])[0].get("relative_path", ""),
+            "source_resume_sha256": (profile.get("profile_sources") or [{}])[0].get("sha256", ""),
             "matched_skills": matched,
-            "relevant_skill_groups": relevant_groups,
-            "selected_verified_bullets": chosen,
+            "key_skills": cv.key_skills,
+            "selected_verified_bullets": selected,
+            "changes": cv.changes,
+            "truth_check": truth,
+            "material_change": bool(truth["content_removed"] or cv.changes.get("content_added")),
             "variant_created": False,
-            "reason": "Only existing resume wording was selected; no resume file was changed.",
+            "files": {},
+            "content_sha256": truth["rendered_sha256"],
         }
-        return AgentOutcome(status=TaskStatus.COMPLETED, data=data, reason=data["reason"])
+        if not truth["passed"]:
+            return AgentOutcome(
+                status=TaskStatus.NEEDS_RESEARCH,
+                data=data,
+                reason="Tailored CV failed the truthfulness check; no file was written.",
+            )
+        if write_files:
+            job_id = job.get("id") or "adhoc"
+            directory = get_settings().tailored_cv_dir / f"job_{job_id}"
+            stem = f"cv_job{job_id}_{truth['rendered_sha256'][:10]}"
+            files = write_tailored_cv(cv, directory, stem)
+            data["files"] = files
+            data["variant_created"] = True
+        return AgentOutcome(
+            status=TaskStatus.COMPLETED,
+            data=data,
+            reason=(
+                "Tailored CV written (reordered verified content only)."
+                if write_files
+                else "Selected verified CV evidence for this role; no file written."
+            ),
+        )

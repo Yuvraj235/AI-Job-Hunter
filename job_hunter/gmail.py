@@ -16,9 +16,12 @@ import httpx
 from job_hunter.config import Settings
 
 GMAIL_COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
+GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_DRAFTS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
+GMAIL_THREADS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/threads"
+GMAIL_PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
 
 
 class GmailIntegrationError(RuntimeError):
@@ -26,7 +29,9 @@ class GmailIntegrationError(RuntimeError):
 
 
 class GmailDraftClient:
-    """Local Gmail OAuth and create-draft client; it deliberately has no send method."""
+    """Local Gmail OAuth client: create drafts, and — only when the central PermissionGuard
+    allows it — send an already-reviewed draft. Reply detection needs the optional
+    read-only scope (GMAIL_REPLY_TRACKING_ENABLED=true)."""
 
     def __init__(self, settings: Settings, client: httpx.Client | None = None):
         self.settings = settings
@@ -38,6 +43,18 @@ class GmailDraftClient:
         return bool(
             self.settings.google_oauth_client_id and self.settings.google_oauth_client_secret
         )
+
+    @property
+    def scopes(self) -> list[str]:
+        scopes = [GMAIL_COMPOSE_SCOPE]
+        if getattr(self.settings, "gmail_reply_tracking_enabled", False):
+            scopes.append(GMAIL_READONLY_SCOPE)
+        return scopes
+
+    @property
+    def reply_tracking_ready(self) -> bool:
+        token = self._load_token() or {}
+        return self.connected and GMAIL_READONLY_SCOPE in token.get("scope", "")
 
     @property
     def connected(self) -> bool:
@@ -59,7 +76,7 @@ class GmailDraftClient:
                 "client_id": self.settings.google_oauth_client_id,
                 "redirect_uri": self.settings.google_oauth_redirect_uri,
                 "response_type": "code",
-                "scope": GMAIL_COMPOSE_SCOPE,
+                "scope": " ".join(self.scopes),
                 "access_type": "offline",
                 "prompt": "consent",
                 "state": state,
@@ -128,6 +145,71 @@ class GmailDraftClient:
         if not draft_id:
             raise GmailIntegrationError("Gmail accepted the request but returned no draft ID.")
         return str(draft_id)
+
+    def send_draft(self, draft_id: str, *, permission) -> dict[str, str]:
+        """Send an existing draft. ``permission`` must be an allowed PermissionDecision for
+        OutboundAction.EMAIL_SEND or FOLLOW_UP_SEND; anything else is refused here too."""
+        if permission is None or not getattr(permission, "allowed", False) or getattr(
+            permission, "action", ""
+        ) not in {"email_send", "follow_up_send"}:
+            raise GmailIntegrationError("Sending is not permitted by the central permission guard.")
+        token = self._access_token()
+        response = self.client.post(
+            f"{GMAIL_DRAFTS_URL}/send",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"id": draft_id},
+        )
+        if response.is_error:
+            raise GmailIntegrationError(f"Gmail send failed (HTTP {response.status_code}).")
+        payload = response.json()
+        labels = payload.get("labelIds") or []
+        if not payload.get("id") or "SENT" not in labels:
+            raise GmailIntegrationError("Gmail did not confirm the message as sent.")
+        return {"message_id": str(payload["id"]), "thread_id": str(payload.get("threadId") or "")}
+
+    def get_draft_message(self, draft_id: str) -> dict:
+        token = self._access_token()
+        response = self.client.get(
+            f"{GMAIL_DRAFTS_URL}/{draft_id}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"format": "minimal"},
+        )
+        if response.is_error:
+            raise GmailIntegrationError(f"Gmail draft lookup failed (HTTP {response.status_code}).")
+        message = response.json().get("message") or {}
+        return {"message_id": str(message.get("id") or ""), "thread_id": str(message.get("threadId") or "")}
+
+    def thread_reply(self, thread_id: str) -> dict | None:
+        """Return the first message in the thread not sent by this account, if any."""
+        if not self.reply_tracking_ready:
+            raise GmailIntegrationError("Reply tracking needs the Gmail read-only scope; reconnect Gmail.")
+        token = self._access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        me = self.client.get(GMAIL_PROFILE_URL, headers=headers)
+        if me.is_error:
+            raise GmailIntegrationError(f"Gmail profile lookup failed (HTTP {me.status_code}).")
+        own = str(me.json().get("emailAddress") or "").casefold()
+        response = self.client.get(
+            f"{GMAIL_THREADS_URL}/{thread_id}",
+            headers=headers,
+            params={"format": "metadata", "metadataHeaders": ["From", "Date", "Subject"]},
+        )
+        if response.is_error:
+            raise GmailIntegrationError(f"Gmail thread lookup failed (HTTP {response.status_code}).")
+        for message in response.json().get("messages") or []:
+            values = {
+                header.get("name", "").casefold(): header.get("value", "")
+                for header in (message.get("payload") or {}).get("headers") or []
+            }
+            sender = values.get("from", "").casefold()
+            if own and own not in sender and "SENT" not in (message.get("labelIds") or []):
+                return {
+                    "message_id": str(message.get("id") or ""),
+                    "from": values.get("from", ""),
+                    "date": values.get("date", ""),
+                    "internal_date": str(message.get("internalDate") or ""),
+                }
+        return None
 
     def _access_token(self) -> str:
         if not self.configured:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -44,7 +45,48 @@ NON_EMPLOYER_HOSTS = (
     "personio.de",
     "myworkdayjobs.com",
     "workdayjobs.com",
+    "himalayas.app",
+    "remoteok.com",
+    "remoteok.io",
+    "weworkremotely.com",
+    "workingnomads.com",
+    "news.ycombinator.com",
+    "glassdoor.com",
+    "ziprecruiter.com",
+    "monster.com",
+    "naukri.com",
 )
+HN_SEEKING = re.compile(
+    r"^\s*(?:seeking\s+(?:work|freelanc\w*|contract\w*|employment)|wants\s+to\s+be\s+hired|"
+    r"looking\s+for\s+work)\b",
+    re.I,
+)
+HN_ROLE_WORDS = re.compile(
+    r"\b(?:engineers?|scientists?|developers?|researchers?|lead|manager|architect|founding|"
+    r"head of|intern(?:ship)?|analyst|specialist|programmer|sre|devops|mlops)\b",
+    re.I,
+)
+HN_LOCATION_WORDS = re.compile(
+    r"\b(?:remote|onsite|on-site|on site|hybrid|in-office|in office|worldwide|anywhere|global|"
+    r"relocation|visa|india|usa?|united states|uk|united kingdom|europe|eu|emea|apac|latam|"
+    r"americas|canada|toronto|vancouver|montreal|london|berlin|munich|paris|amsterdam|"
+    r"netherlands|germany|france|spain|madrid|barcelona|lisbon|portugal|dublin|ireland|zurich|"
+    r"switzerland|stockholm|sweden|denmark|copenhagen|norway|oslo|finland|helsinki|poland|warsaw|"
+    r"singapore|tokyo|japan|seoul|korea|taiwan|taipei|china|shanghai|beijing|hong kong|sydney|"
+    r"melbourne|australia|new zealand|dubai|uae|israel|tel aviv|bangalore|bengaluru|mumbai|"
+    r"delhi|hyderabad|pune|chennai|noida|gurgaon|gurugram|nyc|new york|sf|san francisco|"
+    r"bay area|seattle|boston|austin|chicago|los angeles|la|denver|atlanta|miami|utc|est|pst|"
+    r"cet|timezone|time zone)\b",
+    re.I,
+)
+HN_TECH_WORDS = re.compile(
+    r"\b(?:python|pytorch|tensorflow|jax|aws|gcp|azure|react|typescript|javascript|golang|go|"
+    r"rust|kubernetes|k8s|docker|sql|postgres(?:ql)?|java|kotlin|swift|c\+\+|c#|node(?:\.js)?|"
+    r"ruby|rails|django|fastapi|spark|kafka|terraform|llms?|rag|langchain|cuda|scala|elixir|"
+    r"php|vue|angular|next\.js|graphql|redis|mongodb|snowflake|airflow|dbt)\b",
+    re.I,
+)
+HN_URL_IN_COMPANY = re.compile(r"\(\s*https?://[^)]*\)|https?://\S+", re.I)
 
 
 def _published(value: Any) -> datetime | None:
@@ -79,15 +121,132 @@ def _remote_hint(*values: Any) -> str:
     return "unknown"
 
 
-def _explicit_employer_hiring_link(raw_comment: str, company: str) -> tuple[str, str]:
-    """Keep direct hiring links only when their public host matches the employer name."""
-    soup = BeautifulSoup(raw_comment, "html.parser")
-    visible_text = soup.get_text(" ", strip=True)
-    company_tokens = {
+def _company_tokens(company: str) -> set[str]:
+    return {
         token
         for token in re.findall(r"[a-z0-9]+", company.casefold())
         if len(token) >= 4 and token not in {"company", "group", "software", "technology"}
     }
+
+
+def _is_non_employer_host(host: str) -> bool:
+    host = host.casefold().rstrip(".")
+    return any(host == domain or host.endswith(f".{domain}") for domain in NON_EMPLOYER_HOSTS)
+
+
+def employer_homepage(url: str, company: str) -> str:
+    """Return the employer homepage for ``url`` only when its host matches the company name.
+
+    Used for employer-supplied website links on aggregator listings. Job boards, ATS hosts,
+    credentials, non-standard ports and hosts unrelated to the employer name are rejected.
+    """
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").casefold().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not host
+        or parsed.username
+        or parsed.password
+        or port not in {None, 80, 443}
+        or _is_non_employer_host(host)
+    ):
+        return ""
+    host_labels = re.findall(r"[a-z0-9]+", host.removeprefix("www."))
+    if not _company_tokens(company).intersection(host_labels):
+        return ""
+    return urlunparse((parsed.scheme, host, "/", "", "", ""))
+
+
+def _startupjobs_location(raw_description: str) -> tuple[str, str, str]:
+    """Parse the trailing "Remote, India · $X – $Y per year" line of a Startup Jobs item.
+
+    Returns (location, country, salary_text); empty strings when the last line is not a
+    recognisable location line. The country is the text after the last comma.
+    """
+    text = raw_description or ""
+    if "<" in text and ">" in text:
+        text = BeautifulSoup(text, "html.parser").get_text("\n")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "", "", ""
+    last = lines[-1]
+    location, _, salary = (part.strip() for part in last.partition(" · "))
+    if not location or len(location) > 60:
+        return "", "", ""
+    is_remote_line = bool(re.fullmatch(r"Remote(?:,\s*[^.!?]+)?", location, re.I))
+    is_place_line = bool(
+        re.fullmatch(r"[A-Z][\w .'’()-]*(?:,\s*[\w .'’()-]+)+", location)
+    ) and not re.search(r"[.!?]$", location.removesuffix("U.S.").removesuffix("U.K."))
+    if not (is_remote_line or is_place_line):
+        return "", "", ""
+    country = location.rsplit(",", 1)[1].strip() if "," in location else ""
+    return location, country, salary
+
+
+def _hn_header(raw_comment: str) -> str:
+    """The first line/paragraph of an HN comment: the conventional `Company | Role | …` header."""
+    for chunk in re.split(r"<p>|</p>|<br\s*/?>|\n", raw_comment, flags=re.I):
+        text = strip_html(chunk).strip()
+        if text:
+            return text
+    return ""
+
+
+def _clean_hn_company(value: str) -> str:
+    cleaned = HN_URL_IN_COMPANY.sub(" ", value)
+    cleaned = re.sub(r"\(\s*\)", " ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip(" -–—:,")
+
+
+def _looks_like_tech_stack(value: str) -> bool:
+    return value.count(",") >= 2 and len(HN_TECH_WORDS.findall(value)) >= 2
+
+
+def _hn_is_location(value: str) -> bool:
+    return bool(
+        HN_LOCATION_WORDS.search(value) or re.search(r"\([A-Za-z ,/:]+\)", value)
+    ) and not _looks_like_tech_stack(value)
+
+
+def _hn_fields(header: str) -> tuple[str, str, str, bool] | None:
+    """Return (company, title, location, title_from_role_field) from an HN header.
+
+    Returns None for non-job posts such as "SEEKING WORK" comments.
+    """
+    fields = [field.strip() for field in header.split("|")]
+    fields = [field for field in fields if field]
+    if len(fields) < 2 or HN_SEEKING.search(fields[0]):
+        return None
+    company = _clean_hn_company(fields[0])
+    rest = fields[1:]
+    plain = [field for field in rest if not _looks_like_tech_stack(field)]
+    role_field = next((field for field in plain if HN_ROLE_WORDS.search(field)), "")
+    title = (
+        role_field
+        or next(
+            (
+                field
+                for field in plain
+                if AI_ROLE_TERMS.search(field) and not _hn_is_location(field)
+            ),
+            "",
+        )
+        or next((field for field in plain if not _hn_is_location(field)), "")
+        or rest[0]
+    )
+    location = next((field for field in rest if field != title and _hn_is_location(field)), "")
+    return company, title, location, bool(role_field)
+
+
+def _explicit_employer_hiring_link(raw_comment: str, company: str) -> tuple[str, str]:
+    """Keep direct hiring links only when their public host matches the employer name."""
+    soup = BeautifulSoup(raw_comment, "html.parser")
+    visible_text = soup.get_text(" ", strip=True)
+    company_tokens = _company_tokens(company)
     candidates: list[tuple[str, str]] = []
     for match in PUBLIC_URL.finditer(visible_text):
         context = visible_text[max(0, match.start() - 120) : match.start()]
@@ -237,6 +396,29 @@ def _arbeitnow(raw: dict[str, Any]) -> JobInput | None:
 class _HttpSource:
     name = "source"
     attribution = ""
+    method = "public JSON API"
+    rate_limited = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Wrap each adapter's fetch so every result carries method/rate-limit health data."""
+        super().__init_subclass__(**kwargs)
+        fetch = cls.__dict__.get("fetch")
+        if fetch is None or getattr(fetch, "_health_wrapped", False):
+            return
+
+        @functools.wraps(fetch)
+        async def wrapped(self, limit: int = 100) -> SourceFetchResult:
+            self.rate_limited = False
+            result = await fetch(self, limit)
+            if not result.method:
+                result.method = self.method
+            result.rate_limited = bool(result.rate_limited or self.rate_limited)
+            if not result.raw_count:
+                result.raw_count = len(result.jobs)
+            return result
+
+        wrapped._health_wrapped = True  # type: ignore[attr-defined]
+        cls.fetch = wrapped  # type: ignore[method-assign]
 
     async def _get_response(
         self,
@@ -255,6 +437,8 @@ class _HttpSource:
                     headers={"User-Agent": USER_AGENT, "Accept": accept},
                 ) as client:
                     response = await client.get(url, params=params)
+                if response.status_code == 429:
+                    self.rate_limited = True
                 if response.status_code == 429 or response.status_code >= 500:
                     if attempt + 1 < attempts:
                         retry_after = response.headers.get("Retry-After", "")
@@ -288,6 +472,7 @@ class _HttpSource:
 class StartupJobsSource(_HttpSource):
     name = "startupjobs"
     attribution = "Startup Jobs (RSS attribution required)"
+    method = "public RSS feed"
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -297,7 +482,8 @@ class StartupJobsSource(_HttpSource):
             )
             root = ET.fromstring(feed)
             results: list[JobInput] = []
-            for item in root.findall(".//item")[: min(limit, 50)]:
+            items = root.findall(".//item")[: min(limit, 50)]
+            for item in items:
                 title_text = item.findtext("title") or ""
                 if " at " not in title_text:
                     continue
@@ -309,17 +495,20 @@ class StartupJobsSource(_HttpSource):
                     or not url.startswith("https://startup.jobs/")
                 ):
                     continue
-                description = strip_html(item.findtext("description") or "")
+                raw_description = item.findtext("description") or ""
+                description = strip_html(raw_description)
                 if not AI_ROLE_TERMS.search(f"{title} {description}"):
                     continue
                 categories = [node.text or "" for node in item.findall("category")]
+                location, country, salary_text = _startupjobs_location(raw_description)
                 results.append(
                     JobInput(
                         source=self.name,
                         source_job_id=item.findtext("guid") or url,
                         title=title.strip(),
                         company=company.strip(),
-                        location="Remote; geography unspecified",
+                        location=location or "Remote; geography unspecified",
+                        country=country,
                         remote_type="remote",
                         description=description,
                         source_url=url,
@@ -329,6 +518,8 @@ class StartupJobsSource(_HttpSource):
                         metadata={
                             "attribution": self.attribution,
                             "source_feed": "Startup Jobs RSS",
+                            "location_line": location,
+                            "salary_text": salary_text,
                         },
                     )
                 )
@@ -338,6 +529,7 @@ class StartupJobsSource(_HttpSource):
                 fetched_at=datetime.now(UTC),
                 attribution=self.attribution,
                 page_count=1,
+                raw_count=len(items),
             )
         except Exception as exc:  # noqa: BLE001
             return SourceFetchResult(
@@ -351,6 +543,7 @@ class StartupJobsSource(_HttpSource):
 class HackerNewsHiringSource(_HttpSource):
     name = "hackernews"
     attribution = "Hacker News public hiring comments"
+    method = "public Algolia HN Search API"
     ai_terms = AI_ROLE_TERMS
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
@@ -383,21 +576,23 @@ class HackerNewsHiringSource(_HttpSource):
                 params={"tags": f"comment,story_{story_id}", "hitsPerPage": min(limit * 3, 1000)},
             )
             results: list[JobInput] = []
+            top_level = 0
             for row in comments.get("hits", []):
                 if str(row.get("parent_id") or "") != story_id:
                     continue
+                top_level += 1
                 raw_comment = str(row.get("comment_text") or "")
                 body = strip_html(raw_comment)
-                fields = [field.strip() for field in body.split("|")]
-                if len(fields) < 2 or not self.ai_terms.search(body):
+                header = _hn_header(raw_comment)
+                parsed_fields = _hn_fields(header if "|" in header else body)
+                if parsed_fields is None or not self.ai_terms.search(body):
                     continue
-                company, title = fields[0], fields[1]
+                company, title, location, title_from_role_field = parsed_fields
                 if not company or not title or len(company) > 160 or len(title) > 240:
                     continue
                 comment_id = str(row.get("objectID") or "")
                 if not comment_id.isdigit():
                     continue
-                location = fields[2] if len(fields) > 2 else ""
                 source_url = f"https://news.ycombinator.com/item?id={comment_id}"
                 company_url, application_url = _explicit_employer_hiring_link(raw_comment, company)
                 recruiting_email_match = POSTING_EMAIL.search(body)
@@ -418,6 +613,9 @@ class HackerNewsHiringSource(_HttpSource):
                         metadata={
                             "attribution": self.attribution,
                             "thread_title": hit.get("title", ""),
+                            "title_confidence": "role_field"
+                            if title_from_role_field
+                            else "inferred",
                             "thread_url": f"https://news.ycombinator.com/item?id={story_id}",
                             "comment_id": comment_id,
                             "recruiting_email": (
@@ -441,6 +639,7 @@ class HackerNewsHiringSource(_HttpSource):
                 fetched_at=datetime.now(UTC),
                 attribution=self.attribution,
                 page_count=2,
+                raw_count=top_level,
             )
         except Exception as exc:  # noqa: BLE001
             return SourceFetchResult(
@@ -550,6 +749,7 @@ class ArbeitnowSource(_HttpSource):
 class GreenhouseBoardSource(_HttpSource):
     name = "greenhouse"
     attribution = "Greenhouse job board"
+    method = "public ATS posting API"
 
     def __init__(self, board_token: str, company_name: str = "", company_url: str = ""):
         self.board_token = board_token
@@ -599,6 +799,7 @@ class GreenhouseBoardSource(_HttpSource):
 class LeverBoardSource(_HttpSource):
     name = "lever"
     attribution = "Lever job board"
+    method = "public ATS posting API"
 
     def __init__(
         self,
@@ -668,6 +869,7 @@ class LeverBoardSource(_HttpSource):
 class AshbyBoardSource(_HttpSource):
     name = "ashby"
     attribution = "Ashby job board"
+    method = "public ATS posting API"
 
     def __init__(self, board_name: str, company_name: str = "", company_url: str = ""):
         self.board_name = board_name
@@ -731,6 +933,7 @@ class AshbyBoardSource(_HttpSource):
 class SmartRecruitersBoardSource(_HttpSource):
     name = "smartrecruiters"
     attribution = "SmartRecruiters public Posting API"
+    method = "public ATS posting API"
 
     def __init__(self, company_identifier: str, company_name: str = "", company_url: str = ""):
         self.company_identifier = company_identifier
@@ -802,6 +1005,7 @@ class SmartRecruitersBoardSource(_HttpSource):
 class WorkableBoardSource(_HttpSource):
     name = "workable"
     attribution = "Workable public careers endpoint"
+    method = "public ATS careers endpoint"
 
     def __init__(self, subdomain: str, company_name: str, company_url: str = ""):
         self.subdomain = _ats_subdomain(subdomain)
@@ -873,6 +1077,7 @@ class WorkableBoardSource(_HttpSource):
 class PersonioBoardSource(_HttpSource):
     name = "personio"
     attribution = "Personio public XML job feed"
+    method = "public ATS XML feed"
 
     def __init__(self, subdomain: str, company_name: str, company_url: str = ""):
         self.subdomain = _ats_subdomain(subdomain)
@@ -946,13 +1151,50 @@ def _load_board_registry(value: str | Path) -> dict[str, list[dict[str, str]]]:
         return {}
 
 
-def configured_sources(names: list[str]) -> list[Any]:
+def _merge_boards(
+    configured: dict[str, list[dict[str, str]]],
+    discovered: dict[str, list[dict[str, str]]] | None,
+) -> dict[str, list[dict[str, str]]]:
+    """Merge discovered ATS boards into the configured registry; configured entries win."""
+    merged: dict[str, list[dict[str, str]]] = {
+        provider: [dict(item) for item in items if isinstance(item, dict)]
+        for provider, items in configured.items()
+        if isinstance(items, list)
+    }
+    for provider, items in (discovered or {}).items():
+        if not isinstance(items, list):
+            continue
+        existing = {str(item.get("slug", "")).casefold() for item in merged.get(provider, [])}
+        for item in items:
+            if not isinstance(item, dict) or not item.get("slug"):
+                continue
+            if str(item["slug"]).casefold() in existing:
+                continue
+            merged.setdefault(provider, []).append(dict(item))
+            existing.add(str(item["slug"]).casefold())
+    return merged
+
+
+def configured_sources(
+    names: list[str], discovered_boards: dict[str, list[dict[str, str]]] | None = None
+) -> list[Any]:
+    from job_hunter.sources.extra_sources import (
+        HimalayasSource,
+        RemoteOKSource,
+        WeWorkRemotelySource,
+        WorkingNomadsSource,
+    )
+
     sources: dict[str, Any] = {
         "startupjobs": StartupJobsSource(),
         "hackernews": HackerNewsHiringSource(),
         "jobicy": JobicySource(),
         "remotive": RemotiveSource(),
         "arbeitnow": ArbeitnowSource(),
+        "himalayas": HimalayasSource(),
+        "remoteok": RemoteOKSource(),
+        "weworkremotely": WeWorkRemotelySource(),
+        "workingnomads": WorkingNomadsSource(),
     }
     settings = get_settings()
     board_source = (
@@ -960,7 +1202,7 @@ def configured_sources(names: list[str]) -> list[Any]:
         if settings.source_boards_json.strip()
         else settings.private_data_dir / "source_boards.json"
     )
-    boards = _load_board_registry(board_source)
+    boards = _merge_boards(_load_board_registry(board_source), discovered_boards)
     for board in boards.get("greenhouse", []):
         if board.get("slug"):
             sources[f"greenhouse:{board['slug']}"] = GreenhouseBoardSource(

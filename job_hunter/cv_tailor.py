@@ -1,0 +1,437 @@
+"""Truth-preserving CV tailoring and rendering (Markdown, DOCX, PDF).
+
+Tailoring here means *selection and ordering of existing CV content*:
+* skill groups and the skills inside them are reordered by relevance to the job;
+* bullets inside each role, and projects, are reordered by relevance;
+* a "Key skills for this role" line lists only skills already in the CV.
+Employment history order, dates, titles, employers, metrics and the summary are kept
+verbatim. Nothing is invented. ``verify_tailored_cv`` proves every line traces back to
+the imported CV, and the original resume file is never modified.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from job_hunter.taxonomy import detect_tech
+
+CONTINUATION_RE = re.compile(r"^[a-z0-9(%~+&,;:]")
+PDF_REPLACEMENTS = {
+    "–": "-",
+    "—": "-",
+    "·": "|",
+    "→": "->",
+    "≥": ">=",
+    "≤": "<=",
+    "’": "'",
+    "‘": "'",
+    "“": '"',
+    "”": '"',
+    "•": "-",
+    "…": "...",
+    " ": " ",
+}
+
+
+def merge_wrapped_lines(lines: list[str]) -> list[str]:
+    """Re-join PDF-wrapped bullet lines (continuations start lowercase / with digits)."""
+    merged: list[str] = []
+    for raw in lines:
+        line = " ".join(str(raw).split())
+        if not line:
+            continue
+        if merged and (CONTINUATION_RE.match(line) or merged[-1].endswith(("+", ",", "–", "-", "("))):
+            merged[-1] = f"{merged[-1]} {line}"
+        else:
+            merged.append(line)
+    return merged
+
+
+def group_projects(lines: list[str]) -> list[dict[str, str]]:
+    projects: list[dict[str, str]] = []
+    for raw in lines:
+        line = " ".join(str(raw).split())
+        if not line:
+            continue
+        if " | " in line or not projects:
+            projects.append({"header": line, "description": ""})
+        else:
+            current = projects[-1]
+            current["description"] = f"{current['description']} {line}".strip()
+    return projects
+
+
+def normalize_skill_groups(groups: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Re-join skills that the importer split inside parentheses, e.g. 'RAGAS (faithfulness'."""
+    fixed: dict[str, list[str]] = {}
+    for name, items in (groups or {}).items():
+        out: list[str] = []
+        buffer = ""
+        for item in items:
+            piece = str(item).strip()
+            if buffer:
+                buffer = f"{buffer}, {piece}"
+                if buffer.count("(") <= buffer.count(")"):
+                    out.append(buffer)
+                    buffer = ""
+                continue
+            if piece.count("(") > piece.count(")"):
+                buffer = piece
+            else:
+                out.append(piece)
+        if buffer:
+            out.append(buffer)
+        fixed[name] = out
+    return fixed
+
+
+def _relevance(text: str, job_terms: set[str], keywords: set[str]) -> int:
+    hits = len(detect_tech(text) & job_terms) * 3
+    lowered = text.casefold()
+    hits += sum(1 for word in keywords if word in lowered)
+    return hits
+
+
+def _job_keywords(job: dict[str, Any]) -> set[str]:
+    words = re.findall(r"[a-z][a-z+#.-]{3,}", f"{job.get('title', '')} {job.get('description', '')}".casefold())
+    stop = {
+        "with", "that", "this", "will", "your", "have", "from", "they", "their", "about", "team",
+        "work", "working", "experience", "years", "role", "company", "including", "ability",
+        "strong", "skills", "must", "should", "would", "what", "more", "into", "also", "such",
+        "other", "within", "across", "using", "build", "building", "help", "join", "looking",
+    }
+    return {word for word in words if word not in stop}
+
+
+@dataclass
+class TailoredCV:
+    header: dict[str, Any]
+    summary: str
+    key_skills: list[str]
+    skill_groups: list[tuple[str, list[str]]]
+    experience: list[dict[str, Any]]
+    projects: list[dict[str, str]]
+    education: list[str]
+    publications: list[str]
+    achievements: list[str]
+    changes: dict[str, Any] = field(default_factory=dict)
+
+    def to_markdown(self) -> str:
+        h = self.header
+        contact = " · ".join(
+            item for item in [h.get("location"), h.get("email"), h.get("phone"),
+                              *[link for link in (h.get("links") or {}).values() if link]] if item
+        )
+        lines = [f"# {h.get('full_name', '')}", ""]
+        if h.get("headline"):
+            lines += [f"**{h['headline']}**", ""]
+        if contact:
+            lines += [contact, ""]
+        if self.summary:
+            lines += ["## Professional Summary", "", self.summary, ""]
+        if self.key_skills:
+            lines += [f"**Key skills for this role:** {', '.join(self.key_skills)}", ""]
+        lines += ["## Technical Skills", ""]
+        lines += [f"- **{name}:** {', '.join(items)}" for name, items in self.skill_groups]
+        lines += ["", "## Professional Experience", ""]
+        for role in self.experience:
+            meta = " · ".join(item for item in [role.get("company"), role.get("context"), role.get("dates")] if item)
+            lines += [f"### {role.get('title', '')}", f"*{meta}*", ""]
+            lines += [f"- {bullet}" for bullet in role.get("bullets", [])]
+            lines.append("")
+        if self.projects:
+            lines += ["## Key Projects", ""]
+            for project in self.projects:
+                lines.append(f"- **{project['header']}**" + (f" — {project['description']}" if project["description"] else ""))
+            lines.append("")
+        for title, items in (("Publications", self.publications), ("Education", self.education),
+                             ("Certifications & Achievements", self.achievements)):
+            if items:
+                lines += [f"## {title}", ""] + [f"- {item}" for item in items] + [""]
+        return "\n".join(lines).strip() + "\n"
+
+
+def tailor_cv(profile: dict[str, Any], job: dict[str, Any], match_details: dict[str, Any] | None = None) -> TailoredCV:
+    match_details = match_details or {}
+    job_text = f"{job.get('title', '')}\n{job.get('description', '')}"
+    job_terms = detect_tech(job_text)
+    keywords = _job_keywords(job)
+    groups = normalize_skill_groups(profile.get("skill_groups") or {})
+
+    def skill_score(skill: str) -> int:
+        return _relevance(skill, job_terms, keywords)
+
+    ordered_groups: list[tuple[str, list[str]]] = []
+    for name, items in groups.items():
+        ranked = sorted(items, key=lambda item: -skill_score(item))  # stable for ties
+        ordered_groups.append((name, ranked))
+    ordered_groups.sort(key=lambda pair: -sum(skill_score(item) for item in pair[1]))
+
+    all_skills = [item for _, items in ordered_groups for item in items]
+    key_skills = [item for item in all_skills if skill_score(item) > 0][:10]
+
+    experience: list[dict[str, Any]] = []
+    for role in profile.get("experience") or []:
+        bullets = merge_wrapped_lines(role.get("bullets", []))
+        ranked = sorted(bullets, key=lambda bullet: -_relevance(bullet, job_terms, keywords))
+        experience.append({**{k: role.get(k, "") for k in ("title", "company", "context", "dates")}, "bullets": ranked})
+
+    projects = group_projects(profile.get("projects") or [])
+    projects.sort(key=lambda item: -_relevance(f"{item['header']} {item['description']}", job_terms, keywords))
+
+    header = {
+        "full_name": profile.get("full_name", ""),
+        "headline": profile.get("headline", ""),
+        "email": profile.get("email", ""),
+        "phone": profile.get("phone", ""),
+        "location": profile.get("location", ""),
+        "links": {k: v for k, v in (profile.get("links") or {}).items() if v},
+    }
+    original_group_order = list(groups.keys())
+    changes = {
+        "operations": [
+            "Reordered skill groups and skills by relevance to the job.",
+            "Reordered bullets within each role and reordered projects by relevance.",
+            "Added a 'Key skills for this role' line containing only skills already in the CV.",
+        ],
+        "skill_group_order": {"original": original_group_order, "tailored": [name for name, _ in ordered_groups]},
+        "key_skills": key_skills,
+        "job_technologies_detected": sorted(job_terms),
+        "missing_required_not_added": match_details.get("missing_required", []),
+        "content_removed": False,
+        "content_added": False,
+        "employment_order_changed": False,
+    }
+    return TailoredCV(
+        header=header,
+        summary=str(profile.get("summary") or ""),
+        key_skills=key_skills,
+        skill_groups=ordered_groups,
+        experience=experience,
+        projects=projects,
+        education=[str(item) for item in profile.get("education") or []],
+        publications=[str(item) for item in profile.get("publications") or []],
+        achievements=[str(item) for item in profile.get("achievements") or []],
+        changes=changes,
+    )
+
+
+def verify_tailored_cv(cv: TailoredCV, profile: dict[str, Any]) -> dict[str, Any]:
+    """Prove that every statement in the tailored CV exists in the imported CV."""
+    violations: list[str] = []
+    source_blob = " ".join(
+        [str(profile.get("summary") or "")]
+        + [str(item) for item in profile.get("projects") or []]
+        + [str(b) for role in profile.get("experience") or [] for b in role.get("bullets", [])]
+    )
+    normalized_source = " ".join(source_blob.split())
+    source_skills = {
+        " ".join(str(item).split())
+        for items in normalize_skill_groups(profile.get("skill_groups") or {}).values()
+        for item in items
+    }
+    if cv.summary != str(profile.get("summary") or ""):
+        violations.append("Summary differs from the CV summary.")
+    for _, items in cv.skill_groups:
+        for item in items:
+            if " ".join(item.split()) not in source_skills:
+                violations.append(f"Skill not in CV: {item}")
+    for item in cv.key_skills:
+        if " ".join(item.split()) not in source_skills:
+            violations.append(f"Key skill not in CV: {item}")
+    original_roles = [(r.get("title"), r.get("company"), r.get("dates")) for r in profile.get("experience") or []]
+    tailored_roles = [(r.get("title"), r.get("company"), r.get("dates")) for r in cv.experience]
+    if original_roles != tailored_roles:
+        violations.append("Employment history (titles, employers, dates or order) changed.")
+    for role in cv.experience:
+        for bullet in role["bullets"]:
+            if " ".join(bullet.split()) not in normalized_source:
+                violations.append(f"Bullet not traceable to CV: {bullet[:80]}")
+    for project in cv.projects:
+        for part in (project["header"], project["description"]):
+            if part and " ".join(part.split()) not in normalized_source:
+                violations.append(f"Project text not traceable to CV: {part[:80]}")
+    numbers_in_cv = set(re.findall(r"\d+(?:\.\d+)?%?", normalized_source + " " + " ".join(source_skills)))
+    rendered = cv.to_markdown()
+    for number in set(re.findall(r"\d+(?:\.\d+)?%?", " ".join(b for r in cv.experience for b in r["bullets"]))):
+        if number not in numbers_in_cv:
+            violations.append(f"Metric not in CV: {number}")
+    original_bullets = sorted(" ".join(b.split()) for r in profile.get("experience") or [] for b in r.get("bullets", []))
+    tailored_joined = " ".join(" ".join(b.split()) for r in cv.experience for b in r["bullets"])
+    removed = [b for b in original_bullets if b not in tailored_joined]
+    return {
+        "passed": not violations,
+        "violations": violations,
+        "content_removed": bool(removed),
+        "rendered_sha256": hashlib.sha256(rendered.encode("utf-8")).hexdigest(),
+    }
+
+
+def _pdf_text(value: str, unicode_font: bool) -> str:
+    if unicode_font:
+        return value
+    for old, new in PDF_REPLACEMENTS.items():
+        value = value.replace(old, new)
+    return value.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_bytes(data)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def render_docx(cv: TailoredCV, path: Path) -> Path:
+    from docx import Document
+    from docx.shared import Pt
+
+    document = Document()
+    style = document.styles["Normal"]
+    style.font.name = "Calibri"
+    style.font.size = Pt(10)
+    document.add_heading(cv.header.get("full_name", ""), level=0)
+    if cv.header.get("headline"):
+        document.add_paragraph(cv.header["headline"]).runs[0].bold = True
+    contact = " · ".join(
+        item for item in [cv.header.get("location"), cv.header.get("email"), cv.header.get("phone"),
+                          *cv.header.get("links", {}).values()] if item
+    )
+    if contact:
+        document.add_paragraph(contact)
+    if cv.summary:
+        document.add_heading("Professional Summary", level=1)
+        document.add_paragraph(cv.summary)
+    if cv.key_skills:
+        paragraph = document.add_paragraph()
+        paragraph.add_run("Key skills for this role: ").bold = True
+        paragraph.add_run(", ".join(cv.key_skills))
+    document.add_heading("Technical Skills", level=1)
+    for name, items in cv.skill_groups:
+        paragraph = document.add_paragraph(style="List Bullet")
+        paragraph.add_run(f"{name}: ").bold = True
+        paragraph.add_run(", ".join(items))
+    document.add_heading("Professional Experience", level=1)
+    for role in cv.experience:
+        paragraph = document.add_paragraph()
+        paragraph.add_run(role.get("title", "")).bold = True
+        meta = " · ".join(item for item in [role.get("company"), role.get("context"), role.get("dates")] if item)
+        if meta:
+            paragraph.add_run(f" — {meta}").italic = True
+        for bullet in role["bullets"]:
+            document.add_paragraph(bullet, style="List Bullet")
+    if cv.projects:
+        document.add_heading("Key Projects", level=1)
+        for project in cv.projects:
+            paragraph = document.add_paragraph(style="List Bullet")
+            paragraph.add_run(project["header"]).bold = True
+            if project["description"]:
+                paragraph.add_run(f" — {project['description']}")
+    for title, items in (("Publications", cv.publications), ("Education", cv.education),
+                         ("Certifications & Achievements", cv.achievements)):
+        if items:
+            document.add_heading(title, level=1)
+            for item in items:
+                document.add_paragraph(item, style="List Bullet")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    document.save(str(path))
+    os.chmod(path, 0o600)
+    return path
+
+
+UNICODE_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+)
+
+
+def render_pdf(cv: TailoredCV, path: Path) -> Path | None:
+    try:
+        from fpdf import FPDF
+    except ImportError:
+        return None
+    pdf = FPDF(format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.set_margins(14, 12, 14)
+    pdf.add_page()
+    font_path = next((candidate for candidate in UNICODE_FONT_CANDIDATES if Path(candidate).is_file()), "")
+    unicode_font = bool(font_path)
+    family = "Helvetica"
+    if unicode_font:
+        pdf.add_font("CVFont", "", font_path)
+        pdf.add_font("CVFont", "B", font_path)
+        pdf.add_font("CVFont", "I", font_path)
+        family = "CVFont"
+    width = pdf.w - pdf.l_margin - pdf.r_margin
+
+    def text(value: str, size: float = 9.5, style: str = "", gap: float = 1.2) -> None:
+        pdf.set_font(family, style, size)
+        pdf.multi_cell(width, size * 0.48, _pdf_text(value, unicode_font), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(gap)
+
+    def heading(value: str) -> None:
+        pdf.ln(1.5)
+        text(value.upper(), 10.5, "B", 0.6)
+        pdf.set_draw_color(150, 160, 170)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+        pdf.ln(1.5)
+
+    text(cv.header.get("full_name", ""), 17, "B", 0.5)
+    if cv.header.get("headline"):
+        text(cv.header["headline"], 10, "B", 0.5)
+    contact = " | ".join(
+        item for item in [cv.header.get("location"), cv.header.get("email"), cv.header.get("phone"),
+                          *cv.header.get("links", {}).values()] if item
+    )
+    if contact:
+        text(contact, 8.5)
+    if cv.summary:
+        heading("Professional Summary")
+        text(cv.summary)
+    if cv.key_skills:
+        text("Key skills for this role: " + ", ".join(cv.key_skills), 9.5, "B")
+    heading("Technical Skills")
+    for name, items in cv.skill_groups:
+        text(f"{name}: {', '.join(items)}", 9)
+    heading("Professional Experience")
+    for role in cv.experience:
+        meta = " | ".join(item for item in [role.get("company"), role.get("context"), role.get("dates")] if item)
+        text(f"{role.get('title', '')} — {meta}", 9.8, "B", 0.6)
+        for bullet in role["bullets"]:
+            text(f"- {bullet}", 9, gap=0.6)
+        pdf.ln(0.8)
+    if cv.projects:
+        heading("Key Projects")
+        for project in cv.projects:
+            text(project["header"], 9.4, "B", 0.4)
+            if project["description"]:
+                text(project["description"], 9, gap=0.8)
+    for title, items in (("Publications", cv.publications), ("Education", cv.education),
+                         ("Certifications & Achievements", cv.achievements)):
+        if items:
+            heading(title)
+            for item in items:
+                text(f"- {item}", 9, gap=0.5)
+    _write_private(path, bytes(pdf.output()))
+    return path
+
+
+def write_tailored_cv(cv: TailoredCV, directory: Path, stem: str) -> dict[str, str]:
+    """Write Markdown, DOCX and (if fpdf2 is installed) PDF versions. Returns absolute paths."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    markdown_path = directory / f"{stem}.md"
+    _write_private(markdown_path, cv.to_markdown().encode("utf-8"))
+    docx_path = render_docx(cv, directory / f"{stem}.docx")
+    pdf_path = render_pdf(cv, directory / f"{stem}.pdf")
+    return {
+        "markdown_path": str(markdown_path),
+        "docx_path": str(docx_path),
+        "pdf_path": str(pdf_path) if pdf_path else "",
+    }
