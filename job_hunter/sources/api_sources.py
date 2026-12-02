@@ -1002,6 +1002,24 @@ class SmartRecruitersBoardSource(_HttpSource):
             )
 
 
+WORKABLE_UNPUBLISHED = {"draft", "closed", "archived", "unpublished"}
+
+
+def workable_location(row: dict[str, Any]) -> str:
+    """Location text from a Workable widget job (top-level city/state/country or locations)."""
+    legacy = row.get("location")
+    if isinstance(legacy, dict) and (legacy.get("location_str") or legacy.get("country")):
+        return str(legacy.get("location_str") or legacy.get("country") or "")
+    places = []
+    for place in row.get("locations") or [{"city": row.get("city"), "region": row.get("state"), "country": row.get("country")}]:
+        if isinstance(place, dict) and not place.get("hidden"):
+            parts = [str(place.get(key) or "") for key in ("city", "region", "country")]
+            text = ", ".join(dict.fromkeys(part for part in parts if part))
+            if text:
+                places.append(text)
+    return "; ".join(dict.fromkeys(places))
+
+
 class WorkableBoardSource(_HttpSource):
     name = "workable"
     attribution = "Workable public careers endpoint"
@@ -1021,7 +1039,9 @@ class WorkableBoardSource(_HttpSource):
             rows = payload.get("jobs", []) if isinstance(payload, dict) else []
             jobs: list[JobInput] = []
             for row in rows[:limit]:
-                if row.get("state") not in (None, "published"):
+                # In the public widget API "state" is the region (e.g. "Karnataka"); only an
+                # explicit publication state excludes a job.
+                if str(row.get("state") or "").casefold() in WORKABLE_UNPUBLISHED:
                     continue
                 location_data = row.get("location") or {}
                 if not isinstance(location_data, dict):
@@ -1029,13 +1049,11 @@ class WorkableBoardSource(_HttpSource):
                 source_url = str(row.get("url") or row.get("shortlink") or "")
                 if not row.get("title") or not source_url:
                     continue
+                telecommuting = row.get("telecommuting", location_data.get("telecommuting"))
                 remote_value = str(
-                    location_data.get("workplace_type")
-                    or ("remote" if location_data.get("telecommuting") else "")
+                    location_data.get("workplace_type") or ("remote" if telecommuting else "")
                 )
-                location = str(
-                    location_data.get("location_str") or location_data.get("country") or ""
-                )
+                location = workable_location(row)
                 jobs.append(
                     JobInput(
                         source=self.name,
@@ -1043,7 +1061,7 @@ class WorkableBoardSource(_HttpSource):
                         title=str(row["title"]),
                         company=self.company_name,
                         location=location,
-                        country=str(location_data.get("country") or ""),
+                        country=str(location_data.get("country") or row.get("country") or ""),
                         remote_type=_remote_hint(remote_value, location, row.get("description")),
                         job_type=str(row.get("employment_type") or ""),
                         description=strip_html(

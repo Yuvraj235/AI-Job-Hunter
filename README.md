@@ -28,7 +28,7 @@ Open <http://localhost:8501>. Discovery runs weekdays at 08:00 IST through n8n; 
 | Stage | What it does |
 | --- | --- |
 | Discovery | 9 public sources (Startup Jobs RSS, HN "Who is hiring", Jobicy, Remotive, Arbeitnow, Himalayas incl. `country=India`, Remote OK, We Work Remotely, Working Nomads) + employer ATS boards (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Personio) configured or discovered automatically. AI/ML relevance filter before the 100-listing cap; ≤3 listings per company; per-source health |
-| Company first | Finds the same vacancy on the employer's own ATS board (exact title match) and re-judges it on the employer's text; registers the board for future scans; researches official websites (about, products, AI capabilities, tech mentioned, careers, open roles, HQ, remote policy, India hiring evidence, ranked recruitment contacts, contact forms, speculative-application signals) with evidence URLs and dates; unknowns stay `unknown` |
+| Company first | Finds the same vacancy on the employer's own ATS board (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Personio; boards already known for the company first; title match plus employer-name check where the board reports one) and re-judges it on the employer's text; registers the board for future scans; researches official websites (about, products, AI capabilities, tech mentioned, careers, open roles, HQ, remote policy, India hiring evidence, ranked recruitment contacts, contact forms, speculative-application signals) with evidence URLs and dates; unknowns stay `unknown` |
 | Eligibility | `ELIGIBLE_CONFIRMED`, `ELIGIBLE_CONTRACTOR`, `ELIGIBLE_EOR`, `INELIGIBLE`, `UNKNOWN_REQUIRES_REVIEW` with quote, URL, confidence, date; packets need confidence ≥ 0.8 |
 | Matching | Fit-only score (role, required/preferred skills, experience & seniority, domain, education, arrangement, startup); missing requirements and disqualifiers; ≥70 to prepare. Eligibility is a separate hard gate |
 | Preparation | Tailored CV (MD/DOCX/PDF, truth-checked, original untouched), cover letter, truthful answers, company-specific outreach draft → `AWAITING_APPROVAL` |
@@ -50,7 +50,7 @@ Open <http://localhost:8501>. Discovery runs weekdays at 08:00 IST through n8n; 
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q      # 160 tests, no network
+.venv/bin/python -m pytest -q      # 171 tests, no network
 .venv/bin/ruff check .
 LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose up -d --build api dashboard   # deploy code changes
 ```

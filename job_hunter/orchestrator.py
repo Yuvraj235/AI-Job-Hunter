@@ -71,6 +71,7 @@ from job_hunter.sources import (
     find_official_posting,
     verify_vacancy,
 )
+from job_hunter.sources.ats import OFFICIAL_LOOKUP_VERSION
 from job_hunter.statuses import (
     ApplicationStatus,
     PipelineStatus,
@@ -183,7 +184,8 @@ class PersistentOrchestrator:
         self.company_research_remaining = max(0, self.settings.company_research_budget)
         self._research_cache: dict[str, dict[str, Any]] = {}
         self.speculative_remaining = SPECULATIVE_DRAFTS_PER_SCAN
-        self.official_lookups_remaining = 30
+        self.official_lookups_remaining = max(0, self.settings.official_lookup_budget)
+        self._board_cache: dict[tuple[str, str], Any] = {}
 
     # ------------------------------------------------------------------ agents
     async def run_agent(
@@ -465,22 +467,63 @@ class PersistentOrchestrator:
                 }
                 return
 
-    async def _find_official_posting(self, job: Job) -> bool:
+    def _known_boards(self, job: Job) -> list[tuple[str, str]]:
+        """ATS boards already tied to this company (from its website or an earlier match)."""
+        rows = self.session.scalars(
+            select(AtsBoard).where(AtsBoard.company_key == company_key(job.company), AtsBoard.status == "active")
+        ).all()
+        return [(row.provider, row.slug) for row in rows]
+
+    def _recently_not_found(self, job: Job) -> bool:
+        metadata = job.metadata_json or {}
+        meta = metadata.get("official_posting_lookup_meta") or {}
+        if metadata.get("official_posting_lookup") != "not_found" or meta.get("version") != OFFICIAL_LOOKUP_VERSION:
+            return False
+        try:
+            checked = datetime.fromisoformat(str(meta.get("checked_at")))
+        except ValueError:
+            return False
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=UTC)
+        return datetime.now(UTC) - checked < timedelta(days=self.settings.official_lookup_retry_days)
+
+    async def _find_official_posting(self, job: Job, *, force: bool = False) -> bool:
         """Company-first: confirm an aggregator listing on the employer's own ATS board.
 
         When found, the employer's own location and text replace the aggregator's (the
         aggregator copy is kept in metadata) so eligibility is re-judged on official data.
+        A miss is not retried for ``OFFICIAL_LOOKUP_RETRY_DAYS`` unless forced (recheck).
         """
+        if not force and self._recently_not_found(job):
+            return False
         if self.official_lookups_remaining <= 0:
             return False
         self.official_lookups_remaining -= 1
+        known = self._known_boards(job)
+        report: dict[str, Any] = {}
         try:
-            found = await find_official_posting(job.company, job.title)
+            found = await find_official_posting(
+                job.company, job.title, known_boards=known, cache=self._board_cache, report=report
+            )
         except Exception as exc:  # noqa: BLE001
             logger.info("Official posting lookup failed for %s: %s", job.company, type(exc).__name__)
             return False
+        if not found and report.get("transient_failures"):
+            # Some boards could not be reached: not a confirmed miss, so the next scan retries.
+            logger.info("Official posting lookup for %s incomplete (%s boards unreachable).",
+                        job.company, report["transient_failures"])
+            return False
         if not found:
-            job.metadata_json = {**(job.metadata_json or {}), "official_posting_lookup": "not_found"}
+            job.metadata_json = {
+                **(job.metadata_json or {}),
+                "official_posting_lookup": "not_found",
+                "official_posting_lookup_meta": {
+                    "version": OFFICIAL_LOOKUP_VERSION,
+                    "checked_at": datetime.now(UTC).isoformat(),
+                    "known_boards": [f"{provider}:{slug}" for provider, slug in known],
+                    "boards_checked": report.get("boards_checked", 0),
+                },
+            }
             self.session.commit()
             return False
         job.metadata_json = {
@@ -768,7 +811,7 @@ class PersistentOrchestrator:
             job.application_url = ""
         if force_official_lookup and not job.application_url:
             self.official_lookups_remaining = max(self.official_lookups_remaining, 1)
-            await self._find_official_posting(job)
+            await self._find_official_posting(job, force=True)
         await self.process_job(job, uuid4())
         return job
 

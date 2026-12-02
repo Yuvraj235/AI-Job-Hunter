@@ -8,6 +8,7 @@ be added to future scans. Only documented public posting endpoints are used.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
@@ -16,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
-from job_hunter.sources.api_sources import _HttpSource
+from job_hunter.sources.api_sources import WORKABLE_UNPUBLISHED, _HttpSource, workable_location
 
 SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$")
 SUBDOMAIN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -330,11 +331,31 @@ async def fetch_greenhouse_questions(slug: str, job_id: str) -> list[dict[str, A
 
 # ---------------------------------------------------------------------------
 # Company-first verification of aggregator listings.
+#
+# An aggregator listing is linked to an employer board only when that board's public
+# posting API lists a job with the same title. Board names are either already known for the
+# company (registered from its website or an earlier match) or derived from the company name;
+# a derived name is never trusted on its own: the title must match, and where the board
+# reports an employer name that name must match too.
+OFFICIAL_LOOKUP_VERSION = 2
+LOOKUP_PROVIDERS = ("greenhouse", "lever", "ashby", "smartrecruiters", "workable", "personio")
+LEGAL_SUFFIXES = re.compile(
+    r"\b(?:inc|llc|ltd|limited|gmbh|ag|sa|bv|pty|corp|corporation|co|company|plc|pvt|private)\b\.?",
+    re.I,
+)
 COMPANY_SUFFIXES = re.compile(
     r"\b(?:inc|llc|ltd|limited|gmbh|ag|sa|bv|pty|corp|corporation|co|company|plc|pvt|private|"
     r"technologies|technology|labs|operations|group|holdings|hq)\b\.?",
     re.I,
 )
+SALARY_FRAGMENT = re.compile(
+    r"(?:\bup\s*to\b|\bupto\b)?\s*[$€£₹]\s*\d[\d,.]*\s*[km]?\b(?:\s*/\s*(?:hr|hour|h|yr|year|month|mo)\b)?",
+    re.I,
+)
+# Words that describe the arrangement rather than the role. Dropped only for the relaxed
+# comparison, which must also be unambiguous on the board. Places are never dropped.
+ARRANGEMENT_WORDS = {"remote", "fully", "hybrid", "worldwide", "anywhere", "global", "wfh", "100"}
+BoardCache = dict[tuple[str, str], "dict[str, Any] | None"]
 
 
 def _normalize_title(value: str) -> str:
@@ -342,76 +363,288 @@ def _normalize_title(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9+#]+", value.casefold()))
 
 
+def _relaxed_title(value: str) -> str:
+    value = SALARY_FRAGMENT.sub(" ", re.sub(r"\|.*$", " ", value or ""))
+    return " ".join(token for token in _normalize_title(value).split() if token not in ARRANGEMENT_WORDS)
+
+
+def _company_words(value: str, pattern: re.Pattern[str] = COMPANY_SUFFIXES) -> list[str]:
+    cleaned = re.sub(r"\(.*?\)|https?://\S+", " ", value or "")
+    return re.findall(r"[a-z0-9]+", pattern.sub(" ", cleaned).casefold())
+
+
+def same_employer(company: str, board_name: str) -> bool:
+    """True when a board's reported employer name is the listing's company."""
+    a, b = "".join(_company_words(company)), "".join(_company_words(board_name))
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = sorted((a, b), key=len)
+    return len(shorter) >= 4 and longer.startswith(shorter)
+
+
 def candidate_board_slugs(company: str) -> list[str]:
     """Board names an employer would plausibly use. Only *verified* by an exact title match."""
-    base = COMPANY_SUFFIXES.sub(" ", re.sub(r"\(.*?\)|https?://\S+", " ", company or ""))
-    words = re.findall(r"[a-z0-9]+", base.casefold())
-    if not words:
-        return []
-    slugs = ["".join(words), "-".join(words)]
+    slugs: list[str] = []
+    for words in (_company_words(company), _company_words(company, LEGAL_SUFFIXES)):
+        if words:
+            slugs.extend(("".join(words), "-".join(words)))
     return [slug for slug in dict.fromkeys(slugs) if 2 <= len(slug) <= 60 and SLUG.fullmatch(slug)]
 
 
-async def find_official_posting(company: str, title: str) -> dict[str, str] | None:
+def _posting(
+    title: Any, posting_url: Any, application_url: Any = "", location: Any = "",
+    content: Any = "", workplace: Any = "", ref: Any = "",
+) -> dict[str, str]:
+    return {
+        "title": str(title or ""),
+        "posting_url": str(posting_url or ""),
+        "application_url": str(application_url or posting_url or ""),
+        "location": str(location or "")[:500],
+        "content": str(content or "")[:20000],
+        "workplace": str(workplace or ""),
+        "ref": str(ref or ""),
+    }
+
+
+TRANSIENT_BOARD: dict[str, Any] = {"endpoint": "", "board_name": "", "postings": [], "transient": True}
+
+
+def _unavailable(code: int) -> dict[str, Any] | None:
+    """None when the board does not exist; a transient marker for errors worth retrying."""
+    return TRANSIENT_BOARD if code == 0 or code == 429 or code >= 500 else None
+
+
+async def _load_board(client: _AtsClient, provider: str, slug: str, title: str) -> dict[str, Any] | None:
+    """Fetch one public board as {"endpoint", "board_name", "postings"}; None if unavailable."""
+    from job_hunter.sources.base import strip_html
+
+    if provider == "greenhouse":
+        endpoint = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+        code, payload = await _status_of(client, endpoint, params={"content": "true"})
+        if code != 200 or not isinstance(payload, dict):
+            return _unavailable(code)
+        postings = [
+            _posting(row.get("title"), row.get("absolute_url"), row.get("absolute_url"),
+                     (row.get("location") or {}).get("name", ""), strip_html(row.get("content")))
+            for row in payload.get("jobs", []) if isinstance(row, dict)
+        ]
+        return {"endpoint": endpoint, "board_name": "", "postings": postings}
+    if provider == "lever":
+        endpoint = f"https://api.lever.co/v0/postings/{slug}"
+        code, payload = await _status_of(client, endpoint, params={"mode": "json"})
+        if code != 200 or not isinstance(payload, list):
+            return _unavailable(code)
+        postings = [
+            _posting(row.get("text"), row.get("hostedUrl"), row.get("applyUrl") or row.get("hostedUrl"),
+                     (row.get("categories") or {}).get("location") or "",
+                     row.get("descriptionPlain") or strip_html(row.get("description")),
+                     row.get("workplaceType") or "")
+            for row in payload if isinstance(row, dict)
+        ]
+        return {"endpoint": endpoint, "board_name": "", "postings": postings}
+    if provider == "ashby":
+        endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
+        code, payload = await _status_of(client, endpoint)
+        if code != 200 or not isinstance(payload, dict):
+            return _unavailable(code)
+        postings = [
+            _posting(row.get("title"), row.get("jobUrl"), row.get("applyUrl") or row.get("jobUrl"),
+                     row.get("location") or "", row.get("descriptionPlain") or "",
+                     "remote" if row.get("isRemote") else row.get("workplaceType") or "")
+            for row in payload.get("jobs", []) if isinstance(row, dict) and row.get("isListed", True)
+        ]
+        return {"endpoint": endpoint, "board_name": "", "postings": postings}
+    if provider == "smartrecruiters":
+        endpoint = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings"
+        query = _relaxed_title(title) or _normalize_title(title)
+        code, payload = await _status_of(client, endpoint, params={"q": query[:200], "limit": 100})
+        if code != 200 or not isinstance(payload, dict):
+            return _unavailable(code)
+        rows = [row for row in payload.get("content", []) if isinstance(row, dict)]
+        names = {str((row.get("company") or {}).get("name") or "") for row in rows} - {""}
+        postings = []
+        for row in rows:
+            location = row.get("location") or {}
+            posting_id = str(row.get("id") or "")
+            if not posting_id.isdigit():
+                continue
+            workplace = "remote" if location.get("remote") else "hybrid" if location.get("hybrid") else ""
+            postings.append(
+                _posting(row.get("name"), f"https://jobs.smartrecruiters.com/{slug}/{posting_id}", "",
+                         location.get("fullLocation") or "", "", workplace, posting_id)
+            )
+        return {"endpoint": endpoint, "board_name": next(iter(names)) if len(names) == 1 else "", "postings": postings}
+    if provider == "workable":
+        endpoint = f"https://www.workable.com/api/accounts/{slug}"
+        code, payload = await _status_of(client, endpoint, params={"details": "true"})
+        if code != 200 or not isinstance(payload, dict):
+            return _unavailable(code)
+        postings = []
+        for row in payload.get("jobs", []):
+            if not isinstance(row, dict) or str(row.get("state") or "").casefold() in WORKABLE_UNPUBLISHED:
+                continue
+            postings.append(
+                _posting(row.get("title"), row.get("url") or row.get("shortlink"), row.get("application_url"),
+                         workable_location(row), strip_html(row.get("description")),
+                         "remote" if row.get("telecommuting") else "")
+            )
+        return {"endpoint": endpoint, "board_name": str(payload.get("name") or ""), "postings": postings}
+    if provider == "personio":
+        endpoint = f"https://{slug}.jobs.personio.de/xml"
+        code, payload = await _status_of(client, endpoint, params={"language": "en"}, text=True)
+        if code != 200 or not isinstance(payload, str):
+            return _unavailable(code)
+        try:
+            root = ET.fromstring(payload)
+        except ET.ParseError:
+            return None  # not a Personio feed (e.g. a redirect to a marketing page)
+        postings, names = [], set()
+        for row in root.iter("position"):
+            position_id = (row.findtext("id") or "").strip()
+            if not position_id.isdigit():
+                continue
+            names.add((row.findtext("subcompany") or "").strip())
+            offices = [row.findtext("office") or ""] + [
+                node.text or "" for node in row.findall("./additionalOffices/office")
+            ]
+            text = " ".join(
+                f"{node.findtext('name') or ''}: {node.findtext('value') or ''}"
+                for node in row.findall("./jobDescriptions/jobDescription")
+            )
+            location = "; ".join(office.strip() for office in offices if office.strip())
+            postings.append(
+                _posting(row.findtext("name"), f"https://{slug}.jobs.personio.de/job/{position_id}?language=en",
+                         "", location, strip_html(text), "remote" if "remote" in location.casefold() else "")
+            )
+        names.discard("")
+        return {"endpoint": endpoint, "board_name": next(iter(names)) if len(names) == 1 else "", "postings": postings}
+    return None
+
+
+async def _smartrecruiters_details(client: _AtsClient, slug: str, posting: dict[str, str]) -> dict[str, str]:
+    """Fill in a SmartRecruiters match from the posting endpoint (text, URLs, location)."""
+    from job_hunter.sources.base import strip_html
+
+    endpoint = f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{posting['ref']}"
+    code, payload = await _status_of(client, endpoint)
+    if code != 200 or not isinstance(payload, dict):
+        return posting
+    sections = ((payload.get("jobAd") or {}).get("sections") or {})
+    text = " ".join(
+        f"{(section or {}).get('title') or ''}: {strip_html((section or {}).get('text'))}"
+        for section in sections.values() if isinstance(section, dict)
+    )
+    location = payload.get("location") or {}
+    posting_url = str(payload.get("postingUrl") or posting["posting_url"])
+    return {
+        **posting,
+        "posting_url": posting_url,
+        "application_url": str(payload.get("applyUrl") or posting_url),
+        "location": str(location.get("fullLocation") or posting["location"])[:500],
+        "content": text[:20000],
+    }
+
+
+BOARD_TIMEOUT_SECONDS = 20.0
+
+
+async def _load_board_bounded(client: _AtsClient, provider: str, slug: str, title: str) -> dict[str, Any] | None:
+    """A slow or hanging board host counts as unavailable instead of stalling the scan."""
+    try:
+        return await asyncio.wait_for(_load_board(client, provider, slug, title), BOARD_TIMEOUT_SECONDS)
+    except TimeoutError:
+        return TRANSIENT_BOARD
+
+
+def _choose(postings: list[dict[str, str]], title: str) -> tuple[dict[str, str], str] | None:
+    wanted, relaxed = _normalize_title(title), _relaxed_title(title)
+    exact = [row for row in postings if row["posting_url"] and _normalize_title(row["title"]) == wanted]
+    if len(exact) == 1:
+        return exact[0], "exact"
+    if exact:
+        # Same title in several places: only an unambiguous India posting is preferred; otherwise
+        # the first is used and eligibility is judged on its own text (never assumed).
+        india = [row for row in exact if "india" in row["location"].casefold()]
+        return (india[0], "exact") if len(india) == 1 else (exact[0], f"exact_first_of_{len(exact)}")
+    loose = [row for row in postings if row["posting_url"] and relaxed and _relaxed_title(row["title"]) == relaxed]
+    if len(loose) == 1:
+        return loose[0], "relaxed"
+    return None
+
+
+async def find_official_posting(
+    company: str,
+    title: str,
+    *,
+    known_boards: list[tuple[str, str]] | None = None,
+    cache: BoardCache | None = None,
+    report: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
     """Look for the same vacancy on the employer's own public ATS board.
 
-    A board is accepted only when its public posting API lists a job whose normalized
-    title equals the aggregator listing's title. Returns the official posting URL, the
-    apply URL, the board and evidence, or None. Never guesses beyond that check.
+    Boards already known for this company are checked first, then boards named after the
+    company on Greenhouse, Lever, Ashby, SmartRecruiters, Workable and Personio. A board is
+    accepted only when its public posting API lists a job with the same normalized title
+    (or, unambiguously, the same title without arrangement words or pay) and, where the
+    board reports an employer name, that name matches. Returns the official posting URL,
+    apply URL, the employer's location and text, the board and evidence; otherwise None.
+    ``report`` (optional) receives ``boards_checked`` and ``transient_failures`` so a miss
+    caused by network errors is not treated as a confirmed absence.
     """
-    wanted = _normalize_title(title)
-    if not wanted:
+    if not _normalize_title(title):
         return None
     client = _AtsClient()
-    for slug in candidate_board_slugs(company):
-        probes = (
-            ("greenhouse", f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", {"content": "true"}),
-            ("lever", f"https://api.lever.co/v0/postings/{slug}", {"mode": "json"}),
-            ("ashby", f"https://api.ashbyhq.com/posting-api/job-board/{slug}", None),
-        )
-        for provider, endpoint, params in probes:
-            code, payload = await _status_of(client, endpoint, params=params)
-            if code != 200 or payload is None:
-                continue
-            from job_hunter.sources.base import strip_html
+    cache = cache if cache is not None else {}
+    known = [(p, s) for p, s in (known_boards or []) if p in LOOKUP_PROVIDERS and _valid_slug(s)]
+    rounds: list[list[tuple[str, str]]] = [known] if known else []
+    rounds += [[(provider, slug) for provider in LOOKUP_PROVIDERS] for slug in candidate_board_slugs(company)]
+    query = _relaxed_title(title) or _normalize_title(title)
 
-            if provider == "greenhouse":
-                rows = payload.get("jobs", []) if isinstance(payload, dict) else []
-                pairs = [
-                    (row.get("title", ""), row.get("absolute_url", ""), row.get("absolute_url", ""),
-                     (row.get("location") or {}).get("name", ""), strip_html(row.get("content")), "")
-                    for row in rows
-                ]
-            elif provider == "lever":
-                rows = payload if isinstance(payload, list) else []
-                pairs = [
-                    (row.get("text", ""), row.get("hostedUrl", ""), row.get("applyUrl") or row.get("hostedUrl", ""),
-                     str((row.get("categories") or {}).get("location") or ""),
-                     str(row.get("descriptionPlain") or strip_html(row.get("description"))),
-                     str(row.get("workplaceType") or ""))
-                    for row in rows
-                ]
-            else:
-                rows = payload.get("jobs", []) if isinstance(payload, dict) else []
-                pairs = [
-                    (row.get("title", ""), row.get("jobUrl", ""), row.get("applyUrl") or row.get("jobUrl", ""),
-                     str(row.get("location") or ""), str(row.get("descriptionPlain") or ""),
-                     "remote" if row.get("isRemote") else str(row.get("workplaceType") or ""))
-                    for row in rows
-                    if row.get("isListed", True)
-                ]
-            for posting_title, posting_url, apply_url, location, content, workplace in pairs:
-                if posting_url and _normalize_title(posting_title) == wanted:
-                    return {
-                        "provider": provider,
-                        "slug": slug,
-                        "posting_url": str(posting_url),
-                        "application_url": str(apply_url or posting_url),
-                        "title": str(posting_title),
-                        "location": str(location)[:500],
-                        "content": str(content)[:20000],
-                        "workplace": str(workplace),
-                        "evidence": f"{provider} board '{slug}' lists '{posting_title}' ({endpoint}).",
-                        "checked_at": datetime.now(UTC).isoformat(),
-                    }
+    def key(provider: str, slug: str) -> tuple[str, str]:
+        # SmartRecruiters is searched by title, so its result is cached per query.
+        return (provider, f"{slug}?q={query}") if provider == "smartrecruiters" else (provider, slug)
+
+    seen: set[tuple[str, str]] = set()
+    for probes in rounds:
+        probes = [probe for probe in probes if probe not in seen]
+        seen.update(probes)
+        missing = [probe for probe in probes if key(*probe) not in cache]
+        if missing:
+            loaded = await asyncio.gather(*(_load_board_bounded(client, p, s, title) for p, s in missing))
+            cache.update(zip((key(*probe) for probe in missing), loaded, strict=True))
+        for provider, slug in probes:
+            board = cache.get(key(provider, slug))
+            if report is not None:
+                report["boards_checked"] = report.get("boards_checked", 0) + 1
+                if board and board.get("transient"):
+                    report["transient_failures"] = report.get("transient_failures", 0) + 1
+            if not board or board.get("transient"):
+                continue
+            choice = _choose(board["postings"], title)
+            if choice is None:
+                continue
+            posting, match = choice
+            board_name = board.get("board_name") or ""
+            if board_name and not same_employer(company, board_name):
+                continue
+            if provider == "smartrecruiters":
+                posting = await _smartrecruiters_details(client, slug, posting)
+            named = f" (board employer: {board_name})" if board_name else ""
+            return {
+                "provider": provider,
+                "slug": slug,
+                "posting_url": posting["posting_url"],
+                "application_url": posting["application_url"] or posting["posting_url"],
+                "title": posting["title"],
+                "location": posting["location"],
+                "content": posting["content"],
+                "workplace": posting["workplace"],
+                "match": match,
+                "board_source": "known" if (provider, slug) in known else "company_name",
+                "evidence": f"{provider} board '{slug}' lists '{posting['title']}' "
+                f"({match} title match{named}; {board['endpoint']}).",
+                "checked_at": datetime.now(UTC).isoformat(),
+            }
     return None

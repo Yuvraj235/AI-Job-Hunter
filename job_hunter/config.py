@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     max_applications_per_day: int = Field(default=100, ge=1, le=100)
     daily_job_target: int = Field(default=100, ge=1, le=100)
     company_research_budget: int = Field(default=100, ge=0, le=1000)
+    official_lookup_budget: int = Field(default=40, ge=0, le=500)
+    official_lookup_retry_days: int = Field(default=3, ge=0, le=60)
     company_research_concurrency: int = Field(default=5, ge=1, le=10)
     company_research_timeout_seconds: float = Field(default=45.0, ge=5, le=300)
     source_max_concurrency: int = Field(default=5, ge=1, le=20)
