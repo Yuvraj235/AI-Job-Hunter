@@ -1,3 +1,5 @@
+> **Historical (Phase 1, Codex).** Superseded by `CLAUDE_AUDIT.md`, `docs/ARCHITECTURE.md` and `docs/PHASE2_REPORT.md`. Several statements below (e.g. eligibility values, no Playwright, no sending code) no longer describe the current system.
+
 # YUVRAJ AI JOB HUNTER — Implementation Status
 
 ## Product scope

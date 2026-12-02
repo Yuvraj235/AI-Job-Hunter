@@ -92,10 +92,10 @@ the emergency stop is on.
 - Tailored CVs are generated inside the Docker private volume. The host CLI cannot see that
   volume, so it falls back to the original resume in `data/private/resumes/` unless you
   pass `--cv` with a copy placed under `data/private/`.
-- Host-side approvals: the CLI's permission guard reads approvals from the database at
-  `DATABASE_URL`. With the default Docker setup the live database is inside the container,
-  so a host-side `--submit` is refused (no approval visible). This is intentional while
-  outbound actions are disabled.
+- Host-side approvals: with `--submit`, the CLI asks the local API
+  (`POST /api/v1/permissions/check`) for every decision, so approvals recorded in the
+  dashboard apply. Any API error is treated as a denial. While `DRY_RUN=true` or
+  `AUTO_SUBMIT_ENABLED=false` the API always refuses, so no click happens.
 - Field matching is label/name based. Unusual widgets (custom dropdowns, multi-step
   wizards, iframes from embedded ATS widgets, rich-text editors) may be left unfilled and
   will show as unresolved or need manual completion.
