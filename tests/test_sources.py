@@ -1,13 +1,17 @@
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from job_hunter.sources.api_sources import (
     HackerNewsHiringSource,
+    PersonioBoardSource,
     StartupJobsSource,
+    WorkableBoardSource,
     _arbeitnow,
     _remotive,
+    configured_sources,
 )
 
 
@@ -95,6 +99,102 @@ async def test_hacker_news_keeps_only_top_level_ai_posts(monkeypatch):
     assert str(job.source_url) == "https://news.ycombinator.com/item?id=456"
     assert job.application_url == ""
     assert job.metadata["recruiting_email"] == "careers@example.ai"
+
+
+@pytest.mark.asyncio
+async def test_workable_public_jobs_keep_employer_application_destination(monkeypatch):
+    source = WorkableBoardSource("example-ai", "Example AI")
+    monkeypatch.setattr(
+        source,
+        "_get_json",
+        AsyncMock(
+            return_value={
+                "jobs": [
+                    {
+                        "id": "job-1",
+                        "title": "ML Engineer",
+                        "state": "published",
+                        "url": "https://example-ai.workable.com/jobs/job-1",
+                        "application_url": "https://example-ai.workable.com/jobs/job-1/candidates/new",
+                        "location": {
+                            "location_str": "Remote; India",
+                            "country": "India",
+                            "telecommuting": True,
+                        },
+                        "description": "Build machine learning products",
+                    },
+                    {"id": "job-2", "title": "Closed role", "state": "closed"},
+                ]
+            }
+        ),
+    )
+
+    result = await source.fetch(10)
+
+    assert result.error == ""
+    assert len(result.jobs) == 1
+    job = result.jobs[0]
+    assert job.company == "Example AI"
+    assert job.country == "India"
+    assert job.remote_type == "remote"
+    assert str(job.source_url) == "https://example-ai.workable.com/jobs/job-1"
+    assert job.application_url == "https://example-ai.workable.com/jobs/job-1/candidates/new"
+
+
+@pytest.mark.asyncio
+async def test_personio_xml_feed_preserves_official_source_without_guessing_apply_url(monkeypatch):
+    source = PersonioBoardSource("example-ai", "Example AI")
+    monkeypatch.setattr(
+        source,
+        "_get_text",
+        AsyncMock(
+            return_value="""<workzag-jobs><position>
+              <id>13</id><office>Remote; India</office><department>AI</department>
+              <name>AI Engineer</name><employmentType>permanent</employmentType>
+              <seniority>experienced</seniority><schedule>full-time</schedule>
+              <createdAt>2026-12-01T10:00:00+01:00</createdAt>
+              <jobDescriptions><jobDescription><name>Role</name>
+                <value><![CDATA[Build <b>AI systems</b> remotely]]></value>
+              </jobDescription></jobDescriptions>
+            </position></workzag-jobs>"""
+        ),
+    )
+
+    result = await source.fetch(10)
+
+    assert result.error == ""
+    assert len(result.jobs) == 1
+    job = result.jobs[0]
+    assert job.title == "AI Engineer"
+    assert job.company == "Example AI"
+    assert "AI systems" in job.description
+    assert str(job.source_url) == "https://example-ai.jobs.personio.de"
+    assert job.application_url == ""
+
+
+def test_configured_ats_subdomain_rejects_url_components():
+    with pytest.raises(ValueError):
+        WorkableBoardSource("https://example.ai", "Example AI")
+
+
+def test_configured_sources_loads_workable_and_personio_boards(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "job_hunter.sources.api_sources.get_settings",
+        lambda: SimpleNamespace(
+            source_boards_json=(
+                '{"workable":[{"slug":"example-ai","company":"Example AI"}],'
+                '"personio":[{"slug":"example-labs","company":"Example Labs"},'
+                '{"slug":"https://bad.url","company":"Invalid"}]}'
+            ),
+            private_data_dir=tmp_path,
+        ),
+    )
+
+    sources = configured_sources(["workable", "personio"])
+
+    assert [source.name for source in sources] == ["workable", "personio"]
+    assert sources[0].subdomain == "example-ai"
+    assert sources[1].subdomain == "example-labs"
 
 
 def test_aggregator_listing_urls_are_not_treated_as_employer_application_urls():

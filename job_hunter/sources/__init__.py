@@ -4,8 +4,10 @@ from job_hunter.sources.api_sources import (
     GreenhouseBoardSource,
     JobicySource,
     LeverBoardSource,
+    PersonioBoardSource,
     RemotiveSource,
     SourceFetchResult,
+    WorkableBoardSource,
     configured_sources,
 )
 
@@ -15,7 +17,9 @@ __all__ = [
     "GreenhouseBoardSource",
     "JobicySource",
     "LeverBoardSource",
+    "PersonioBoardSource",
     "RemotiveSource",
     "SourceFetchResult",
+    "WorkableBoardSource",
     "configured_sources",
 ]

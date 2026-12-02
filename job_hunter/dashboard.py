@@ -89,8 +89,22 @@ with st.sidebar:
             "lever",
             "ashby",
             "smartrecruiters",
+            "workable",
+            "personio",
         ],
-        default=["startupjobs", "hackernews", "jobicy", "remotive", "arbeitnow"],
+        default=[
+            "startupjobs",
+            "hackernews",
+            "jobicy",
+            "remotive",
+            "arbeitnow",
+            "greenhouse",
+            "lever",
+            "ashby",
+            "smartrecruiters",
+            "workable",
+            "personio",
+        ],
     )
     scan_limit = st.slider("Per-source page cap", min_value=10, max_value=100, value=100, step=10)
     if st.button(

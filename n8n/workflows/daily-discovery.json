@@ -33,7 +33,7 @@
         "url": "http://api:8000/api/v1/scan",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"sources\": [\"startupjobs\", \"hackernews\", \"jobicy\", \"remotive\", \"arbeitnow\"],\n  \"limit_per_source\": 100\n}",
+        "jsonBody": "{\n  \"sources\": [\"startupjobs\", \"hackernews\", \"jobicy\", \"remotive\", \"arbeitnow\", \"greenhouse\", \"lever\", \"ashby\", \"smartrecruiters\", \"workable\", \"personio\"],\n  \"limit_per_source\": 100\n}",
         "options": {
           "timeout": 900000
         }

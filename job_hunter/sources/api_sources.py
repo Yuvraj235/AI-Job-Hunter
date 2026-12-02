@@ -42,6 +42,13 @@ def _published(value: Any) -> datetime | None:
         return None
 
 
+def _ats_subdomain(value: str) -> str:
+    subdomain = value.strip().casefold()
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", subdomain):
+        raise ValueError("ATS account slug must be a plain subdomain without URL characters.")
+    return subdomain
+
+
 def _remote_hint(*values: Any) -> str:
     text = " ".join(str(value or "") for value in values).casefold()
     if any(word in text for word in ("hybrid", "remote-first")):
@@ -699,6 +706,135 @@ class SmartRecruitersBoardSource(_HttpSource):
             )
 
 
+class WorkableBoardSource(_HttpSource):
+    name = "workable"
+    attribution = "Workable public careers endpoint"
+
+    def __init__(self, subdomain: str, company_name: str):
+        self.subdomain = _ats_subdomain(subdomain)
+        self.company_name = company_name
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            payload = await self._get_json(
+                f"https://www.workable.com/api/accounts/{self.subdomain}",
+                params={"details": "true"},
+            )
+            rows = payload.get("jobs", []) if isinstance(payload, dict) else []
+            jobs: list[JobInput] = []
+            for row in rows[:limit]:
+                if row.get("state") not in (None, "published"):
+                    continue
+                location_data = row.get("location") or {}
+                if not isinstance(location_data, dict):
+                    location_data = {}
+                source_url = str(row.get("url") or row.get("shortlink") or "")
+                if not row.get("title") or not source_url:
+                    continue
+                remote_value = str(
+                    location_data.get("workplace_type")
+                    or ("remote" if location_data.get("telecommuting") else "")
+                )
+                location = str(
+                    location_data.get("location_str") or location_data.get("country") or ""
+                )
+                jobs.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=str(row.get("id") or row.get("shortcode") or source_url),
+                        title=str(row["title"]),
+                        company=self.company_name,
+                        location=location,
+                        country=str(location_data.get("country") or ""),
+                        remote_type=_remote_hint(remote_value, location, row.get("description")),
+                        job_type=str(row.get("employment_type") or ""),
+                        description=strip_html(
+                            row.get("description") or row.get("full_description") or ""
+                        ),
+                        source_url=source_url,
+                        application_url=str(row.get("application_url") or ""),
+                        posted_at=_published(row.get("created_at")),
+                        industry=str(row.get("department") or ""),
+                        metadata={
+                            "attribution": self.attribution,
+                            "shortcode": row.get("shortcode"),
+                            "salary": row.get("salary"),
+                            "workable_account": self.subdomain,
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name, jobs, fetched_at=datetime.now(UTC), attribution=self.attribution
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
+class PersonioBoardSource(_HttpSource):
+    name = "personio"
+    attribution = "Personio public XML job feed"
+
+    def __init__(self, subdomain: str, company_name: str):
+        self.subdomain = _ats_subdomain(subdomain)
+        self.company_name = company_name
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        try:
+            feed = await self._get_text(f"https://{self.subdomain}.jobs.personio.de/xml")
+            root = ET.fromstring(feed)
+            jobs: list[JobInput] = []
+            for row in root.findall(".//position")[:limit]:
+                title = row.findtext("name") or ""
+                position_id = row.findtext("id") or ""
+                if not title or not position_id:
+                    continue
+                office = row.findtext("office") or ""
+                descriptions = [
+                    node.findtext("value") or ""
+                    for node in row.findall("./jobDescriptions/jobDescription")
+                ]
+                source_url = f"https://{self.subdomain}.jobs.personio.de"
+                jobs.append(
+                    JobInput(
+                        source=self.name,
+                        source_job_id=position_id,
+                        title=title,
+                        company=self.company_name,
+                        location=office,
+                        remote_type=_remote_hint(title, office, *descriptions),
+                        job_type=row.findtext("employmentType") or "",
+                        language="",
+                        description=strip_html(" ".join(descriptions)),
+                        source_url=source_url,
+                        application_url="",
+                        posted_at=_published(row.findtext("createdAt")),
+                        industry=row.findtext("department") or "",
+                        metadata={
+                            "attribution": self.attribution,
+                            "personio_account": self.subdomain,
+                            "seniority": row.findtext("seniority") or "",
+                            "schedule": row.findtext("schedule") or "",
+                            "years_of_experience": row.findtext("yearsOfExperience") or "",
+                        },
+                    )
+                )
+            return SourceFetchResult(
+                self.name, jobs, fetched_at=datetime.now(UTC), attribution=self.attribution
+            )
+        except Exception as exc:  # noqa: BLE001
+            return SourceFetchResult(
+                self.name,
+                error=f"{type(exc).__name__}: {exc}",
+                fetched_at=datetime.now(UTC),
+                attribution=self.attribution,
+            )
+
+
 def _load_board_registry(value: str | Path) -> dict[str, list[dict[str, str]]]:
     try:
         if isinstance(value, Path):
@@ -748,6 +884,22 @@ def configured_sources(names: list[str]) -> list[Any]:
             sources[f"smartrecruiters:{board['slug']}"] = SmartRecruitersBoardSource(
                 board["slug"], board.get("company", "")
             )
+    for board in boards.get("workable", []):
+        if board.get("slug") and board.get("company"):
+            try:
+                sources[f"workable:{board['slug']}"] = WorkableBoardSource(
+                    board["slug"], board["company"]
+                )
+            except ValueError:
+                continue
+    for board in boards.get("personio", []):
+        if board.get("slug") and board.get("company"):
+            try:
+                sources[f"personio:{board['slug']}"] = PersonioBoardSource(
+                    board["slug"], board["company"]
+                )
+            except ValueError:
+                continue
     return [
         source
         for name, source in sources.items()

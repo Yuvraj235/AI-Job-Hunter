@@ -93,7 +93,21 @@ class JobSummary(BaseModel):
 
 
 class ScanRequest(BaseModel):
-    sources: list[str] = Field(default_factory=lambda: ["jobicy", "remotive", "arbeitnow"])
+    sources: list[str] = Field(
+        default_factory=lambda: [
+            "startupjobs",
+            "hackernews",
+            "jobicy",
+            "remotive",
+            "arbeitnow",
+            "greenhouse",
+            "lever",
+            "ashby",
+            "smartrecruiters",
+            "workable",
+            "personio",
+        ]
+    )
     limit_per_source: int = Field(default=100, ge=1, le=100)
 
     @field_validator("sources")
@@ -115,6 +129,8 @@ class ScanRequest(BaseModel):
             "lever",
             "ashby",
             "smartrecruiters",
+            "workable",
+            "personio",
         }
         unknown = sorted(set(normalized) - supported)
         if unknown:
