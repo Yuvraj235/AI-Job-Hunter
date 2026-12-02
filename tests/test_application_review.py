@@ -37,6 +37,7 @@ def test_review_decision_is_audited_without_authorizing_submission():
         session.refresh(application)
         audit = session.query(AuditEvent).one()
         assert response["human_review"]["decision"] == "reviewed"
+        assert response["human_review"]["content_sha256"]
         assert "local review only" in response["human_review"]["scope"]
         assert application.status == "prepared"
         assert application.authorized_at is None

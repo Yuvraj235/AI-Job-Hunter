@@ -93,7 +93,16 @@ MAX_PAGE_BYTES = 1_000_000
 MAX_ROBOTS_BYTES = 256_000
 MAX_EXTRA_PAGES = 5
 MAX_REDIRECTS = 3
-COMPANY_RESEARCH_VERSION = 3
+COMPANY_RESEARCH_VERSION = 4
+CAREERS_PATH_SEGMENTS = {
+    "career",
+    "careers",
+    "job",
+    "jobs",
+    "open-positions",
+    "open-roles",
+    "work-with-us",
+}
 
 
 def base_domain(host: str) -> str:
@@ -248,6 +257,13 @@ def _internal_research_links(soup: BeautifulSoup, page_url: str, host: str) -> l
         candidates.append((priority, normalized))
     candidates.sort(key=lambda item: (item[0], item[1]))
     return [url for _, url in candidates[:MAX_EXTRA_PAGES]]
+
+
+def _is_careers_evidence_page(page_url: str, task_type: str) -> bool:
+    if task_type == "eligibility_followup_research":
+        return True
+    segments = {segment.casefold() for segment in urlparse(page_url).path.split("/") if segment}
+    return bool(segments & CAREERS_PATH_SEGMENTS)
 
 
 def _iter_jsonld(value):
@@ -685,8 +701,8 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                         "url": page_url,
                         "claim": claim,
                         "source": "employer_careers_page"
-                        if message.task_type == "eligibility_followup_research"
-                        else "company_website_job_eligibility",
+                        if _is_careers_evidence_page(page_url, message.task_type)
+                        else "company_website",
                     }
                     for claim in facts["india_eligibility_evidence"]
                 )

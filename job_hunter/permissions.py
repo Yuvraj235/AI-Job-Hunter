@@ -47,6 +47,7 @@ CAPPED_ACTIONS = frozenset(
     {
         OutboundAction.APPLICATION_SUBMIT,
         OutboundAction.EMAIL_SEND,
+        OutboundAction.FOLLOW_UP_SEND,
         OutboundAction.CONTACT_FORM_SUBMIT,
     }
 )
@@ -112,7 +113,7 @@ class PermissionGuard:
         """Count external actions recorded since local midnight (submissions, sends, forms)."""
         if self.session is None:
             return 0
-        from job_hunter.models import StatusTransition
+        from job_hunter.models import FollowUp, StatusTransition
 
         local_now = datetime.now(ZoneInfo(self.settings.timezone))
         cutoff = (
@@ -127,6 +128,11 @@ class PermissionGuard:
                     StatusTransition.to_status.in_(["SUBMITTED", "SENT"]),
                     StatusTransition.created_at >= cutoff,
                 )
+            )
+            or 0
+        ) + int(
+            self.session.scalar(
+                select(func.count(FollowUp.id)).where(FollowUp.sent_at >= cutoff)
             )
             or 0
         )
@@ -150,8 +156,8 @@ class PermissionGuard:
         )
         if row is None or row.decision != "approved":
             return False
-        if row.content_sha256 and content_hash and row.content_sha256 != content_hash:
-            return False  # The content changed after it was approved.
+        if not row.content_sha256 or not content_hash or row.content_sha256 != content_hash:
+            return False  # Missing hashes are never treated as approval for exact content.
         if row.expires_at is not None:
             expires = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=UTC)
             if expires < datetime.now(UTC):

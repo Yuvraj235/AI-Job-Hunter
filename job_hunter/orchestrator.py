@@ -962,6 +962,17 @@ class PersistentOrchestrator:
         existing.next_action = "Review the packet, then approve submission or complete it manually."
         existing.result = {
             "withdrawn_by_system": False,
+            "candidate_snapshot": {
+                "full_name": str(profile.get("full_name") or ""),
+                "email": str(profile.get("email") or ""),
+                "phone": str(profile.get("phone") or ""),
+                "location": str(profile.get("location") or ""),
+                "links": {
+                    key: str(value)
+                    for key, value in dict(profile.get("links") or {}).items()
+                    if key in {"linkedin", "github", "website", "portfolio"} and value
+                },
+            },
             "tailoring": {k: tailor.data.get(k) for k in ("key_skills", "changes", "truth_check", "material_change")},
             "packet": {k: packet.data.get(k) for k in (
                 "application_method", "ats", "unresolved_questions", "claim_violations", "cover_letter_hook", "highlights"

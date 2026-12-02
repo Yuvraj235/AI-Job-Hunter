@@ -241,6 +241,45 @@ def test_plan_fill_uses_prepared_answers_and_valid_select_options():
     assert plan.unresolved_required == []
 
 
+def test_application_prefill_uses_the_approved_answer_snapshot_not_a_changed_profile():
+    inspection = _inspection(
+        InspectedField("first_name", "First name", "text", True, "#first_name"),
+        InspectedField("email", "Email", "email", True, "#email"),
+        InspectedField("phone", "Phone", "tel", True, "#phone"),
+        InspectedField("location", "Current location", "text", True, "#location"),
+        InspectedField("linkedin", "LinkedIn profile", "url", False, "#linkedin"),
+    )
+    plan = plan_fill(
+        inspection,
+        {
+            "full_name": "Changed Candidate",
+            "email": "changed@example.test",
+            "phone": "+91 00000 00000",
+            "location": "Mumbai, India",
+            "links": {"linkedin": "https://linkedin.com/in/changed"},
+        },
+        {
+            "freeze_candidate": True,
+            "candidate_snapshot": {
+                "full_name": "Approved Candidate",
+                "email": "approved@example.test",
+                "phone": "+91 99999 00000",
+                "location": "Noida, India",
+                "links": {"linkedin": "https://linkedin.com/in/approved"},
+            },
+        },
+    )
+
+    values = {entry["field_label"]: entry["value"] for entry in plan.entries}
+    assert values == {
+        "First name": "Approved",
+        "Email": "approved@example.test",
+        "Phone": "+91 99999 00000",
+        "Current location": "Noida, India",
+        "LinkedIn profile": "https://linkedin.com/in/approved",
+    }
+
+
 def test_url_safety_blocks_restricted_platforms_and_local_hosts(settings):
     assistant = FormAssistant(settings)
     assert assistant.url_block_reasons("https://www.linkedin.com/jobs/view/1")
@@ -309,7 +348,10 @@ async def test_dry_run_prefills_with_unresolved_question(
     assert "Do you hold a valid work permit for Germany?" in result.unresolved_required
     assert "I agree to the privacy policy" in result.unresolved_required
     assert "LinkedIn profile" not in result.filled
-    assert {"First name", "Email", "Resume/CV", "Cover letter"} <= set(result.filled)
+    assert {"First name", "Email", "Cover letter"} <= set(result.filled)
+    assert "Resume/CV" not in result.filled
+    assert "Resume/CV" in result.unresolved_required
+    assert any("upload deferred" in note for note in result.notes)
     screenshot = Path(result.screenshot_path)
     assert screenshot.is_file()
     assert stat.S_IMODE(screenshot.stat().st_mode) == 0o600
@@ -332,9 +374,10 @@ async def test_clean_form_waits_for_approval_without_submit(
         content_hash="abc",
         evidence_dir=tmp_path / "evidence",
     )
-    assert result.status == "prefilled_awaiting_approval"
+    assert result.status == "manual_action_required"
     assert result.submitted is False
-    assert result.unresolved_required == []
+    assert result.unresolved_required == ["Resume/CV"]
+    assert "Resume/CV" not in result.filled
     assert "/clicked" not in site.requests
 
 
@@ -354,7 +397,32 @@ async def test_submit_is_blocked_by_permission_guard_by_default(
     assert result.status == "blocked"
     assert result.submitted is False
     assert any("DRY_RUN" in reason for reason in result.blocked_reasons)
+    assert result.filled == []
     assert "/clicked" not in site.requests  # the submit button was never clicked
+
+
+async def test_emergency_stop_blocks_form_prefill_before_candidate_data_is_filled(
+    chromium_available, site, settings, packet, tmp_path
+):
+    stopped = Settings(
+        _env_file=None,
+        private_data_dir=settings.private_data_dir,
+        dry_run=True,
+        emergency_stop=True,
+        form_assist_headless=True,
+    )
+    result = await _assistant(stopped).run(
+        f"{site.base}/careers-clean.html",
+        CANDIDATE,
+        packet,
+        kind="application",
+        entity_id=14,
+        content_hash="abc",
+        evidence_dir=tmp_path / "evidence",
+    )
+    assert result.status == "blocked"
+    assert result.filled == []
+    assert "Emergency stop is active." in result.blocked_reasons
 
 
 async def test_captcha_stops_for_a_human(chromium_available, site, settings, packet, tmp_path):
@@ -410,6 +478,7 @@ async def test_permitted_submit_requires_confirmation_evidence(
     )
     assert confirmed.status == "submitted_confirmed"
     assert confirmed.submitted is True
+    assert "Resume/CV" in confirmed.filled
     assert "thank" in confirmed.final_url
     assert Path(confirmed.post_submit_screenshot_path).is_file()
 

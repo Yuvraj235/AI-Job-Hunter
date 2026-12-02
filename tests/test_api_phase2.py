@@ -17,7 +17,7 @@ from job_hunter.gmail import (
     GmailDraftClient,
     GmailIntegrationError,
 )
-from job_hunter.models import Application, Job, SourceRun, TailoredCV
+from job_hunter.models import Application, Approval, Job, SourceRun, TailoredCV
 from job_hunter.permissions import OutboundAction, PermissionDecision
 from job_hunter.schemas import ApprovalRequest, PipelineStatusUpdate
 
@@ -56,11 +56,56 @@ def test_application_detail_and_tailored_cv_download(db):
     session, _settings, job, packet, _email = db
     detail = api.get_application(packet.id, session)
     assert detail["tailored_cv"]["pdf_path"].endswith("cv.pdf")
+    assert detail["tailored_cv"]["attachment_sha256"]
+    assert detail["tailored_cv"]["attachment_format"] == "pdf"
     assert detail["permission"]["allowed"] is False
     response = api.download_tailored_cv(packet.id, session, format="pdf")
     assert Path(response.path).read_bytes() == b"%PDF-tailored"
     with pytest.raises(HTTPException):
         api.download_tailored_cv(packet.id, session, format="docx")
+
+
+def test_approval_is_invalidated_when_the_tailored_attachment_changes(db):
+    session, settings, _job, packet, _email = db
+    api.approve_application(packet.id, ApprovalRequest(action="application_submit"), session)
+    approval = session.query(Approval).filter_by(entity_id=str(packet.id)).one()
+    old_hash = approval.content_sha256
+    cv_path = settings.private_data_dir / "tailored_cvs" / f"job_{packet.job_id}" / "cv.pdf"
+    cv_path.write_bytes(b"changed tailored CV")
+
+    detail = api.get_application(packet.id, session)
+    assert detail["content_sha256"] != old_hash
+    assert detail["approvals"][0]["content_matches"] is False
+
+
+def test_candidate_snapshot_is_part_of_the_approved_application_hash(db):
+    session, _settings, _job, _packet, email = db
+    email.result = {
+        **email.result,
+        "candidate_snapshot": {
+            "full_name": "Approved Candidate",
+            "email": "candidate@example.test",
+            "phone": "+91 99999 00000",
+            "location": "Noida, India",
+            "links": {"github": "https://github.com/candidate"},
+        },
+    }
+    session.commit()
+    api.approve_application(email.id, ApprovalRequest(action="email_send"), session)
+    original = api.get_application(email.id, session)["content_sha256"]
+
+    email.result = {
+        **email.result,
+        "candidate_snapshot": {
+            **email.result["candidate_snapshot"],
+            "email": "changed@example.test",
+        },
+    }
+    session.commit()
+    changed = api.get_application(email.id, session)
+
+    assert changed["content_sha256"] != original
+    assert changed["approvals"][0]["content_matches"] is False
 
 
 def test_approval_records_decision_but_submission_stays_blocked(db):
@@ -127,6 +172,22 @@ def test_email_send_succeeds_only_when_everything_is_enabled_and_gmail_confirms(
         def __init__(self, _settings):
             pass
 
+        def get_draft_message(self, draft_id):
+            assert draft_id == "draft-1"
+            return {
+                "message_id": "message-1",
+                "recipients": ["careers@example.ai"],
+                "cc": [],
+                "bcc": [],
+                "to_header": ["careers@example.ai"],
+                "cc_headers": [],
+                "bcc_headers": [],
+                "subject": "Hello",
+                "body": "Body\n",
+                "attachments": [],
+                "unexpected_mime_parts": [],
+            }
+
         def send_draft(self, draft_id, *, permission):
             assert permission.allowed and permission.action == OutboundAction.EMAIL_SEND
             return {"message_id": "m-1", "thread_id": "t-1"}
@@ -148,6 +209,49 @@ def test_email_send_succeeds_only_when_everything_is_enabled_and_gmail_confirms(
     with pytest.raises(HTTPException) as error:
         api.send_application_email(other.id, session)
     assert error.value.status_code == 403
+
+
+def test_email_send_refuses_a_changed_remote_gmail_draft(db, monkeypatch, tmp_path):
+    session, _settings, _job, _packet, email = db
+    open_settings = Settings(_env_file=None, private_data_dir=tmp_path, dry_run=False, email_send_enabled=True)
+    monkeypatch.setattr(api, "get_settings", lambda: open_settings)
+    email.gmail_draft_id = "draft-edited"
+    session.commit()
+    api.approve_application(email.id, ApprovalRequest(action="email_send"), session)
+    calls = []
+
+    class FakeClient:
+        def __init__(self, _settings):
+            pass
+
+        def get_draft_message(self, draft_id):
+            calls.append(("get", draft_id))
+            return {
+                "message_id": "message-edited",
+                "recipients": ["careers@example.ai"],
+                "cc": [],
+                "bcc": [],
+                "to_header": ["careers@example.ai"],
+                "cc_headers": [],
+                "bcc_headers": [],
+                "subject": "Hello",
+                "body": "Changed after review\n",
+                "attachments": [],
+                "unexpected_mime_parts": [],
+            }
+
+        def send_draft(self, draft_id, *, permission):
+            calls.append(("send", draft_id))
+            raise AssertionError("Changed Gmail draft must not be sent")
+
+    monkeypatch.setattr(api, "GmailDraftClient", FakeClient)
+    with pytest.raises(HTTPException) as error:
+        api.send_application_email(email.id, session)
+
+    assert error.value.status_code == 409
+    assert calls == [("get", "draft-edited")]
+    session.refresh(email)
+    assert email.sent_at is None
 
 
 def test_gmail_client_send_requires_permission_and_sent_label(tmp_path):

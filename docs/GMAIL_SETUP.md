@@ -22,7 +22,7 @@ Dashboard → **Applications & outreach** → **Connect Gmail**. Google shows th
 
 ## 3. Create a draft
 
-Open an outreach packet → read it and its evidence → **Create Gmail draft (unsent)**. This marks the local draft reviewed and creates a Gmail draft with the job's **tailored CV PDF** attached (falls back to the original CV if no tailored version exists). The draft ID is stored on the packet. Creating a draft never sends anything.
+Open an outreach packet → read the recipient, message, evidence and attachment → record the local review → **Create Gmail draft (unsent)**. The review is tied to the exact recipient, subject, body and resume bytes. Any change requires another review. The Gmail draft includes the job's **tailored CV PDF** when available (otherwise the original CV). The draft ID is stored on the packet. Creating a draft never sends anything.
 
 ## 4. Sending (disabled by default)
 
@@ -30,9 +30,9 @@ Sending a draft requires **all** of:
 
 * `DRY_RUN=false` and `EMAIL_SEND_ENABLED=true` in `.env` (and `FOLLOW_UP_SEND_ENABLED=true` for follow-ups),
 * emergency stop off and the daily cap not reached,
-* an approval you recorded in the dashboard (**Approve this exact content**) — editing the email afterwards invalidates it.
+* an approval you recorded in the dashboard (**Approve this exact content**) — editing the packet or its resume afterwards invalidates it.
 
-Then **Send via Gmail** calls `drafts.send`; the packet becomes `SENT` only when Gmail confirms it. Replies (with reply tracking on) are detected per thread from senders other than you, mark the packet `REPLY_RECEIVED` and cancel pending follow-ups.
+Before sending, the app reads the Gmail draft and checks its recipient, subject, body and attachment against the approved packet. A changed Gmail draft is refused. Then **Send via Gmail** calls `drafts.send`; the packet becomes `SENT` only when Gmail confirms it. Replies (with reply tracking on) are detected per thread from senders other than you, mark the packet `REPLY_RECEIVED` and cancel pending follow-ups.
 
 ## Troubleshooting
 

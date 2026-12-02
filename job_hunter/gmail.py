@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
 import tempfile
 import time
+from email import policy
 from email.message import EmailMessage
+from email.parser import BytesParser
 from email.policy import SMTP
+from email.utils import getaddresses
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -172,12 +176,66 @@ class GmailDraftClient:
         response = self.client.get(
             f"{GMAIL_DRAFTS_URL}/{draft_id}",
             headers={"Authorization": f"Bearer {token}"},
-            params={"format": "minimal"},
+            params={"format": "raw"},
         )
         if response.is_error:
             raise GmailIntegrationError(f"Gmail draft lookup failed (HTTP {response.status_code}).")
         message = response.json().get("message") or {}
-        return {"message_id": str(message.get("id") or ""), "thread_id": str(message.get("threadId") or "")}
+        raw = message.get("raw")
+        if not isinstance(raw, str) or not raw:
+            raise GmailIntegrationError("Gmail draft lookup returned no raw message content.")
+        try:
+            encoded = raw.encode("ascii")
+            decoded = base64.urlsafe_b64decode(encoded + b"=" * (-len(encoded) % 4))
+            parsed = BytesParser(policy=policy.default).parsebytes(decoded)
+        except (UnicodeEncodeError, ValueError) as exc:
+            raise GmailIntegrationError("Gmail draft message content is malformed.") from exc
+
+        header_recipients = {
+            header.casefold(): [
+                address for _name, address in getaddresses(parsed.get_all(header, [])) if address
+            ]
+            for header in ("To", "Cc", "Bcc")
+        }
+        recipient_headers = {
+            header.casefold(): parsed.get_all(header, []) for header in ("To", "Cc", "Bcc")
+        }
+        attachments = []
+        unexpected_mime_parts = []
+        body = None
+        for part in parsed.walk():
+            if part.is_multipart():
+                continue
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if filename:
+                attachments.append(
+                    {"filename": filename, "sha256": hashlib.sha256(payload).hexdigest()}
+                )
+            elif part.get_content_type() == "text/plain" and body is None:
+                try:
+                    body = part.get_content()
+                except (LookupError, UnicodeDecodeError) as exc:
+                    raise GmailIntegrationError("Gmail draft text body cannot be decoded.") from exc
+            else:
+                unexpected_mime_parts.append(part.get_content_type())
+        if body is None:
+            raise GmailIntegrationError("Gmail draft has no plain-text body.")
+        body = body.replace("\r\n", "\n").replace("\r", "\n")
+        return {
+            "message_id": str(message.get("id") or ""),
+            "thread_id": str(message.get("threadId") or ""),
+            "recipients": header_recipients["to"],
+            "cc": header_recipients["cc"],
+            "bcc": header_recipients["bcc"],
+            "to_header": recipient_headers["to"],
+            "cc_headers": recipient_headers["cc"],
+            "bcc_headers": recipient_headers["bcc"],
+            "subject": str(parsed.get("Subject") or ""),
+            "body": body,
+            "attachments": attachments,
+            "unexpected_mime_parts": unexpected_mime_parts,
+        }
 
     def thread_reply(self, thread_id: str) -> dict | None:
         """Return the first message in the thread not sent by this account, if any."""

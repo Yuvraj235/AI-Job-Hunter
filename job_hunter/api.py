@@ -732,18 +732,18 @@ def create_application_gmail_draft(application_id: int, session: SessionDep):
     if _emergency_stop(session, get_settings().emergency_stop):
         raise HTTPException(status_code=423, detail="Emergency stop is active.")
     result = dict(application.result or {})
-    if result.get("gmail_draft_id"):
-        return {
-            "id": application.id,
-            "gmail_draft_id": result["gmail_draft_id"],
-            "created": False,
-        }
     if result.get("human_review", {}).get("decision") != "reviewed":
         raise HTTPException(
             status_code=409,
             detail="Review this local draft before creating a Gmail draft.",
         )
-    recipient = str(result.get("recipient") or "").strip()
+    recipient = str(application.recipient or result.get("recipient") or "").strip()
+    content_hash = _application_content_hash(application, session)
+    if result.get("human_review", {}).get("content_sha256") != content_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="The reviewed packet changed; review the current recipient, content and attachment again.",
+        )
     parsed_name, parsed_address = parseaddr(recipient, strict=True) if recipient else ("", "")
     if (
         not recipient
@@ -763,19 +763,32 @@ def create_application_gmail_draft(application_id: int, session: SessionDep):
             status_code=409,
             detail="The saved local draft is missing its subject or body.",
         )
-    profile = session.get(CandidateProfile, 1)
-    if not profile or not profile.resume_path:
-        raise HTTPException(
-            status_code=409, detail="Import the candidate resume before drafting outreach."
-        )
     private_dir = get_settings().private_data_dir.resolve()
-    resume_path = _attachment_for(application, session, private_dir) or (private_dir / profile.resume_path).resolve()
-    if not resume_path.is_relative_to(private_dir) or not resume_path.is_file():
+    resume_path = _gmail_attachment_for(application, session, private_dir)
+    if resume_path is None:
         raise HTTPException(
-            status_code=409, detail="The private resume file is missing or outside private storage."
+            status_code=409, detail="The approved private resume attachment is missing."
         )
+    gmail = GmailDraftClient(get_settings())
+    if result.get("gmail_draft_id"):
+        try:
+            existing_draft = gmail.get_draft_message(result["gmail_draft_id"])
+        except GmailIntegrationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if not _gmail_draft_matches_application(
+            existing_draft, application, session, private_dir
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The existing Gmail draft differs from the reviewed packet; replace it before continuing.",
+            )
+        return {
+            "id": application.id,
+            "gmail_draft_id": result["gmail_draft_id"],
+            "created": False,
+        }
     try:
-        draft_id = GmailDraftClient(get_settings()).create_draft(
+        draft_id = gmail.create_draft(
             recipient, application.subject, application.body, attachment_path=resume_path
         )
     except GmailIntegrationError as exc:
@@ -820,6 +833,7 @@ def review_application(
         "decision": request.decision,
         "reviewed_at": reviewed_at,
         "scope": "local review only; no message or application was transmitted",
+        "content_sha256": _application_content_hash(application, session),
     }
     application.result = result
     if request.decision == "dismissed":
@@ -917,6 +931,14 @@ def download_workbook(session: SessionDep):
 
 
 # --------------------------------------------------------------------------- Phase 2
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _attachment_for(application: Application, session: Session, private_dir: Path) -> Path | None:
     """The job's tailored CV (PDF, else DOCX) when one exists inside private storage."""
     if not application.tailored_cv_id:
@@ -933,9 +955,38 @@ def _attachment_for(application: Application, session: Session, private_dir: Pat
     return None
 
 
-def _application_content_hash(application: Application) -> str:
+def _gmail_attachment_for(
+    application: Application, session: Session, private_dir: Path
+) -> Path | None:
+    """The exact private file that Gmail draft creation attaches for this packet."""
+    tailored = _attachment_for(application, session, private_dir)
+    if tailored is not None:
+        return tailored
+    profile = session.get(CandidateProfile, 1)
+    if not profile or not profile.resume_path:
+        return None
+    candidate = (private_dir / profile.resume_path).resolve()
+    return candidate if candidate.is_relative_to(private_dir) and candidate.is_file() else None
+
+
+def _application_attachment_for(
+    application: Application, session: Session, private_dir: Path
+) -> Path | None:
+    if application.channel in {"local_email_draft", "speculative_email"}:
+        return _gmail_attachment_for(application, session, private_dir)
+    return _attachment_for(application, session, private_dir)
+
+
+def _application_content_hash(
+    application: Application, session: Session, attachment_sha256: str | None = None
+) -> str:
     """Hash of exactly what a human approves; any edit invalidates the approval."""
-    tailored = application.tailored_cv_id or ""
+    tailored = session.get(TailoredCV, application.tailored_cv_id) if application.tailored_cv_id else None
+    attachment_path = _application_attachment_for(
+        application, session, get_settings().private_data_dir.resolve()
+    )
+    if attachment_sha256 is None:
+        attachment_sha256 = _file_sha256(attachment_path) if attachment_path else ""
     return content_sha256(
         application.channel,
         application.application_url,
@@ -944,7 +995,38 @@ def _application_content_hash(application: Application) -> str:
         application.body,
         application.cover_letter,
         json.dumps(application.answers or {}, sort_keys=True),
-        tailored,
+        json.dumps((application.result or {}).get("candidate_snapshot") or {}, sort_keys=True),
+        application.tailored_cv_id or "",
+        tailored.content_sha256 if tailored else "",
+        attachment_sha256,
+    )
+
+
+def _gmail_draft_matches_application(
+    message: dict, application: Application, session: Session, private_dir: Path
+) -> bool:
+    """Return whether the remote Gmail draft is still the exact reviewed packet."""
+    recipient = str(application.recipient or (application.result or {}).get("recipient", "")).strip()
+    body = application.body.replace("\r\n", "\n").replace("\r", "\n")
+    if not body.endswith("\n"):
+        body += "\n"  # EmailMessage.set_content adds the MIME line ending when creating the draft.
+    attachment_path = _gmail_attachment_for(application, session, private_dir)
+    expected_attachments = []
+    if attachment_path is not None:
+        expected_attachments.append(
+            {"filename": attachment_path.name, "sha256": _file_sha256(attachment_path)}
+        )
+    return (
+        message.get("recipients") == [recipient]
+        and message.get("to_header") == [recipient]
+        and not message.get("cc")
+        and not message.get("bcc")
+        and not message.get("cc_headers")
+        and not message.get("bcc_headers")
+        and message.get("subject") == application.subject
+        and message.get("body") == body
+        and message.get("attachments") == expected_attachments
+        and not message.get("unexpected_mime_parts")
     )
 
 
@@ -975,7 +1057,16 @@ def get_application(application_id: int, session: SessionDep):
         if application.channel in {"local_email_draft", "speculative_email"}
         else OutboundAction.APPLICATION_SUBMIT
     )
-    content_hash = _application_content_hash(application)
+    private_dir = get_settings().private_data_dir.resolve()
+    tailored_attachment_path = _attachment_for(application, session, private_dir)
+    outbound_attachment_path = _application_attachment_for(application, session, private_dir)
+    outbound_attachment_sha256 = (
+        _file_sha256(outbound_attachment_path) if outbound_attachment_path else ""
+    )
+    tailored_attachment_sha256 = (
+        _file_sha256(tailored_attachment_path) if tailored_attachment_path else ""
+    )
+    content_hash = _application_content_hash(application, session, outbound_attachment_sha256)
     return {
         "id": application.id,
         "job_id": application.job_id,
@@ -1002,6 +1093,12 @@ def get_application(application_id: int, session: SessionDep):
                 "truth_check": tailored.truth_check,
                 "material_change": tailored.material_change,
                 "review_status": tailored.review_status,
+                "attachment_sha256": tailored_attachment_sha256,
+                "attachment_format": (
+                    tailored_attachment_path.suffix.removeprefix(".")
+                    if tailored_attachment_path
+                    else ""
+                ),
             }
             if tailored
             else None
@@ -1043,7 +1140,7 @@ def download_tailored_cv(
 def approve_application(application_id: int, request: ApprovalRequest, session: SessionDep):
     """Record a human decision for one exact packet and one action. Nothing is transmitted."""
     application = _application_or_404(session, application_id)
-    content_hash = _application_content_hash(application)
+    content_hash = _application_content_hash(application, session)
     session.add(
         Approval(
             entity_type="application",
@@ -1100,7 +1197,7 @@ def record_form_result(application_id: int, session: SessionDep, result: dict = 
         if status == "submitted_confirmed" and result.get("submitted"):
             decision = PermissionGuard(get_settings(), session).check(
                 action, entity_type="application", entity_id=application.id,
-                content_hash=_application_content_hash(application),
+                content_hash=_application_content_hash(application, session),
             )
             if not decision.allowed:
                 raise HTTPException(status_code=403, detail={"blocked": decision.reasons})
@@ -1145,12 +1242,31 @@ def send_application_email(application_id: int, session: SessionDep):
             OutboundAction.EMAIL_SEND,
             entity_type="application",
             entity_id=application.id,
-            content_hash=_application_content_hash(application),
+            content_hash=_application_content_hash(application, session),
         )
     except PermissionDenied as exc:
         raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
     try:
-        sent = GmailDraftClient(get_settings()).send_draft(draft_id, permission=decision)
+        client = GmailDraftClient(get_settings())
+        remote_draft = client.get_draft_message(draft_id)
+        if not _gmail_draft_matches_application(
+            remote_draft, application, session, get_settings().private_data_dir.resolve()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The Gmail draft changed after review; update the local packet and approval before sending.",
+            )
+        decision = guard.require(
+            OutboundAction.EMAIL_SEND,
+            entity_type="application",
+            entity_id=application.id,
+            content_hash=_application_content_hash(application, session),
+        )
+        sent = client.send_draft(draft_id, permission=decision)
+    except HTTPException:
+        raise
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
     except GmailIntegrationError as exc:
         application.result = {**(application.result or {}), "last_send_error": str(exc)}
         session.commit()
@@ -1268,7 +1384,8 @@ def permission_check(session: SessionDep, payload: dict = Body(...)):  # noqa: B
     application_id = payload.get("application_id")
     content_hash = ""
     if application_id:
-        content_hash = _application_content_hash(_application_or_404(session, int(application_id)))
+        application = _application_or_404(session, int(application_id))
+        content_hash = _application_content_hash(application, session)
     return PermissionGuard(get_settings(), session).check(
         action, entity_type="application", entity_id=str(application_id or ""), content_hash=content_hash
     ).as_dict()
