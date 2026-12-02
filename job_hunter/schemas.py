@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
@@ -158,3 +158,9 @@ class SafetyControls(BaseModel):
     contact_form_submit_enabled: bool = False
     follow_up_send_enabled: bool = False
     emergency_stop: bool = False
+
+
+class ApplicationReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["reviewed", "dismissed"]

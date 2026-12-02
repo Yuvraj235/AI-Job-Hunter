@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from job_hunter.agents import AGENT_SERVICES
+from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.config import get_settings
 from job_hunter.models import (
     AgentTask,
@@ -165,7 +166,12 @@ class PersistentOrchestrator:
         cached = self.session.scalar(
             select(CompanyResearch).where(CompanyResearch.company_key == company_key)
         )
-        if cached and cached.status == "researched" and cached.updated_at:
+        if (
+            cached
+            and cached.status == "researched"
+            and cached.updated_at
+            and (cached.research or {}).get("research_version") == COMPANY_RESEARCH_VERSION
+        ):
             age = datetime.now(UTC).replace(tzinfo=None) - _utc_naive(cached.updated_at)
             if age <= timedelta(days=7):
                 return {**(cached.research or {}), "evidence": cached.evidence or []}
@@ -241,6 +247,27 @@ class PersistentOrchestrator:
         self.session.commit()
 
         research = await self._research_company(job, profile, correlation_id)
+        researched_size = research.get("company_size")
+        if researched_size is not None:
+            try:
+                job.company_size = int(researched_size)
+            except (TypeError, ValueError):
+                pass
+        researched_stage = str(research.get("company_stage") or "unknown")
+        if researched_stage != "unknown":
+            job.company_stage = researched_stage
+        researched_startup = research.get("is_startup")
+        if researched_startup is not None:
+            job.is_startup = bool(researched_startup)
+        job.metadata_json = {
+            **(job.metadata_json or {}),
+            "company_research": {
+                "status": research.get("status", ""),
+                "evidence": research.get("evidence", []),
+                "pages_researched": research.get("pages_researched", []),
+            },
+        }
+        self.session.commit()
         eligibility_payload = {
             "job": _job_payload(job),
             "profile": profile,
@@ -500,7 +527,9 @@ class PersistentOrchestrator:
             row.description = data.description
             row.source_url = str(data.source_url)
             row.application_url = str(data.application_url or "")
-            row.company_url = str(data.company_url or "")
+            incoming_company_url = str(data.company_url or "").strip()
+            if incoming_company_url:
+                row.company_url = incoming_company_url
             row.posted_at = _utc_naive(data.posted_at)
             row.industry = data.industry
             row.metadata_json = {

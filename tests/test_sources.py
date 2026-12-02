@@ -71,7 +71,7 @@ async def test_hacker_news_keeps_only_top_level_ai_posts(monkeypatch):
                             "objectID": "456",
                             "parent_id": "123",
                             "created_at": "2026-11-01T00:00:00Z",
-                            "comment_text": "<p>Example AI | ML Engineer | India | Remote</p><p>Apply: email your CV to careers@example.ai</p>",
+                            "comment_text": '<p>Example AI | ML Engineer | India | Remote</p><p>Apply: email your CV to careers@example.ai</p><p>Role and apply: <a href="https://example.ai/careers/ml-engineer">Example AI careers</a></p>',
                         },
                         {
                             "objectID": "789",
@@ -97,13 +97,28 @@ async def test_hacker_news_keeps_only_top_level_ai_posts(monkeypatch):
     assert job.company == "Example AI"
     assert job.title == "ML Engineer"
     assert str(job.source_url) == "https://news.ycombinator.com/item?id=456"
-    assert job.application_url == ""
+    assert job.application_url == "https://example.ai/careers/ml-engineer"
+    assert str(job.company_url) == "https://example.ai/"
     assert job.metadata["recruiting_email"] == "careers@example.ai"
+    assert job.metadata["company_url_evidence_type"] == "employer_named_hiring_link"
+
+
+def test_hacker_news_company_research_rejects_job_board_and_unmatched_hosts():
+    from job_hunter.sources.api_sources import _explicit_employer_hiring_link
+
+    assert _explicit_employer_hiring_link(
+        '<p>Apply here: <a href="https://jobs.lever.co/example-ai/123">role</a></p>',
+        "Example AI",
+    ) == ("", "")
+    assert _explicit_employer_hiring_link(
+        "Example AI | Role and apply: https://other-company.com/careers/ml",
+        "Example AI",
+    ) == ("", "")
 
 
 @pytest.mark.asyncio
 async def test_workable_public_jobs_keep_employer_application_destination(monkeypatch):
-    source = WorkableBoardSource("example-ai", "Example AI")
+    source = WorkableBoardSource("example-ai", "Example AI", company_url="https://www.example.ai")
     monkeypatch.setattr(
         source,
         "_get_json",
@@ -139,11 +154,12 @@ async def test_workable_public_jobs_keep_employer_application_destination(monkey
     assert job.remote_type == "remote"
     assert str(job.source_url) == "https://example-ai.workable.com/jobs/job-1"
     assert job.application_url == "https://example-ai.workable.com/jobs/job-1/candidates/new"
+    assert str(job.company_url) == "https://www.example.ai"
 
 
 @pytest.mark.asyncio
 async def test_personio_xml_feed_preserves_official_source_without_guessing_apply_url(monkeypatch):
-    source = PersonioBoardSource("example-ai", "Example AI")
+    source = PersonioBoardSource("example-ai", "Example AI", company_url="https://www.example.ai")
     monkeypatch.setattr(
         source,
         "_get_text",
@@ -170,6 +186,7 @@ async def test_personio_xml_feed_preserves_official_source_without_guessing_appl
     assert "AI systems" in job.description
     assert str(job.source_url) == "https://example-ai.jobs.personio.de"
     assert job.application_url == ""
+    assert str(job.company_url) == "https://www.example.ai"
 
 
 def test_configured_ats_subdomain_rejects_url_components():
@@ -182,8 +199,10 @@ def test_configured_sources_loads_workable_and_personio_boards(monkeypatch, tmp_
         "job_hunter.sources.api_sources.get_settings",
         lambda: SimpleNamespace(
             source_boards_json=(
-                '{"workable":[{"slug":"example-ai","company":"Example AI"}],'
-                '"personio":[{"slug":"example-labs","company":"Example Labs"},'
+                '{"workable":[{"slug":"example-ai","company":"Example AI",'
+                '"company_url":"https://www.example.ai"}],'
+                '"personio":[{"slug":"example-labs","company":"Example Labs",'
+                '"company_url":"https://www.examplelabs.ai"},'
                 '{"slug":"https://bad.url","company":"Invalid"}]}'
             ),
             private_data_dir=tmp_path,
@@ -195,6 +214,8 @@ def test_configured_sources_loads_workable_and_personio_boards(monkeypatch, tmp_
     assert [source.name for source in sources] == ["workable", "personio"]
     assert sources[0].subdomain == "example-ai"
     assert sources[1].subdomain == "example-labs"
+    assert sources[0].company_url == "https://www.example.ai"
+    assert sources[1].company_url == "https://www.examplelabs.ai"
 
 
 def test_aggregator_listing_urls_are_not_treated_as_employer_application_urls():

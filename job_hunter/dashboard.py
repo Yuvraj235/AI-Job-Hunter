@@ -75,6 +75,10 @@ with st.sidebar:
     st.write(f"Email sending: **{'enabled' if safety['email_send_enabled'] else 'off'}**")
     st.write(f"Contact forms: **{'enabled' if safety['contact_form_submit_enabled'] else 'off'}**")
     st.write(f"Follow-up sending: **{'enabled' if safety['follow_up_send_enabled'] else 'off'}**")
+    st.caption(
+        "Preparation threshold: "
+        f"{health['min_application_score']}/100 plus confirmed India eligibility and QA pass."
+    )
     st.divider()
     st.subheader("Discovery")
     sources = st.multiselect(
@@ -296,6 +300,8 @@ with tab_jobs:
             st.write(
                 f"Score: **{detail['score']}/100** · Eligibility: **{detail['eligibility_status']}**"
             )
+            if detail.get("rejection_reason"):
+                st.warning(f"Why this is held: {detail['rejection_reason']}")
             st.write(detail["eligibility_reason"])
             st.json(detail["score_breakdown"])
             if detail.get("status_history"):
@@ -355,11 +361,106 @@ with tab_companies:
         st.warning(f"Company research unavailable: {type(exc).__name__}")
 
 with tab_applications:
+    st.info(
+        "n8n can prepare local packets and tailored drafts. It never sends a message or submits "
+        "an application. Preparation requires confirmed India eligibility, a QA pass, and a score "
+        f"of at least {health['min_application_score']}/100. "
+        f"{stats.get('eligible_below_application_threshold', 0)} eligible jobs are currently "
+        "below the score threshold."
+    )
     try:
         applications = get("/api/v1/applications", {"limit": 300})
-        st.dataframe(pd.DataFrame(applications), use_container_width=True, hide_index=True)
+        if applications:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "id": row["id"],
+                            "company": row["company"],
+                            "title": row["title"],
+                            "channel": row["channel"],
+                            "status": row["status"],
+                            "review": (row.get("result") or {})
+                            .get("human_review", {})
+                            .get("decision", "pending"),
+                        }
+                        for row in applications
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+            selected_application_id = st.selectbox(
+                "Review a local packet",
+                [row["id"] for row in applications],
+                format_func=lambda item: next(
+                    f"{row['company']} · {row['title']} · {row['channel']}"
+                    for row in applications
+                    if row["id"] == item
+                ),
+            )
+            selected_application = next(
+                row for row in applications if row["id"] == selected_application_id
+            )
+            result = selected_application.get("result") or {}
+            with st.expander("Packet details", expanded=True):
+                st.write(f"Status: **{selected_application['status']}**")
+                if selected_application.get("application_url"):
+                    st.link_button("Open employer page", selected_application["application_url"])
+                recipient = result.get("recipient")
+                evidence_url = result.get("evidence_url")
+                if recipient:
+                    st.write(f"Verified recipient: {recipient}")
+                if evidence_url:
+                    st.link_button("Contact evidence", evidence_url)
+                if selected_application.get("subject"):
+                    st.text_input("Subject", value=selected_application["subject"], disabled=True)
+                if selected_application.get("body"):
+                    st.text_area(
+                        "Local draft",
+                        value=selected_application["body"],
+                        height=220,
+                        disabled=True,
+                    )
+                if selected_application.get("resume_variant"):
+                    st.write(f"Resume variant: {selected_application['resume_variant']}")
+                if result.get("tailoring"):
+                    st.markdown("**Verified resume evidence selected for this role**")
+                    st.json(result["tailoring"])
+                prior_review = result.get("human_review", {}).get("decision")
+                if prior_review:
+                    st.caption(f"Local review decision: {prior_review}")
+                decision_column, skip_column = st.columns(2)
+                with decision_column:
+                    if st.button(
+                        "Mark reviewed",
+                        key=f"review_{selected_application_id}",
+                        use_container_width=True,
+                    ):
+                        post(
+                            f"/api/v1/applications/{selected_application_id}/review",
+                            {"decision": "reviewed"},
+                        )
+                        st.rerun()
+                with skip_column:
+                    if st.button(
+                        "Dismiss from review",
+                        key=f"dismiss_{selected_application_id}",
+                        use_container_width=True,
+                    ):
+                        post(
+                            f"/api/v1/applications/{selected_application_id}/review",
+                            {"decision": "dismissed"},
+                        )
+                        st.rerun()
+        else:
+            st.info(
+                "No application packets have crossed every gate yet. Jobs that miss a gate stay "
+                "in the Jobs tab with the reason shown in their details."
+            )
         st.caption(
-            "These are local drafts and prepared packets only. No Gmail messages or applications are sent."
+            "Marking a packet reviewed records a local decision only. It does not authorize or "
+            "trigger a send, upload, or application submission."
         )
     except Exception as exc:  # noqa: BLE001
         st.warning(f"Application queue unavailable: {type(exc).__name__}")

@@ -7,9 +7,10 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
+from bs4 import BeautifulSoup
 
 from job_hunter.config import get_settings
 from job_hunter.schemas import JobInput
@@ -23,6 +24,26 @@ AI_ROLE_TERMS = re.compile(
 POSTING_EMAIL = re.compile(
     r"\b(?:apply|email|send (?:your )?(?:cv|resume)|contact)\b[^@\n]{0,160}?([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,})",
     re.I,
+)
+PUBLIC_URL = re.compile(r"https?://[^\s<>\"']+", re.I)
+HIRING_LINK_CONTEXT = re.compile(r"\b(?:apply|application|careers?|job|role)\b", re.I)
+NON_EMPLOYER_HOSTS = (
+    "linkedin.com",
+    "indeed.com",
+    "wellfound.com",
+    "remotive.com",
+    "jobicy.com",
+    "arbeitnow.com",
+    "startup.jobs",
+    "ycombinator.com",
+    "greenhouse.io",
+    "lever.co",
+    "ashbyhq.com",
+    "smartrecruiters.com",
+    "workable.com",
+    "personio.de",
+    "myworkdayjobs.com",
+    "workdayjobs.com",
 )
 
 
@@ -56,6 +77,57 @@ def _remote_hint(*values: Any) -> str:
     if any(word in text for word in ("remote", "work from anywhere", "distributed")):
         return "remote"
     return "unknown"
+
+
+def _explicit_employer_hiring_link(raw_comment: str, company: str) -> tuple[str, str]:
+    """Keep direct hiring links only when their public host matches the employer name."""
+    soup = BeautifulSoup(raw_comment, "html.parser")
+    visible_text = soup.get_text(" ", strip=True)
+    company_tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", company.casefold())
+        if len(token) >= 4 and token not in {"company", "group", "software", "technology"}
+    }
+    candidates: list[tuple[str, str]] = []
+    for match in PUBLIC_URL.finditer(visible_text):
+        context = visible_text[max(0, match.start() - 120) : match.start()]
+        if HIRING_LINK_CONTEXT.search(context):
+            candidates.append((match.group(0).rstrip(".,;:!)]}"), context))
+    for link in soup.find_all("a", href=True):
+        href = str(link.get("href") or "").strip()
+        label = link.get_text(" ", strip=True)
+        parent_text = link.parent.get_text(" ", strip=True) if link.parent else label
+        context = f"{parent_text} {label}"
+        if href.startswith(("https://", "http://")) and HIRING_LINK_CONTEXT.search(context):
+            candidates.append((href.rstrip(".,;:!)]}"), context))
+
+    for value, _context in candidates:
+        try:
+            parsed = urlparse(value)
+            host = (parsed.hostname or "").casefold().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            continue
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not host
+            or parsed.username
+            or parsed.password
+            or port not in {None, 80, 443}
+            or any(host == domain or host.endswith(f".{domain}") for domain in NON_EMPLOYER_HOSTS)
+        ):
+            continue
+        host_labels = re.findall(r"[a-z0-9]+", host.removeprefix("www."))
+        if not company_tokens.intersection(host_labels):
+            continue
+        company_url = urlunparse((parsed.scheme, host, "/", "", "", ""))
+        application_url = ""
+        if not any(marker in value for marker in ("...", "…")):
+            application_url = urlunparse(
+                (parsed.scheme, parsed.netloc, parsed.path or "/", "", parsed.query, "")
+            )
+        return company_url, application_url
+    return "", ""
 
 
 def _jobicy(raw: dict[str, Any]) -> JobInput | None:
@@ -314,7 +386,8 @@ class HackerNewsHiringSource(_HttpSource):
             for row in comments.get("hits", []):
                 if str(row.get("parent_id") or "") != story_id:
                     continue
-                body = strip_html(row.get("comment_text") or "")
+                raw_comment = str(row.get("comment_text") or "")
+                body = strip_html(raw_comment)
                 fields = [field.strip() for field in body.split("|")]
                 if len(fields) < 2 or not self.ai_terms.search(body):
                     continue
@@ -326,6 +399,7 @@ class HackerNewsHiringSource(_HttpSource):
                     continue
                 location = fields[2] if len(fields) > 2 else ""
                 source_url = f"https://news.ycombinator.com/item?id={comment_id}"
+                company_url, application_url = _explicit_employer_hiring_link(raw_comment, company)
                 recruiting_email_match = POSTING_EMAIL.search(body)
                 results.append(
                     JobInput(
@@ -338,7 +412,8 @@ class HackerNewsHiringSource(_HttpSource):
                         remote_type=_remote_hint(body),
                         description=body,
                         source_url=source_url,
-                        application_url="",
+                        application_url=application_url,
+                        company_url=company_url,
                         posted_at=_published(row.get("created_at")),
                         metadata={
                             "attribution": self.attribution,
@@ -351,6 +426,10 @@ class HackerNewsHiringSource(_HttpSource):
                                 else ""
                             ),
                             "recruiting_email_evidence_url": source_url,
+                            "company_url_evidence_url": source_url if company_url else "",
+                            "company_url_evidence_type": "employer_named_hiring_link"
+                            if company_url
+                            else "",
                         },
                     )
                 )
@@ -472,9 +551,10 @@ class GreenhouseBoardSource(_HttpSource):
     name = "greenhouse"
     attribution = "Greenhouse job board"
 
-    def __init__(self, board_token: str, company_name: str = ""):
+    def __init__(self, board_token: str, company_name: str = "", company_url: str = ""):
         self.board_token = board_token
         self.company_name = company_name or board_token
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -496,6 +576,7 @@ class GreenhouseBoardSource(_HttpSource):
                         description=strip_html(row.get("content")),
                         source_url=str(row.get("absolute_url") or ""),
                         application_url=str(row.get("absolute_url") or ""),
+                        company_url=self.company_url,
                         metadata={
                             "attribution": self.attribution,
                             "board_token": self.board_token,
@@ -519,10 +600,17 @@ class LeverBoardSource(_HttpSource):
     name = "lever"
     attribution = "Lever job board"
 
-    def __init__(self, site: str, company_name: str = "", region: str = "global"):
+    def __init__(
+        self,
+        site: str,
+        company_name: str = "",
+        region: str = "global",
+        company_url: str = "",
+    ):
         self.site = site
         self.company_name = company_name or site
         self.region = "eu" if region.casefold() == "eu" else "global"
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         base = "https://api.eu.lever.co" if self.region == "eu" else "https://api.lever.co"
@@ -554,6 +642,7 @@ class LeverBoardSource(_HttpSource):
                         ),
                         source_url=str(row.get("hostedUrl") or ""),
                         application_url=str(row.get("applyUrl") or row.get("hostedUrl") or ""),
+                        company_url=self.company_url,
                         posted_at=_published(row.get("createdAt")),
                         metadata={
                             "attribution": self.attribution,
@@ -580,9 +669,10 @@ class AshbyBoardSource(_HttpSource):
     name = "ashby"
     attribution = "Ashby job board"
 
-    def __init__(self, board_name: str, company_name: str = ""):
+    def __init__(self, board_name: str, company_name: str = "", company_url: str = ""):
         self.board_name = board_name
         self.company_name = company_name or board_name
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -614,6 +704,7 @@ class AshbyBoardSource(_HttpSource):
                         ),
                         source_url=str(row.get("jobUrl") or ""),
                         application_url=str(row.get("applyUrl") or row.get("jobUrl") or ""),
+                        company_url=self.company_url,
                         posted_at=_published(row.get("publishedAt")),
                         industry=", ".join(row.get("team") or [])
                         if isinstance(row.get("team"), list)
@@ -641,9 +732,10 @@ class SmartRecruitersBoardSource(_HttpSource):
     name = "smartrecruiters"
     attribution = "SmartRecruiters public Posting API"
 
-    def __init__(self, company_identifier: str, company_name: str = ""):
+    def __init__(self, company_identifier: str, company_name: str = "", company_url: str = ""):
         self.company_identifier = company_identifier
         self.company_name = company_name or company_identifier
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -682,6 +774,7 @@ class SmartRecruitersBoardSource(_HttpSource):
                         job_type=str((row.get("typeOfEmployment") or {}).get("label") or ""),
                         source_url=job_url,
                         application_url=job_url,
+                        company_url=self.company_url,
                         posted_at=_published(row.get("releasedDate")),
                         industry=str((row.get("industry") or {}).get("label") or ""),
                         metadata={
@@ -710,9 +803,10 @@ class WorkableBoardSource(_HttpSource):
     name = "workable"
     attribution = "Workable public careers endpoint"
 
-    def __init__(self, subdomain: str, company_name: str):
+    def __init__(self, subdomain: str, company_name: str, company_url: str = ""):
         self.subdomain = _ats_subdomain(subdomain)
         self.company_name = company_name
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -753,6 +847,7 @@ class WorkableBoardSource(_HttpSource):
                         ),
                         source_url=source_url,
                         application_url=str(row.get("application_url") or ""),
+                        company_url=self.company_url,
                         posted_at=_published(row.get("created_at")),
                         industry=str(row.get("department") or ""),
                         metadata={
@@ -779,9 +874,10 @@ class PersonioBoardSource(_HttpSource):
     name = "personio"
     attribution = "Personio public XML job feed"
 
-    def __init__(self, subdomain: str, company_name: str):
+    def __init__(self, subdomain: str, company_name: str, company_url: str = ""):
         self.subdomain = _ats_subdomain(subdomain)
         self.company_name = company_name
+        self.company_url = company_url
 
     async def fetch(self, limit: int = 100) -> SourceFetchResult:
         try:
@@ -812,6 +908,7 @@ class PersonioBoardSource(_HttpSource):
                         description=strip_html(" ".join(descriptions)),
                         source_url=source_url,
                         application_url="",
+                        company_url=self.company_url,
                         posted_at=_published(row.findtext("createdAt")),
                         industry=row.findtext("department") or "",
                         metadata={
@@ -867,28 +964,31 @@ def configured_sources(names: list[str]) -> list[Any]:
     for board in boards.get("greenhouse", []):
         if board.get("slug"):
             sources[f"greenhouse:{board['slug']}"] = GreenhouseBoardSource(
-                board["slug"], board.get("company", "")
+                board["slug"], board.get("company", ""), board.get("company_url", "")
             )
     for board in boards.get("lever", []):
         if board.get("slug"):
             sources[f"lever:{board['slug']}"] = LeverBoardSource(
-                board["slug"], board.get("company", ""), board.get("region", "global")
+                board["slug"],
+                board.get("company", ""),
+                board.get("region", "global"),
+                board.get("company_url", ""),
             )
     for board in boards.get("ashby", []):
         if board.get("slug"):
             sources[f"ashby:{board['slug']}"] = AshbyBoardSource(
-                board["slug"], board.get("company", "")
+                board["slug"], board.get("company", ""), board.get("company_url", "")
             )
     for board in boards.get("smartrecruiters", []):
         if board.get("slug"):
             sources[f"smartrecruiters:{board['slug']}"] = SmartRecruitersBoardSource(
-                board["slug"], board.get("company", "")
+                board["slug"], board.get("company", ""), board.get("company_url", "")
             )
     for board in boards.get("workable", []):
         if board.get("slug") and board.get("company"):
             try:
                 sources[f"workable:{board['slug']}"] = WorkableBoardSource(
-                    board["slug"], board["company"]
+                    board["slug"], board["company"], board.get("company_url", "")
                 )
             except ValueError:
                 continue
@@ -896,7 +996,7 @@ def configured_sources(names: list[str]) -> list[Any]:
         if board.get("slug") and board.get("company"):
             try:
                 sources[f"personio:{board['slug']}"] = PersonioBoardSource(
-                    board["slug"], board["company"]
+                    board["slug"], board["company"], board.get("company_url", "")
                 )
             except ValueError:
                 continue

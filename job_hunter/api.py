@@ -28,7 +28,13 @@ from job_hunter.models import (
 )
 from job_hunter.orchestrator import _job_payload, run_scan
 from job_hunter.resume_import import import_resume
-from job_hunter.schemas import JobSummary, SafetyControls, ScanRequest, ScanResponse
+from job_hunter.schemas import (
+    ApplicationReviewRequest,
+    JobSummary,
+    SafetyControls,
+    ScanRequest,
+    ScanResponse,
+)
 from job_hunter.workbook import export_workbook
 
 
@@ -55,6 +61,7 @@ def health(session: SessionDep):
         "email_send_enabled": settings.email_send_enabled,
         "contact_form_submit_enabled": settings.contact_form_submit_enabled,
         "follow_up_send_enabled": settings.follow_up_send_enabled,
+        "min_application_score": settings.min_application_score,
         "emergency_stop": _emergency_stop(session, settings.emergency_stop),
         "linkedin_automation": False,
         "indeed_automation": False,
@@ -87,6 +94,21 @@ def stats(session: SessionDep):
                         "CONFIRMED_INDIA_EOR",
                     ]
                 )
+            )
+        )
+        or 0
+    )
+    eligible_below_threshold = (
+        session.scalar(
+            select(func.count(Job.id)).where(
+                Job.eligibility_status.in_(
+                    [
+                        "CONFIRMED_REMOTE_INDIA",
+                        "CONFIRMED_INTERNATIONAL_CONTRACTOR",
+                        "CONFIRMED_INDIA_EOR",
+                    ]
+                ),
+                Job.score < settings.min_application_score,
             )
         )
         or 0
@@ -156,6 +178,8 @@ def stats(session: SessionDep):
         )
         or 0,
         "eligible_opportunities": eligible,
+        "eligible_below_application_threshold": eligible_below_threshold,
+        "min_application_score": settings.min_application_score,
         "rejected_opportunities": rejected,
         "needs_review": needs_review,
         "speculative_applications": session.scalar(
@@ -379,10 +403,47 @@ def list_applications(session: SessionDep, limit: int = Query(default=200, ge=1,
             "subject": row.subject,
             "body": row.body,
             "application_url": row.application_url,
+            "resume_variant": row.resume_variant,
             "result": row.result,
         }
         for row in rows
     ]
+
+
+@app.post("/api/v1/applications/{application_id}/review")
+def review_application(
+    application_id: int,
+    request: ApplicationReviewRequest,
+    session: SessionDep,
+):
+    application = session.get(Application, application_id)
+    if not application:
+        raise HTTPException(status_code=404, detail="Application packet not found.")
+    reviewable_statuses = {"prepared", "draft_only"}
+    if application.status not in reviewable_statuses:
+        raise HTTPException(
+            status_code=409,
+            detail="Only a prepared application packet or local draft can be reviewed here.",
+        )
+
+    reviewed_at = datetime.now(UTC).isoformat()
+    result = dict(application.result or {})
+    result["human_review"] = {
+        "decision": request.decision,
+        "reviewed_at": reviewed_at,
+        "scope": "local review only; no message or application was transmitted",
+    }
+    application.result = result
+    session.add(
+        AuditEvent(
+            event_type="application_packet_reviewed",
+            entity_type="application",
+            entity_id=str(application.id),
+            details={"decision": request.decision, "scope": "local_review_only"},
+        )
+    )
+    session.commit()
+    return {"id": application.id, "human_review": result["human_review"]}
 
 
 @app.get("/api/v1/contacts")

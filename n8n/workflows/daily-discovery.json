@@ -1,5 +1,5 @@
 {
-  "name": "YUVRAJ AI JOB HUNTER — Daily Discovery",
+  "name": "YUVRAJ AI JOB HUNTER \u2014 Daily Discovery",
   "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0000",
   "nodes": [
     {
@@ -8,7 +8,10 @@
       "name": "Run manually",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
-      "position": [240, 280]
+      "position": [
+        240,
+        280
+      ]
     },
     {
       "parameters": {
@@ -25,7 +28,41 @@
       "name": "Weekday at 8 AM IST",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [240, 480]
+      "position": [
+        240,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://api:8000/api/v1/health",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0005",
+      "name": "Check local API health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const health = $input.first().json;\nconst checks = {\n  apiHealthy: health.status === \"ok\",\n  candidateProfileImported: health.profile_imported === true,\n  dryRunEnabled: health.dry_run === true,\n  emergencyStopOff: health.emergency_stop === false,\n  applicationSubmissionOff: health.auto_submit_enabled === false,\n  emailSendingOff: health.email_send_enabled === false,\n  contactFormSubmissionOff: health.contact_form_submit_enabled === false,\n  followUpSendingOff: health.follow_up_send_enabled === false,\n  linkedInAutomationOff: health.linkedin_automation === false,\n  indeedAutomationOff: health.indeed_automation === false,\n};\nconst failures = Object.entries(checks)\n  .filter(([, passed]) => !passed)\n  .map(([name]) => name);\nif (failures.length) {\n  throw new Error(`Safety preflight blocked this run: ${failures.join(\", \")}`);\n}\nreturn [{ json: {\n  scanRequest: {\n    sources: [\"startupjobs\", \"hackernews\", \"jobicy\", \"remotive\", \"arbeitnow\", \"greenhouse\", \"lever\", \"ashby\", \"smartrecruiters\", \"workable\", \"personio\"],\n    limit_per_source: 100,\n  },\n  preflight: { status: \"passed\", checks },\n} }];"
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0006",
+      "name": "Safety preflight",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        380
+      ]
     },
     {
       "parameters": {
@@ -33,32 +70,126 @@
         "url": "http://api:8000/api/v1/scan",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "{\n  \"sources\": [\"startupjobs\", \"hackernews\", \"jobicy\", \"remotive\", \"arbeitnow\", \"greenhouse\", \"lever\", \"ashby\", \"smartrecruiters\", \"workable\", \"personio\"],\n  \"limit_per_source\": 100\n}",
+        "jsonBody": "={{ JSON.stringify($json.scanRequest) }}",
         "options": {
           "timeout": 900000
         }
       },
       "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0003",
-      "name": "Discover public jobs",
+      "name": "Discover and process jobs",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [560, 380]
+      "position": [
+        1020,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://api:8000/api/v1/stats",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0007",
+      "name": "Read pipeline summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const scan = $(\"Discover and process jobs\").first().json;\nconst health = $(\"Check local API health\").first().json;\nconst gate = $(\"Safety preflight\").first().json;\nconst stats = $input.first().json;\nreturn [{ json: {\n  workflow: \"YUVRAJ AI JOB HUNTER \u2014 Daily Discovery\",\n  run_id: scan.run_id,\n  completed_at: scan.completed_at,\n  scan: {\n    discovered: scan.discovered,\n    inserted: scan.inserted,\n    updated: scan.updated,\n    eligible: scan.eligible,\n    rejected: scan.rejected,\n    needs_review: scan.needs_review,\n    source_errors: scan.source_errors || {},\n  },\n  current_pipeline: {\n    jobs_discovered: stats.jobs_discovered,\n    companies_investigated: stats.companies_investigated,\n    startups_discovered: stats.startups_discovered,\n    eligible_opportunities: stats.eligible_opportunities,\n    applications_prepared: stats.applications_prepared,\n    replies_received: stats.replies_received,\n    interviews: stats.interviews,\n    follow_up_queue: stats.follow_up_queue,\n  },\n  preflight: gate.preflight,\n  safety: {\n    dry_run: health.dry_run,\n    applications_submitted: 0,\n    emails_sent: 0,\n    contact_forms_submitted: 0,\n    linkedin_automation: false,\n    indeed_automation: false,\n  },\n} }];"
+      },
+      "id": "f79f33ad-1794-4ad1-a4a9-a7e93bda0008",
+      "name": "Build run summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        380
+      ]
     }
   ],
   "connections": {
     "Run manually": {
-      "main": [[{"node": "Discover public jobs", "type": "main", "index": 0}]]
+      "main": [
+        [
+          {
+            "node": "Check local API health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     },
     "Weekday at 8 AM IST": {
-      "main": [[{"node": "Discover public jobs", "type": "main", "index": 0}]]
+      "main": [
+        [
+          {
+            "node": "Check local API health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check local API health": {
+      "main": [
+        [
+          {
+            "node": "Safety preflight",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety preflight": {
+      "main": [
+        [
+          {
+            "node": "Discover and process jobs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Discover and process jobs": {
+      "main": [
+        [
+          {
+            "node": "Read pipeline summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read pipeline summary": {
+      "main": [
+        [
+          {
+            "node": "Build run summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
     }
   },
-  "active": false,
+  "active": true,
   "settings": {
     "executionOrder": "v1",
     "timezone": "Asia/Kolkata"
   },
-  "versionId": "f79f33ad-1794-4ad1-a4a9-a7e93bda0004",
+  "versionId": "f79f33ad-1794-4ad1-a4a9-a7e93bda0009",
   "meta": {
     "templateCredsSetupCompleted": false
   },
