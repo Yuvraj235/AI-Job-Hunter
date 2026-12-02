@@ -36,6 +36,20 @@ The n8n workflow calls the local API over the Docker network. Its safety preflig
 
 The dashboard's Applications & outreach tab is the local review queue. Open a prepared packet or outreach draft, inspect its employer link and evidence, then mark it reviewed or dismiss it. Those buttons only record a local decision and audit event; they do not authorize or trigger an external action. A job enters the application preparation queue only after confirmed India eligibility, a QA pass, and a score of at least `MIN_APPLICATION_SCORE` (70 by default).
 
+### Optional Gmail draft setup
+
+Gmail drafts are created only after an outreach draft is marked reviewed and the user clicks **Create Gmail draft (unsent)**. The app attaches the imported original resume, stores the returned draft ID privately, and has no Gmail send endpoint. It requests Google's `gmail.compose` scope because the Gmail API requires it for `drafts.create`; the app uses this grant only for draft creation. Gmail draft creation uses the [Gmail drafts API](https://developers.google.com/workspace/gmail/api/guides/drafts) and Google’s [OAuth web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server), with one-time state validation and an offline refresh token stored under the ignored private data directory.
+
+To connect it:
+
+1. In Google Cloud, create a project and enable the Gmail API.
+2. Configure Google Auth Platform for personal use or add your account as a test user, then create a **Web application** OAuth client.
+3. Add this exact authorized redirect URI: `http://localhost:8000/api/v1/gmail/callback`.
+4. Add the client ID and secret to `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` in the ignored `.env`, then restart with `docker compose up -d --build api dashboard`.
+5. In the dashboard's Applications & outreach tab, connect Gmail. Review an individual local draft before copying it into Gmail; it will remain unsent.
+
+Google documents that refresh tokens for external OAuth apps left in Testing expire after seven days, so choose personal mode where available or expect to reconnect after testing-token expiry ([Google OAuth token lifetimes](https://developers.google.com/identity/protocols/oauth2)).
+
 To add public company ATS boards, set `SOURCE_BOARDS_JSON` in the ignored `.env` file, for example:
 
 ```json
@@ -58,7 +72,7 @@ In a second terminal, run `streamlit run job_hunter/dashboard.py`.
 
 ## Current verification
 
-- 34 unit tests and Ruff checks pass, including employer-link validation, bounded company-site research, audited local review and the n8n workflow contract.
+- 39 unit tests and Ruff checks pass, including employer-link validation, bounded company-site research, audited local review, Gmail OAuth state/MIME and reviewed-attachment gates, and the n8n workflow contract.
 - The local API, dashboard, and n8n containers have been started successfully; rebuild them after local code changes.
 - Resume profile is imported locally. The location parser returns `Noida, India`.
 - The local database holds 252 unique jobs, 14 investigated companies, 1 startup classified from explicit evidence, and 2 confirmed eligible opportunities. Both eligible jobs are under the 70-point preparation threshold, so none is currently in the prepared application queue. The latest full-source run reported no feed errors.
@@ -69,7 +83,7 @@ In a second terminal, run `streamlit run job_hunter/dashboard.py`.
 ## Current limitations
 
 - Company website research checks robots.txt and, when a verified official URL is provided, inspects up to three relevant same-origin pages after the homepage. The Hacker News adapter captures explicit employer hiring links only when the host matches the employer name and is not a known job board or ATS. Research records evidence for products, team, open jobs, India eligibility, employee counts, funding stage and recruiting contacts. The latest database contains 14 investigated companies; unsupported headcount and funding claims remain unknown.
-- Gmail OAuth/draft creation and Playwright employer-form assistance are not connected. Outreach and application preparation remain local records; the review queue cannot send messages, attach files, submit forms or apply.
+- Gmail OAuth draft creation is implemented but not connected because no Google OAuth client is configured yet. Playwright employer-form assistance is not implemented. The app has no message-send, form-submit or application-submit function.
 - Wellfound, Y Combinator, JobPin, SeoulStart, Workable, Personio and Recruitee are not active sources. This build uses feeds and public ATS endpoints with no API keys; some omitted services need board-specific identifiers, accounts, credentials or access that the feeds do not expose.
 - n8n Cloud is not connected to this local API. The published automation runs in self-hosted Community Edition on the Mac; a Cloud workflow needs a reachable API endpoint and its own connection setup.
 

@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parseaddr
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Annotated
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from job_hunter.config import get_settings
 from job_hunter.database import get_session, init_db
+from job_hunter.gmail import GMAIL_COMPOSE_SCOPE, GmailDraftClient, GmailIntegrationError
 from job_hunter.models import (
     AgentTask,
     Application,
@@ -408,6 +414,163 @@ def list_applications(session: SessionDep, limit: int = Query(default=200, ge=1,
         }
         for row in rows
     ]
+
+
+@app.get("/api/v1/gmail/status")
+def gmail_status():
+    client = GmailDraftClient(get_settings())
+    return {
+        "configured": client.configured,
+        "connected": client.connected,
+        "scope": GMAIL_COMPOSE_SCOPE,
+        "capability": "create_drafts_only",
+    }
+
+
+@app.get("/api/v1/gmail/connect")
+def gmail_connect(session: SessionDep):
+    settings = get_settings()
+    client = GmailDraftClient(settings)
+    if not client.configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Set Google OAuth client ID and secret in the ignored .env file first.",
+        )
+    state = secrets.token_urlsafe(32)
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    state_record = session.get(AppSetting, "gmail_oauth_state")
+    value = {
+        "sha256": state_hash,
+        "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+    }
+    if state_record is None:
+        session.add(AppSetting(key="gmail_oauth_state", value=value))
+    else:
+        state_record.value = value
+    session.commit()
+    response = RedirectResponse(client.authorization_url(state), status_code=302)
+    response.set_cookie(
+        "gmail_oauth_state",
+        state_hash,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        path="/api/v1/gmail",
+    )
+    return response
+
+
+@app.get("/api/v1/gmail/callback")
+def gmail_callback(
+    request: Request,
+    session: SessionDep,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
+    dashboard = get_settings().dashboard_url.rstrip("/")
+    state_record = session.get(AppSetting, "gmail_oauth_state")
+    saved = state_record.value if state_record else {}
+    if state_record:
+        session.delete(state_record)
+        session.commit()
+    state_matches = bool(
+        state
+        and saved.get("sha256")
+        and request.cookies.get("gmail_oauth_state")
+        and hmac.compare_digest(request.cookies["gmail_oauth_state"], saved["sha256"])
+        and hmac.compare_digest(hashlib.sha256(state.encode("utf-8")).hexdigest(), saved["sha256"])
+        and saved.get("expires_at", "") > datetime.now(UTC).isoformat()
+    )
+    if not state_matches:
+        raise HTTPException(status_code=400, detail="OAuth state is invalid or expired.")
+    if error:
+        response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': 'not_connected'})}")
+        response.delete_cookie("gmail_oauth_state", path="/api/v1/gmail")
+        return response
+    if not code:
+        raise HTTPException(status_code=400, detail="Google did not return an authorization code.")
+    try:
+        GmailDraftClient(get_settings()).exchange_code(code)
+    except GmailIntegrationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': 'connected'})}")
+    response.delete_cookie("gmail_oauth_state", path="/api/v1/gmail")
+    return response
+
+
+@app.post("/api/v1/applications/{application_id}/gmail-draft")
+def create_application_gmail_draft(application_id: int, session: SessionDep):
+    application = session.get(Application, application_id)
+    if not application:
+        raise HTTPException(status_code=404, detail="Application packet not found.")
+    if application.channel != "local_email_draft" or application.status != "draft_only":
+        raise HTTPException(
+            status_code=409,
+            detail="Only a local outreach email draft can be copied to Gmail.",
+        )
+    result = dict(application.result or {})
+    if result.get("gmail_draft_id"):
+        return {
+            "id": application.id,
+            "gmail_draft_id": result["gmail_draft_id"],
+            "created": False,
+        }
+    if result.get("human_review", {}).get("decision") != "reviewed":
+        raise HTTPException(
+            status_code=409,
+            detail="Review this local draft before creating a Gmail draft.",
+        )
+    recipient = str(result.get("recipient") or "").strip()
+    parsed_name, parsed_address = parseaddr(recipient, strict=True) if recipient else ("", "")
+    if (
+        not recipient
+        or parsed_name
+        or parsed_address != recipient
+        or recipient.count("@") != 1
+        or any(char.isspace() or char in ",;" for char in recipient)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The saved draft has no single verified email recipient.",
+        )
+    if not str(result.get("evidence_url") or "").startswith("https://"):
+        raise HTTPException(status_code=409, detail="The recipient has no HTTPS evidence URL.")
+    if not application.subject.strip() or not application.body.strip():
+        raise HTTPException(
+            status_code=409,
+            detail="The saved local draft is missing its subject or body.",
+        )
+    profile = session.get(CandidateProfile, 1)
+    if not profile or not profile.resume_path:
+        raise HTTPException(
+            status_code=409, detail="Import the candidate resume before drafting outreach."
+        )
+    private_dir = get_settings().private_data_dir.resolve()
+    resume_path = (private_dir / profile.resume_path).resolve()
+    if not resume_path.is_relative_to(private_dir) or not resume_path.is_file():
+        raise HTTPException(
+            status_code=409, detail="The private resume file is missing or outside private storage."
+        )
+    try:
+        draft_id = GmailDraftClient(get_settings()).create_draft(
+            recipient, application.subject, application.body, attachment_path=resume_path
+        )
+    except GmailIntegrationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    result["gmail_draft_id"] = draft_id
+    result["gmail_draft_created_at"] = datetime.now(UTC).isoformat()
+    application.result = result
+    session.add(
+        AuditEvent(
+            event_type="gmail_draft_created",
+            entity_type="application",
+            entity_id=str(application.id),
+            details={"gmail_draft_id": draft_id, "sent": False},
+        )
+    )
+    session.commit()
+    return {"id": application.id, "gmail_draft_id": draft_id, "created": True, "sent": False}
 
 
 @app.post("/api/v1/applications/{application_id}/review")

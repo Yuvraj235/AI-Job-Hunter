@@ -76,6 +76,7 @@ services:
       - .env
     environment:
       JOB_HUNTER_API_URL: http://api:8000
+      JOB_HUNTER_BROWSER_API_URL: http://localhost:8000
     command: ["streamlit", "run", "job_hunter/dashboard.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
     ports:
       - "127.0.0.1:8501:8501"

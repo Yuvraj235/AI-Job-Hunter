@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     source_retry_attempts: int = Field(default=3, ge=1, le=5)
     source_boards_json: str = ""
     min_application_score: int = 70
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+    google_oauth_redirect_uri: str = "http://localhost:8000/api/v1/gmail/callback"
+    dashboard_url: str = "http://localhost:8501"
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = ""
     source_timeout_seconds: float = 20.0

@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 API_BASE = os.getenv("JOB_HUNTER_API_URL", "http://127.0.0.1:8000").rstrip("/")
+BROWSER_API_BASE = os.getenv("JOB_HUNTER_BROWSER_API_URL", "http://localhost:8000").rstrip("/")
 TIMEOUT = 30.0
 SCAN_TIMEOUT = 900.0
 
@@ -59,6 +60,11 @@ except Exception as exc:  # noqa: BLE001
         f"The local API is unavailable at {API_BASE}. Start the API service first. ({type(exc).__name__})"
     )
     st.stop()
+
+try:
+    gmail_status = get("/api/v1/gmail/status")
+except Exception:
+    gmail_status = {"configured": False, "connected": False, "capability": "create_drafts_only"}
 
 with st.sidebar:
     st.header("Controls")
@@ -130,7 +136,9 @@ with st.sidebar:
             except Exception as exc:  # noqa: BLE001
                 st.error(f"Discovery failed: {type(exc).__name__}")
     st.link_button(
-        "Download 11-sheet workbook", f"{API_BASE}/api/v1/workbook", use_container_width=True
+        "Download 11-sheet workbook",
+        f"{BROWSER_API_BASE}/api/v1/workbook",
+        use_container_width=True,
     )
 
 profile = None
@@ -368,6 +376,18 @@ with tab_applications:
         f"{stats.get('eligible_below_application_threshold', 0)} eligible jobs are currently "
         "below the score threshold."
     )
+    if gmail_status["connected"]:
+        st.success(
+            "Gmail OAuth connected. A reviewed outreach draft can be copied with the imported "
+            "resume attached; the app has no send action."
+        )
+    elif gmail_status["configured"]:
+        st.link_button("Connect Gmail for drafts", f"{BROWSER_API_BASE}/api/v1/gmail/connect")
+    else:
+        st.caption(
+            "Gmail drafts are optional. Add a Google OAuth Web client ID and secret to the "
+            "ignored .env file to enable the connect button."
+        )
     try:
         applications = get("/api/v1/applications", {"limit": 300})
         if applications:
@@ -430,6 +450,25 @@ with tab_applications:
                 prior_review = result.get("human_review", {}).get("decision")
                 if prior_review:
                     st.caption(f"Local review decision: {prior_review}")
+                if selected_application["channel"] == "local_email_draft":
+                    gmail_draft_id = result.get("gmail_draft_id")
+                    if gmail_draft_id:
+                        st.success("Gmail draft created and still unsent.")
+                    elif not gmail_status["connected"]:
+                        st.caption("Connect Gmail to copy this reviewed local draft into Gmail.")
+                    elif prior_review != "reviewed":
+                        st.caption("Mark this local draft reviewed before creating a Gmail draft.")
+                    elif st.button(
+                        "Create Gmail draft (unsent)",
+                        key=f"gmail_draft_{selected_application_id}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            post(f"/api/v1/applications/{selected_application_id}/gmail-draft")
+                            st.success("Created a Gmail draft. It has not been sent.")
+                            st.rerun()
+                        except Exception as exc:  # noqa: BLE001
+                            st.error(f"Gmail draft creation failed: {type(exc).__name__}")
                 decision_column, skip_column = st.columns(2)
                 with decision_column:
                     if st.button(
