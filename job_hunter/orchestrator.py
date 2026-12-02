@@ -25,6 +25,7 @@ import logging
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -85,6 +86,18 @@ logger = logging.getLogger("job_hunter.orchestrator")
 AGENT_RETRY_LIMIT = 3
 APPLICATION_CHANNELS = ("official_application_url", "local_email_draft", "speculative_email")
 ATS_PROVIDERS = {"greenhouse", "lever", "ashby", "smartrecruiters", "workable", "personio"}
+
+
+def _is_api_url(url: str) -> bool:
+    """True for machine endpoints (ATS APIs, feeds) that should not be shown or cited as pages."""
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").casefold()
+    return (
+        host.startswith("api.")
+        or host == "boards-api.greenhouse.io"
+        or "/api/" in parsed.path
+        or parsed.path.endswith("/xml")
+    )
 SPECULATIVE_DRAFTS_PER_SCAN = 5
 
 
@@ -570,7 +583,9 @@ class PersistentOrchestrator:
         except Exception as exc:  # noqa: BLE001
             result = {"status": "unknown", "evidence": f"{type(exc).__name__}", "checked_url": url}
         job.official_vacancy_status = str(result.get("status") or "unknown")
-        job.official_vacancy_url = str(result.get("checked_url") or url)[:1000]
+        # Keep the human-readable posting page; the API endpoint that was checked is evidence.
+        if not job.official_vacancy_url or _is_api_url(job.official_vacancy_url):
+            job.official_vacancy_url = url[:1000]
         job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)
         job.metadata_json = {**(job.metadata_json or {}), "official_vacancy_check": result}
 

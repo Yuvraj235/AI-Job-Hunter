@@ -50,7 +50,7 @@ Open <http://localhost:8501>. Discovery runs weekdays at 08:00 IST through n8n; 
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q      # 171 tests, no network
+.venv/bin/python -m pytest -q      # 174 tests, no network
 .venv/bin/ruff check .
 LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose up -d --build api dashboard   # deploy code changes
 ```

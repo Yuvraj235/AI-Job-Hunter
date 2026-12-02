@@ -26,6 +26,35 @@ BOILERPLATE_RE = re.compile(
     re.I,
 )
 
+# Sentences about the hiring process, pay or benefits are not "what the company builds".
+HIRING_PROCESS_RE = re.compile(
+    r"\b(?:interviews?|assessments?|candidates?|applicants?|apply|applying|application process|"
+    r"hiring process|recruiters?|recruitment process|screening|shortlist\w*|background checks?|"
+    r"offer letters?|equal opportunity|benefits|salary|compensation|pto|paid time off)\b",
+    re.I,
+)
+HEADING_WORDS_RE = re.compile(
+    r"\b(?:about|role|overview|description|summary|hours|position|company|responsibilities|"
+    r"requirements|benefits|who|what|job|opportunity)\b",
+    re.I,
+)
+# Section headings that HTML flattening glued to the start of a sentence, e.g.
+# "Business Hours About the Role At Pavago, ..." or "Company Description: Acme builds ...".
+LEADING_HEADING_RE = re.compile(
+    r"^((?:(?:[A-Z][\w&/'’-]*|the|of|and|to|a|an|for|in|on|with|us)\s+){2,8}?)"
+    r"(?=(?:At|We|Our|The|As|Join|You|This|In|Founded)\b)"
+)
+LEADING_LABEL_RE = re.compile(r"^([A-Z][\w '’&/-]{2,40}):\s+")
+
+
+def _strip_leading_heading(sentence: str) -> str:
+    """Drop a heading glued to the front of a sentence; the rest stays a verbatim quote."""
+    for pattern in (LEADING_LABEL_RE, LEADING_HEADING_RE):
+        match = pattern.match(sentence)
+        if match and HEADING_WORDS_RE.search(match.group(1)):
+            sentence = sentence[match.end():]
+    return sentence
+
 
 def _first_name(profile: dict[str, Any]) -> str:
     return str(profile.get("full_name") or "").strip()
@@ -60,9 +89,14 @@ def company_hook_candidates(
             "company_website_products",
         }:
             continue
-        sentence = " ".join(str(item.get("claim", "")).split())
+        sentence = _strip_leading_heading(" ".join(str(item.get("claim", "")).split()))
         url = str(item.get("url", ""))
-        if not (40 <= len(sentence) <= 280) or BOILERPLATE_RE.search(sentence) or not url:
+        if (
+            not (40 <= len(sentence) <= 280)
+            or BOILERPLATE_RE.search(sentence)
+            or HIRING_PROCESS_RE.search(sentence)
+            or not url
+        ):
             continue
         score = len(AI_HOOK_RE.findall(sentence)) + 2 * len(detect_tech(sentence) & cv_tech)
         if source == "company_website_ai_ml":
@@ -70,10 +104,10 @@ def company_hook_candidates(
         candidates.append((score, sentence, url, source))
     if job and job.get("description"):
         for sentence in re.split(r"(?<=[.!?])\s+", str(job["description"])):
-            sentence = " ".join(sentence.split())
+            sentence = _strip_leading_heading(" ".join(sentence.split()))
             if 40 <= len(sentence) <= 260 and AI_HOOK_RE.search(sentence) and re.search(
                 r"\b(?:we|our|company|team)\b", sentence, re.I
-            ) and not BOILERPLATE_RE.search(sentence):
+            ) and not BOILERPLATE_RE.search(sentence) and not HIRING_PROCESS_RE.search(sentence):
                 posting_url = str(
                     job.get("official_vacancy_url") or job.get("application_url") or job.get("source_url") or ""
                 )

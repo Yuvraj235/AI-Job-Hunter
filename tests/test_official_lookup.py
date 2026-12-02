@@ -80,7 +80,7 @@ async def test_smartrecruiters_match_uses_posting_details_and_employer_name(monk
     assert found["application_url"] == detail["applyUrl"]
     assert found["location"] == "Bengaluru, Karnataka, India"
     assert found["workplace"] == "remote"
-    assert "Build LLM agents." in found["content"]
+    assert "Build LLM agents." in found["content"] and "Job Description" not in found["content"]
     assert "board employer: Winbold" in found["evidence"]
 
     # Same title on a board that reports a different employer: rejected.
@@ -273,3 +273,64 @@ async def test_orchestrator_skips_recent_misses_and_retries_after_transient_fail
     monkeypatch.setattr(orchestrator, "find_official_posting", unreachable)
     assert await orch._find_official_posting(job2) is False
     assert "official_posting_lookup" not in (job2.metadata_json or {})
+
+
+def test_hooks_skip_hiring_process_sentences_and_trim_glued_headings():
+    from job_hunter.writing import _strip_leading_heading, pick_company_hook
+    from tests.test_tailoring_and_writing import PROFILE
+
+    assert _strip_leading_heading(
+        "Business Hours About the Role At Pavago, one of our clients builds AI agents."
+    ) == "At Pavago, one of our clients builds AI agents."
+    assert _strip_leading_heading("Company Description: Acme builds clinical LLM pipelines.") == (
+        "Acme builds clinical LLM pipelines."
+    )
+    # A sentence that merely starts with capitalised words is left alone.
+    unchanged = "The Machine Learning Team At Acme builds our AI platform."
+    assert _strip_leading_heading(unchanged) == unchanged
+
+    job = {
+        "title": "AI Engineer",
+        "official_vacancy_url": "https://jobs.example.com/acme/1",
+        "description": (
+            "Technical Interview Candidates who pass the assessment will meet our AI Engineering team. "
+            "Our team builds AI agents that automate clinical workflows for hospitals."
+        ),
+    }
+    hook = pick_company_hook({"evidence": []}, job, PROFILE)
+    assert hook["quote"] == "Our team builds AI agents that automate clinical workflows for hospitals."
+    assert hook["url"] == "https://jobs.example.com/acme/1"
+
+
+def test_api_endpoints_are_not_kept_as_the_official_posting_page():
+    assert orchestrator._is_api_url("https://api.smartrecruiters.com/v1/companies/x/postings/1")
+    assert orchestrator._is_api_url("https://boards-api.greenhouse.io/v1/boards/x/jobs/1")
+    assert orchestrator._is_api_url("https://www.workable.com/api/accounts/x")
+    assert orchestrator._is_api_url("https://x.jobs.personio.de/xml")
+    assert not orchestrator._is_api_url("https://jobs.smartrecruiters.com/X/1-ml-engineer")
+    assert not orchestrator._is_api_url("https://apply.workable.com/j/ABC123")
+
+
+@pytest.mark.asyncio
+async def test_vacancy_check_keeps_the_human_posting_url(env, monkeypatch):  # noqa: F811
+    session = env
+
+    async def api_checked(provider, slug, url="", posting_id=""):
+        return {"status": "open", "checked_url": f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/1",
+                "evidence": "listed", "checked_at": "now"}
+
+    monkeypatch.setattr(orchestrator, "verify_vacancy", api_checked)
+    page = "https://jobs.smartrecruiters.com/Winbold/744000098688234-ai-agent-developer"
+    job = Job(fingerprint="f3", source="himalayas", source_job_id="3", title="AI Agent Developer",
+              company="Winbold", description="", source_url="https://himalayas.app/z",
+              application_url=page + "?oga=true", official_vacancy_url=page)
+    session.add(job)
+    session.commit()
+    orch = orchestrator.PersistentOrchestrator(session)
+    await orch._verify_official_vacancy(job)
+    assert job.official_vacancy_url == page
+    assert job.metadata_json["official_vacancy_check"]["checked_url"].startswith("https://api.")
+    # A previously stored API endpoint is replaced by the page.
+    job.official_vacancy_url = "https://api.smartrecruiters.com/v1/companies/winbold/postings/1"
+    await orch._verify_official_vacancy(job)
+    assert job.official_vacancy_url == page + "?oga=true"

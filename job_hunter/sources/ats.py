@@ -509,14 +509,13 @@ async def _load_board(client: _AtsClient, provider: str, slug: str, title: str) 
             offices = [row.findtext("office") or ""] + [
                 node.text or "" for node in row.findall("./additionalOffices/office")
             ]
-            text = " ".join(
-                f"{node.findtext('name') or ''}: {node.findtext('value') or ''}"
-                for node in row.findall("./jobDescriptions/jobDescription")
+            text = "\n\n".join(
+                strip_html(node.findtext("value")) for node in row.findall("./jobDescriptions/jobDescription")
             )
             location = "; ".join(office.strip() for office in offices if office.strip())
             postings.append(
                 _posting(row.findtext("name"), f"https://{slug}.jobs.personio.de/job/{position_id}?language=en",
-                         "", location, strip_html(text), "remote" if "remote" in location.casefold() else "")
+                         "", location, text, "remote" if "remote" in location.casefold() else "")
             )
         names.discard("")
         return {"endpoint": endpoint, "board_name": next(iter(names)) if len(names) == 1 else "", "postings": postings}
@@ -532,9 +531,8 @@ async def _smartrecruiters_details(client: _AtsClient, slug: str, posting: dict[
     if code != 200 or not isinstance(payload, dict):
         return posting
     sections = ((payload.get("jobAd") or {}).get("sections") or {})
-    text = " ".join(
-        f"{(section or {}).get('title') or ''}: {strip_html((section or {}).get('text'))}"
-        for section in sections.values() if isinstance(section, dict)
+    text = "\n\n".join(
+        strip_html(section.get("text")) for section in sections.values() if isinstance(section, dict)
     )
     location = payload.get("location") or {}
     posting_url = str(payload.get("postingUrl") or posting["posting_url"])
