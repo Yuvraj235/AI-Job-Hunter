@@ -63,7 +63,13 @@ from job_hunter.schemas import (
     TaskStatus,
     normalize_eligibility,
 )
-from job_hunter.sources import detect_ats, employer_homepage, extract_posting_id, verify_vacancy
+from job_hunter.sources import (
+    detect_ats,
+    employer_homepage,
+    extract_posting_id,
+    find_official_posting,
+    verify_vacancy,
+)
 from job_hunter.statuses import (
     ApplicationStatus,
     PipelineStatus,
@@ -176,6 +182,7 @@ class PersistentOrchestrator:
         self.company_research_remaining = max(0, self.settings.company_research_budget)
         self._research_cache: dict[str, dict[str, Any]] = {}
         self.speculative_remaining = SPECULATIVE_DRAFTS_PER_SCAN
+        self.official_lookups_remaining = 30
 
     # ------------------------------------------------------------------ agents
     async def run_agent(
@@ -457,6 +464,27 @@ class PersistentOrchestrator:
                 }
                 return
 
+    async def _find_official_posting(self, job: Job) -> None:
+        """Company-first: confirm an aggregator listing on the employer's own ATS board."""
+        if self.official_lookups_remaining <= 0:
+            return
+        self.official_lookups_remaining -= 1
+        try:
+            found = await find_official_posting(job.company, job.title)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("Official posting lookup failed for %s: %s", job.company, type(exc).__name__)
+            return
+        if not found:
+            job.metadata_json = {**(job.metadata_json or {}), "official_posting_lookup": "not_found"}
+            return
+        job.application_url = found["application_url"][:1000]
+        job.official_vacancy_url = found["posting_url"][:1000]
+        job.official_vacancy_status = "open"
+        job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)
+        job.metadata_json = {**(job.metadata_json or {}), "official_posting_lookup": found}
+        self._register_board(found["provider"], found["slug"], job.company, job.company_url or "", found["posting_url"])
+        self.session.commit()
+
     async def _verify_official_vacancy(self, job: Job) -> None:
         url = job.application_url or (job.source_url if job.source in ATS_PROVIDERS else "")
         ats = detect_ats(url) if url else None
@@ -628,6 +656,8 @@ class PersistentOrchestrator:
         eligible = is_confirmed_eligible(job.eligibility_status)
         if eligible and job.score >= self.settings.min_application_score and job.is_relevant:
             self._set_pipeline(job, PipelineStatus.MATCHED, f"Score {job.score}/100.", run_id)
+            if not job.application_url:
+                await self._find_official_posting(job)
 
         capacity = self._application_slots_remaining()
         app = await self.run_agent(
@@ -649,6 +679,7 @@ class PersistentOrchestrator:
         elif not job.is_relevant:
             job.status = "not_relevant"
             job.rejection_reason = relevance["reason"]
+            self._set_pipeline(job, PipelineStatus.REJECTED, f"Not an AI/ML target role: {relevance['reason']}", run_id)
         elif job.quality_status == "reject":
             job.status = "rejected"
             job.rejection_reason = "; ".join(qa.data.get("issues", []))
@@ -1192,6 +1223,8 @@ def reevaluate_jobs(session: Session, *, limit: int | None = None) -> dict[str, 
             transition_job(session, job, PipelineStatus.REJECTED, reason=job.eligibility_reason, actor="reevaluation", run_id=run_id)
         elif not job.is_relevant:
             job.status, job.rejection_reason = "not_relevant", relevance["reason"]
+            transition_job(session, job, PipelineStatus.REJECTED, reason=f"Not an AI/ML target role: {relevance['reason']}",
+                           actor="reevaluation", run_id=run_id)
         elif is_confirmed_eligible(job.eligibility_status):
             transition_job(session, job, PipelineStatus.ELIGIBLE, reason=job.eligibility_reason, actor="reevaluation", run_id=run_id)
             if job.status not in {"application_ready"}:

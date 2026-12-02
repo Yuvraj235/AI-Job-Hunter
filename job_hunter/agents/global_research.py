@@ -13,6 +13,7 @@ from job_hunter.sources.base import SourceFetchResult
 from job_hunter.taxonomy import role_relevance
 
 INDIA_HINT_RE = re.compile(r"\bindia\b|\bremote,? india\b", re.I)
+MAX_PER_COMPANY = 3  # keep one employer from crowding out the daily discovery target
 
 
 def _job_identity(job: JobInput) -> str:
@@ -63,6 +64,7 @@ def _select_diverse_jobs(
         filtered.append(relevant)
     cursors = [0] * len(filtered)
     seen: set[str] = set()
+    per_company: dict[str, int] = {}
     jobs: list[dict[str, Any]] = []
     while len(jobs) < target:
         added_this_round = False
@@ -74,6 +76,12 @@ def _select_diverse_jobs(
                 if identity in seen:
                     stats[results[source_index].source]["duplicates"] += 1
                     continue
+                company = re.sub(r"\W+", "", job.company.casefold())
+                if per_company.get(company, 0) >= MAX_PER_COMPANY:
+                    stats[results[source_index].source].setdefault("company_capped", 0)
+                    stats[results[source_index].source]["company_capped"] += 1
+                    continue
+                per_company[company] = per_company.get(company, 0) + 1
                 seen.add(identity)
                 jobs.append(job.model_dump(mode="json"))
                 stats[results[source_index].source]["selected"] += 1

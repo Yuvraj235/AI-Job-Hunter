@@ -19,6 +19,7 @@ from job_hunter.sources.ats import (
     detect_ats_details,
     extract_posting_id,
     fetch_greenhouse_questions,
+    find_official_posting,
     verify_vacancy,
 )
 from job_hunter.sources.extra_sources import (
@@ -54,5 +55,6 @@ __all__ = [
     "employer_homepage",
     "extract_posting_id",
     "fetch_greenhouse_questions",
+    "find_official_posting",
     "verify_vacancy",
 ]

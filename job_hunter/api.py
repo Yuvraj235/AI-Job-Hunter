@@ -1347,3 +1347,46 @@ async def llm_status():
         "ollama": await ollama_status(settings) if settings.llm_provider == "ollama" else None,
         "openai_configured": bool(settings.openai_api_key and settings.openai_model),
     }
+
+
+AGGREGATOR_HOSTS = (
+    "himalayas.app", "remotive.com", "jobicy.com", "arbeitnow.com", "startup.jobs", "remoteok.com",
+    "remoteok.io", "weworkremotely.com", "workingnomads.com", "wellfound.com", "angel.co",
+    "news.ycombinator.com", "workatastartup.com", "glassdoor.com", "ziprecruiter.com", "monster.com",
+    "naukri.com", "linkedin.com", "indeed.com",
+)
+
+
+@app.post("/api/v1/jobs/{job_id}/official-url")
+async def set_official_application_url(job_id: int, session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Record the employer's own application page (found by you on the employer's site) and
+    re-run the pipeline for this job. Aggregator, LinkedIn and Indeed URLs are refused."""
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    from job_hunter.policy import is_forbidden_application_url
+
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    if _emergency_stop(session, get_settings().emergency_stop):
+        raise HTTPException(status_code=423, detail="Emergency stop is active.")
+    url = str(payload.get("url") or "").strip()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise HTTPException(status_code=422, detail="Provide the employer's https application URL.")
+    if is_forbidden_application_url(url) or any(host == h or host.endswith(f".{h}") for h in AGGREGATOR_HOSTS):
+        raise HTTPException(status_code=422, detail="That is a job board or a blocked platform, not the employer's page.")
+    previous = job.application_url
+    job.application_url = url[:1000]
+    job.metadata_json = {
+        **(job.metadata_json or {}),
+        "official_url_source": {"set_by": "local_user", "previous": previous, "at": datetime.now(UTC).isoformat()},
+    }
+    session.add(AuditEvent(event_type="official_url_recorded", entity_type="job", entity_id=str(job_id),
+                           details={"host": host}))
+    session.commit()
+    await PersistentOrchestrator(session).process_job(job, uuid4())
+    return {"id": job.id, "application_url": job.application_url, "pipeline_status": job.pipeline_status,
+            "status": job.status, "reason": job.rejection_reason}

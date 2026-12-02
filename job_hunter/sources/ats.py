@@ -326,3 +326,70 @@ async def fetch_greenhouse_questions(slug: str, job_id: str) -> list[dict[str, A
                         }
                     )
     return questions
+
+
+# ---------------------------------------------------------------------------
+# Company-first verification of aggregator listings.
+COMPANY_SUFFIXES = re.compile(
+    r"\b(?:inc|llc|ltd|limited|gmbh|ag|sa|bv|pty|corp|corporation|co|company|plc|pvt|private|"
+    r"technologies|technology|labs|operations|group|holdings|hq)\b\.?",
+    re.I,
+)
+
+
+def _normalize_title(value: str) -> str:
+    value = re.sub(r"\([^)]*\)|\|.*$", " ", value or "")
+    return " ".join(re.findall(r"[a-z0-9+#]+", value.casefold()))
+
+
+def candidate_board_slugs(company: str) -> list[str]:
+    """Board names an employer would plausibly use. Only *verified* by an exact title match."""
+    base = COMPANY_SUFFIXES.sub(" ", re.sub(r"\(.*?\)|https?://\S+", " ", company or ""))
+    words = re.findall(r"[a-z0-9]+", base.casefold())
+    if not words:
+        return []
+    slugs = ["".join(words), "-".join(words)]
+    return [slug for slug in dict.fromkeys(slugs) if 2 <= len(slug) <= 60 and SLUG.fullmatch(slug)]
+
+
+async def find_official_posting(company: str, title: str) -> dict[str, str] | None:
+    """Look for the same vacancy on the employer's own public ATS board.
+
+    A board is accepted only when its public posting API lists a job whose normalized
+    title equals the aggregator listing's title. Returns the official posting URL, the
+    apply URL, the board and evidence, or None. Never guesses beyond that check.
+    """
+    wanted = _normalize_title(title)
+    if not wanted:
+        return None
+    client = _AtsClient()
+    for slug in candidate_board_slugs(company):
+        probes = (
+            ("greenhouse", f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", None),
+            ("lever", f"https://api.lever.co/v0/postings/{slug}", {"mode": "json"}),
+            ("ashby", f"https://api.ashbyhq.com/posting-api/job-board/{slug}", None),
+        )
+        for provider, endpoint, params in probes:
+            code, payload = await _status_of(client, endpoint, params=params)
+            if code != 200 or payload is None:
+                continue
+            if provider == "greenhouse":
+                rows = payload.get("jobs", []) if isinstance(payload, dict) else []
+                pairs = [(row.get("title", ""), row.get("absolute_url", ""), row.get("absolute_url", "")) for row in rows]
+            elif provider == "lever":
+                rows = payload if isinstance(payload, list) else []
+                pairs = [(row.get("text", ""), row.get("hostedUrl", ""), row.get("applyUrl") or row.get("hostedUrl", "")) for row in rows]
+            else:
+                rows = payload.get("jobs", []) if isinstance(payload, dict) else []
+                pairs = [(row.get("title", ""), row.get("jobUrl", ""), row.get("applyUrl") or row.get("jobUrl", "")) for row in rows if row.get("isListed", True)]
+            for posting_title, posting_url, apply_url in pairs:
+                if posting_url and _normalize_title(posting_title) == wanted:
+                    return {
+                        "provider": provider,
+                        "slug": slug,
+                        "posting_url": str(posting_url),
+                        "application_url": str(apply_url or posting_url),
+                        "evidence": f"{provider} board '{slug}' lists '{posting_title}' ({endpoint}).",
+                        "checked_at": datetime.now(UTC).isoformat(),
+                    }
+    return None

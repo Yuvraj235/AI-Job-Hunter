@@ -231,3 +231,26 @@ def test_stats_permissions_sources_and_scheduler_endpoints(db):
     scheduler = api.scheduler(session)
     assert "next_run" in scheduler and scheduler["last_scan_at"] is None
     assert json.dumps(stats, default=str)
+
+
+@pytest.mark.asyncio
+async def test_official_url_endpoint_rejects_aggregators_and_blocked_platforms(db, monkeypatch):
+    session, _settings, job, _packet, _email = db
+    for bad in ("http://example.ai/apply", "https://himalayas.app/companies/x/jobs/y",
+                "https://www.linkedin.com/jobs/view/1", "https://in.indeed.com/viewjob?jk=1"):
+        with pytest.raises(HTTPException) as error:
+            await api.set_official_application_url(job.id, session, {"url": bad})
+        assert error.value.status_code == 422
+    calls = []
+
+    class FakeOrchestrator:
+        def __init__(self, _session):
+            pass
+
+        async def process_job(self, job, _run):
+            calls.append(job.application_url)
+
+    monkeypatch.setattr(api, "PersistentOrchestrator", FakeOrchestrator)
+    result = await api.set_official_application_url(job.id, session, {"url": "https://jobs.ashbyhq.com/exampleai/123"})
+    assert result["application_url"] == "https://jobs.ashbyhq.com/exampleai/123"
+    assert calls == ["https://jobs.ashbyhq.com/exampleai/123"]

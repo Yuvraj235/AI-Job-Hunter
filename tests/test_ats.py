@@ -240,3 +240,24 @@ async def test_fetch_greenhouse_questions_normalizes_fields(monkeypatch):
     assert questions[2]["options"] == ["Yes", "No"]
     assert await fetch_greenhouse_questions("bad/slug", "1") == []
     assert await fetch_greenhouse_questions("exampleai", "not-a-number") == []
+
+
+@pytest.mark.asyncio
+async def test_find_official_posting_requires_exact_title_on_employer_board(monkeypatch):
+    from job_hunter.sources import ats
+
+    async def fake_status(client, url, *, params=None, text=False):
+        if url == "https://boards-api.greenhouse.io/v1/boards/acmeai/jobs":
+            return 200, {"jobs": [
+                {"title": "Senior Platform Engineer", "absolute_url": "https://boards.greenhouse.io/acmeai/jobs/1"},
+                {"title": "Machine Learning Engineer (L3)", "absolute_url": "https://boards.greenhouse.io/acmeai/jobs/2"},
+            ]}
+        return 404, None
+
+    monkeypatch.setattr(ats, "_status_of", fake_status)
+    assert ats.candidate_board_slugs("Acme AI, Inc.") == ["acmeai", "acme-ai"]
+    found = await ats.find_official_posting("Acme AI, Inc.", "Machine Learning Engineer (L3)")
+    assert found["provider"] == "greenhouse" and found["slug"] == "acmeai"
+    assert found["application_url"] == "https://boards.greenhouse.io/acmeai/jobs/2"
+    assert await ats.find_official_posting("Acme AI", "Data Scientist") is None
+    assert await ats.find_official_posting("Unknown Co", "Machine Learning Engineer") is None

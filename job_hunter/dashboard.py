@@ -351,6 +351,19 @@ with tab_jobs:
                 st.link_button("Open official application page", detail["application_url"])
             if detail.get("source_url"):
                 st.link_button("Open credited source listing", detail["source_url"])
+            if not detail.get("application_url"):
+                st.caption(
+                    "No employer application page is verified yet. Open the source listing, follow it to the "
+                    "employer's own page, and paste that URL here (job boards, LinkedIn and Indeed are refused)."
+                )
+                official = st.text_input("Employer's application URL", key=f"official_{selected_id}")
+                if official and st.button("Save and re-check this job", key=f"save_official_{selected_id}"):
+                    try:
+                        result = post(f"/api/v1/jobs/{selected_id}/official-url", {"url": official}, timeout=SCAN_TIMEOUT)
+                        st.success(f"Saved. Pipeline status: {result['pipeline_status']}. {result.get('reason') or ''}")
+                        st.rerun()
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(error_detail(exc))
             if detail.get("pipeline_transitions"):
                 st.markdown("**Status history**")
                 st.dataframe(pd.DataFrame(detail["pipeline_transitions"]).head(12), use_container_width=True, hide_index=True)

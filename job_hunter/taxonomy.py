@@ -26,7 +26,7 @@ TARGET_TITLE_PATTERNS = (
     r"\bdata scientist\b",
     r"\bdeep learning\b",
     r"\bprompt engineer\b",
-    r"\bai (?:developer|specialist|trainer)\b",
+    r"\bai (?:developer|specialist)\b",
 )
 TARGET_TITLE_RE = re.compile("|".join(f"(?:{item})" for item in TARGET_TITLE_PATTERNS), re.I)
 AI_DESCRIPTION_RE = re.compile(
@@ -42,7 +42,8 @@ NON_TARGET_TITLE_RE = re.compile(
     r"customer success|support (?:specialist|agent)|designer|copywriter|bookkeeper|accountant|"
     r"lawyer|attorney|nurse|physician|teacher|driver|warehouse|cashier|receptionist|"
     r"business development|sdr|bdr|paralegal|legal counsel|hr (?:manager|generalist)|"
-    r"office manager|executive assistant|social media)\b",
+    r"office manager|executive assistant|social media|linguist(?:ic)?|bilingual|translator|"
+    r"transcription|annotator|data label(?:l)?er|content writer|tutor)\b",
     re.I,
 )
 ADJACENT_TITLE_RE = re.compile(
@@ -100,6 +101,11 @@ TECH_ALIASES: dict[str, tuple[str, ...]] = {
     "TypeScript": ("typescript", "ts"),
     "Java": ("java",),
     "Rust": ("rust",),
+    "Ruby": ("ruby", "ruby on rails", "rails"),
+    "PHP": ("php", "laravel"),
+    "Elixir": ("elixir",),
+    "Kotlin": ("kotlin",),
+    "Swift": ("swift",),
     "Scala": ("scala",),
     "R": ("r",),
     "PyTorch": ("pytorch", "torch"),
