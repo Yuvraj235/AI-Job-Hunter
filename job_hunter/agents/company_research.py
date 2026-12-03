@@ -14,6 +14,14 @@ from bs4 import BeautifulSoup
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
 from job_hunter.forms import EXPLICIT_JOB_ENQUIRY, forms_in_html
+from job_hunter.provenance import (
+    CAREERS_PATH_SEGMENTS,
+    TRUSTED_ELIGIBILITY_PAGE_TYPES,
+    classify_page_type,
+    evidence_item,
+    now_iso,
+    url_domain,
+)
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
 from job_hunter.sources.api_sources import USER_AGENT
 from job_hunter.sources.ats import detect_ats
@@ -93,16 +101,9 @@ MAX_PAGE_BYTES = 1_000_000
 MAX_ROBOTS_BYTES = 256_000
 MAX_EXTRA_PAGES = 5
 MAX_REDIRECTS = 3
-COMPANY_RESEARCH_VERSION = 4
-CAREERS_PATH_SEGMENTS = {
-    "career",
-    "careers",
-    "job",
-    "jobs",
-    "open-positions",
-    "open-roles",
-    "work-with-us",
-}
+# Version 5: evidence carries the page type, domain, quote, retrieval time and role-level flag.
+COMPANY_RESEARCH_VERSION = 5
+__all__ = ["CAREERS_PATH_SEGMENTS", "COMPANY_RESEARCH_VERSION"]
 
 
 def base_domain(host: str) -> str:
@@ -259,11 +260,26 @@ def _internal_research_links(soup: BeautifulSoup, page_url: str, host: str) -> l
     return [url for _, url in candidates[:MAX_EXTRA_PAGES]]
 
 
-def _is_careers_evidence_page(page_url: str, task_type: str) -> bool:
-    if task_type == "eligibility_followup_research":
-        return True
-    segments = {segment.casefold() for segment in urlparse(page_url).path.split("/") if segment}
-    return bool(segments & CAREERS_PATH_SEGMENTS)
+def _is_careers_evidence_page(page_url: str, page_type: str = "") -> bool:
+    """Careers evidence comes only from a page whose own URL/title is a careers or job page.
+
+    The task that fetched the page (e.g. an eligibility follow-up) is irrelevant: a homepage,
+    About or Products page is never relabelled as a careers page.
+    """
+    return (page_type or classify_page_type(page_url)) in TRUSTED_ELIGIBILITY_PAGE_TYPES
+
+
+def _normalized_title(value: str) -> str:
+    return re.sub(r"\W+", " ", (value or "").casefold()).strip()
+
+
+def _role_level(facts: dict, job_title: str) -> bool:
+    """The page is this role's own posting (not a generic careers or company page)."""
+    wanted = _normalized_title(job_title)
+    if not wanted or facts.get("page_type") != "job_posting":
+        return False
+    titles = [facts.get("title", "")] + [item.get("title", "") for item in facts.get("open_positions", [])]
+    return any(wanted and wanted in _normalized_title(title) for title in titles)
 
 
 def _iter_jsonld(value):
@@ -388,6 +404,7 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
             )
 
     facts["contacts"] = _page_contacts(page_html, " ".join(sentences), page_url, host)
+    facts["retrieved_at"] = now_iso()
     facts["contact_forms"] = forms_in_html(page_html, page_url)
     facts["ats_links"] = []
     for link in soup.find_all("a", href=True):
@@ -461,6 +478,9 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
                 continue
             if 1 <= count <= 1_000_000:
                 facts["company_size_evidence"].append(f"Structured data lists {count} employees.")
+    facts["page_type"] = classify_page_type(
+        page_url, title, single_job_posting=len(facts["open_positions"]) == 1
+    )
     return facts
 
 
@@ -684,6 +704,9 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                             "url": link["url"],
                             "claim": f"Official careers/jobs link found: {link['label'] or urlparse(link['url']).path}.",
                             "source": "company_website",
+                            # The link was seen on this fetched page; its target was not fetched here.
+                            "found_on": page_url,
+                            "page_type": facts["page_type"],
                         }
                     )
                 for key, source_name in (
@@ -696,19 +719,34 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                         {"url": page_url, "claim": claim, "source": source_name}
                         for claim in facts[key]
                     )
+                page_type = facts["page_type"]
+                trusted = _is_careers_evidence_page(page_url, page_type)
+                role_level = _role_level(facts, str(job.get("title") or ""))
                 evidence.extend(
-                    {
-                        "url": page_url,
-                        "claim": claim,
-                        "source": "employer_careers_page"
-                        if _is_careers_evidence_page(page_url, message.task_type)
-                        else "company_website",
-                    }
+                    evidence_item(
+                        url=page_url,
+                        quote=claim,
+                        claim=claim,
+                        # Labelled by the page actually fetched, never by the task name.
+                        source="employer_careers_page" if trusted else "company_website",
+                        page_type=page_type,
+                        role_level=role_level,
+                        confidence=0.9 if role_level else 0.8 if trusted else 0.3,
+                        retrieved_at=facts["retrieved_at"],
+                    )
                     for claim in facts["india_eligibility_evidence"]
                 )
                 for contact in facts["contacts"]:
                     contacts_by_email.setdefault(contact["email"], contact)
 
+            facts_by_url = {facts["page_url"]: facts for facts in page_facts}
+            for item in evidence:
+                page = facts_by_url.get(str(item.get("url") or ""))
+                item.setdefault("domain", url_domain(str(item.get("url") or "")))
+                item.setdefault(
+                    "page_type", page["page_type"] if page else classify_page_type(str(item.get("url") or ""))
+                )
+                item.setdefault("retrieved_at", page["retrieved_at"] if page else now_iso())
             career_urls = [link["url"] for facts in page_facts for link in facts["careers_links"]]
             initial_path = urlparse(target_url).path.casefold()
             careers_url = (

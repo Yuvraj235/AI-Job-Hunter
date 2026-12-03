@@ -81,6 +81,7 @@ from job_hunter.statuses import (
     transition_job,
 )
 from job_hunter.taxonomy import role_relevance
+from job_hunter.vacancy import is_employer_origin_url
 
 logger = logging.getLogger("job_hunter.orchestrator")
 AGENT_RETRY_LIMIT = 3
@@ -161,6 +162,7 @@ def _job_payload(job: Job) -> dict[str, Any]:
         "min_years_required": job.min_years_required,
         "official_vacancy_status": job.official_vacancy_status,
         "official_vacancy_url": job.official_vacancy_url,
+        "official_verified_at": job.official_verified_at.isoformat() if job.official_verified_at else None,
         "metadata": job.metadata_json or {},
     }
 
@@ -602,7 +604,13 @@ class PersistentOrchestrator:
             result = await verify_vacancy(ats[0], ats[1], url, extract_posting_id(ats[0], url))
         except Exception as exc:  # noqa: BLE001
             result = {"status": "unknown", "evidence": f"{type(exc).__name__}", "checked_url": url}
-        job.official_vacancy_status = str(result.get("status") or "unknown")
+        status = str(result.get("status") or "unknown")
+        if status == "unknown" and job.official_vacancy_status == "open" and job.official_verified_at:
+            # An inconclusive re-check keeps the earlier explicit "open" with its original
+            # timestamp, so it ages out (stale -> review) instead of flapping on a timeout.
+            job.metadata_json = {**(job.metadata_json or {}), "official_vacancy_last_inconclusive": result}
+            return
+        job.official_vacancy_status = status
         # Keep the human-readable posting page; the API endpoint that was checked is evidence.
         if not job.official_vacancy_url or _is_api_url(job.official_vacancy_url):
             job.official_vacancy_url = url[:1000]
@@ -673,6 +681,8 @@ class PersistentOrchestrator:
             **(job.metadata_json or {}),
             "company_research": {
                 "status": research.get("status", ""),
+                "domain": research.get("domain", ""),
+                "official_url": research.get("official_url", ""),
                 "evidence": research.get("evidence", [])[:25],
                 "pages_researched": research.get("pages_researched", []),
                 "researched_at": research.get("researched_at", ""),
@@ -766,8 +776,11 @@ class PersistentOrchestrator:
         eligible = is_confirmed_eligible(job.eligibility_status)
         if eligible and job.score >= self.settings.min_application_score and job.is_relevant:
             self._set_pipeline(job, PipelineStatus.MATCHED, f"Score {job.score}/100.", run_id)
-            if not job.application_url and await self._find_official_posting(job):
-                # Re-judge everything on the employer's own posting (once: the URL is now set).
+            if not is_employer_origin_url(job.application_url, _job_payload(job)) and await self._find_official_posting(
+                job
+            ):
+                # No link, or only an aggregator link: confirm the vacancy on the employer's own
+                # board and re-judge everything on that posting (once: the URL is now employer-origin).
                 return await self.process_job(job, correlation_id)
 
         capacity = self._application_slots_remaining()
@@ -782,8 +795,22 @@ class PersistentOrchestrator:
             correlation_id=correlation_id,
             task_type="gate_application_packet",
         )
+        job.metadata_json = {
+            **(job.metadata_json or {}),
+            "application_gates": {
+                "decision": app.data.get("gate_decision") or ("pass" if app.data.get("ready") else "review"),
+                "blocked_reasons": list(app.data.get("blocked_reasons") or [])[:20],
+                "candidate_policy": app.data.get("candidate_policy") or {},
+                "vacancy": app.data.get("vacancy") or {},
+                "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            },
+        }
         if app.data.get("ready"):
-            await self._prepare_packet(job, profile, research, correlation_id)
+            packet = await self._prepare_packet(job, profile, research, correlation_id)
+            if not packet.get("ready"):
+                # The packet itself failed (e.g. an unsupported claim): never leave one approvable.
+                app = AgentOutcome(status=TaskStatus.NEEDS_RESEARCH, data=packet, reason="Packet blocked.")
+                self._withdraw_stale_packets(job, list(packet.get("blocked_reasons") or ["Packet blocked."]))
         else:
             self._withdraw_stale_packets(job, app.data.get("blocked_reasons") or [])
         if app.data.get("ready"):
@@ -803,20 +830,40 @@ class PersistentOrchestrator:
             job.status = "qualified_waiting"
             job.rejection_reason = "Daily application preparation limit reached; queued for a later day."
             self._set_pipeline(job, PipelineStatus.PREPARATION_PENDING, job.rejection_reason, run_id)
+        elif app.data.get("gate_decision") == "reject":
+            # A hard candidate-policy or vacancy failure: no score can override it.
+            policy = app.data.get("candidate_policy") or {}
+            hard = list(policy.get("hard_failures") or []) or list(app.data.get("blocked_reasons") or [])
+            job.status = "rejected"
+            job.rejection_reason = "; ".join(hard)[:2000]
+            self._set_pipeline(job, PipelineStatus.REJECTED, job.rejection_reason, run_id)
         elif not eligible or job.quality_status != "pass":
             job.status = "needs_review"
             job.rejection_reason = "; ".join(app.data.get("blocked_reasons", [])) or (
                 "Eligibility or language/quality evidence needs human investigation."
             )
-        else:
+        elif job.score < self.settings.min_application_score:
             job.status = "not_selected"
             job.rejection_reason = "; ".join(app.data.get("blocked_reasons", [])) or (
                 f"Score below minimum threshold ({self.settings.min_application_score})."
             )
+        else:
+            # Unknown or ambiguous conditions (vacancy status, seniority, engagement type,
+            # unsupported packet claims) go to manual review, never to a packet.
+            job.status = "needs_review"
+            job.rejection_reason = "; ".join(app.data.get("blocked_reasons", [])) or (
+                "Some application gates need human review."
+            )
         self.session.commit()
 
-        # Outreach: company-specific email for eligible vacancies with a published contact.
-        if eligible and app.data.get("application_status") != "daily_limit_reached" and capacity:
+        # Outreach: company-specific email for eligible vacancies with a published contact. A role
+        # that fails a hard candidate-policy gate (e.g. senior, onsite) gets no vacancy email either.
+        if (
+            eligible
+            and app.data.get("application_status") != "daily_limit_reached"
+            and app.data.get("gate_decision") != "reject"
+            and capacity
+        ):
             await self._prepare_outreach(job, profile, research, correlation_id, mode="vacancy")
 
     def _withdraw_stale_packets(self, job: Job, reasons: list[str]) -> None:
@@ -857,7 +904,8 @@ class PersistentOrchestrator:
 
     async def _prepare_packet(
         self, job: Job, profile: dict[str, Any], research: dict[str, Any], correlation_id: UUID
-    ) -> None:
+    ) -> dict[str, Any]:
+        """Prepare (or keep) the packet. Returns ``{"ready": bool, ...}``; not ready stores nothing."""
         run_id = str(correlation_id)
         existing = self.session.scalar(
             select(Application).where(Application.job_id == job.id, Application.channel == "official_application_url")
@@ -868,7 +916,7 @@ class PersistentOrchestrator:
         if existing is not None and existing.status == "DISMISSED" and not system_withdrawn:
             job.status = "dismissed_by_user"
             job.rejection_reason = "You dismissed this packet; it will not be re-prepared automatically."
-            return
+            return {"ready": True, "kept": "dismissed_by_user"}
         never_approved = existing is not None and existing.status == "AWAITING_APPROVAL" and not (
             self.session.scalar(
                 select(func.count(Approval.id)).where(
@@ -882,7 +930,7 @@ class PersistentOrchestrator:
             job.status = "application_ready"
             if existing.status in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
                 self._set_pipeline(job, PipelineStatus.AWAITING_APPROVAL, "Packet still awaiting approval.", run_id)
-            return  # Never overwrite a packet that is awaiting approval or already acted on.
+            return {"ready": True, "kept": existing.status}  # Never overwrite a packet awaiting approval.
         self._set_pipeline(job, PipelineStatus.PREPARATION_PENDING, "All preparation gates passed.", run_id)
         tailor = await self.run_agent(
             "ResumeTailoringAgent",
@@ -945,7 +993,7 @@ class PersistentOrchestrator:
             task_type="prepare_application_packet",
         )
         if not packet.data.get("ready"):
-            return
+            return dict(packet.data)
         if existing is None:
             existing = Application(job_id=job.id, channel="official_application_url", status="DRAFT_READY")
             self.session.add(existing)
@@ -992,6 +1040,7 @@ class PersistentOrchestrator:
         job.status = "application_ready"
         job.rejection_reason = ""
         self.session.commit()
+        return {"ready": True}
 
     async def _prepare_outreach(
         self, job: Job, profile: dict[str, Any], research: dict[str, Any], correlation_id: UUID, *, mode: str

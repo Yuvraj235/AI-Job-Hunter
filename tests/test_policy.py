@@ -165,11 +165,24 @@ def test_company_research_requires_job_eligibility_evidence_tag():
         job,
         [
             {
+                "url": "https://example.ai/careers",
                 "claim": "Remote role open to candidates in India.",
                 "source": "employer_careers_page",
             }
         ],
     )
+    # A legacy item labelled "careers" although it came from the homepage is not trusted.
+    mislabelled_homepage = classify_india_eligibility(
+        job,
+        [
+            {
+                "url": "https://example.ai/",
+                "claim": "Remote role open to candidates in India.",
+                "source": "employer_careers_page",
+            }
+        ],
+    )
+    assert mislabelled_homepage["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
     employee_presence = classify_india_eligibility(
         job,
         [
@@ -209,13 +222,9 @@ def test_linkedin_and_indeed_urls_are_forbidden_even_with_credentials():
 
 
 def test_application_gate_requires_explicit_eligibility_quality_and_official_url():
-    job = {
-        "eligibility_status": E.ELIGIBLE_CONFIRMED.value,
-        "eligibility_confidence": 0.95,
-        "quality_status": "pass",
-        "score": 80,
-        "application_url": "https://careers.example/jobs/1",
-    }
+    from tests.p0_fixtures import ready_job
+
+    job = ready_job()
     ready, reasons = evaluate_application_gates(job, {"emergency_stop": False}, 70)
     assert ready and reasons == []
     job["application_url"] = "https://linkedin.com/jobs/view/1"

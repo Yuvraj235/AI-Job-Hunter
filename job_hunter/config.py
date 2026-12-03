@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     )
     min_application_score: int = Field(default=70, ge=0, le=100)
     min_eligibility_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    # An "open" vacancy status older than this must be re-verified before a packet is ready.
+    vacancy_verification_max_age_hours: int = Field(default=72, ge=1, le=720)
     agent_task_description_chars: int = Field(default=1500, ge=0, le=50_000)
 
     # Follow-up policy.

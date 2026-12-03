@@ -358,3 +358,27 @@ async def test_official_url_endpoint_rejects_aggregators_and_blocked_platforms(d
     result = await api.set_official_application_url(job.id, session, {"url": "https://jobs.ashbyhq.com/exampleai/123"})
     assert result["application_url"] == "https://jobs.ashbyhq.com/exampleai/123"
     assert calls == ["https://jobs.ashbyhq.com/exampleai/123"]
+
+
+@pytest.mark.asyncio
+async def test_official_url_confirmed_open_only_with_explicit_user_flag(db, monkeypatch):
+    session, _settings, job, _packet, _email = db
+
+    class FakeOrchestrator:
+        def __init__(self, _session):
+            pass
+
+        async def process_job(self, job, _run):
+            return None
+
+    monkeypatch.setattr(api, "PersistentOrchestrator", FakeOrchestrator)
+    job.official_vacancy_status = "unknown"
+    session.commit()
+    await api.set_official_application_url(job.id, session, {"url": "https://careers.example.ai/jobs/1"})
+    assert job.official_vacancy_status == "unknown"  # pasting a URL is not an OPEN verification
+    await api.set_official_application_url(
+        job.id, session, {"url": "https://careers.example.ai/jobs/1", "confirmed_open": True}
+    )
+    assert job.official_vacancy_status == "open" and job.official_verified_at is not None
+    assert job.official_vacancy_url == "https://careers.example.ai/jobs/1"
+    assert job.metadata_json["official_vacancy_check"]["verified_by"] == "local_user"

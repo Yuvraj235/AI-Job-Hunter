@@ -351,15 +351,23 @@ with tab_jobs:
                 st.link_button("Open official application page", detail["application_url"])
             if detail.get("source_url"):
                 st.link_button("Open credited source listing", detail["source_url"])
-            if not detail.get("application_url"):
+            if not detail.get("application_url") or detail.get("official_vacancy_status") != "open":
                 st.caption(
-                    "No employer application page is verified yet. Open the source listing, follow it to the "
+                    "No open employer application page is verified yet. Open the source listing, follow it to the "
                     "employer's own page, and paste that URL here (job boards, LinkedIn and Indeed are refused)."
                 )
                 official = st.text_input("Employer's application URL", key=f"official_{selected_id}")
+                confirmed_open = st.checkbox(
+                    "I opened this employer page myself and the vacancy is open (valid for 72 hours)",
+                    key=f"confirmed_open_{selected_id}",
+                )
                 if official and st.button("Save and re-check this job", key=f"save_official_{selected_id}"):
                     try:
-                        result = post(f"/api/v1/jobs/{selected_id}/official-url", {"url": official}, timeout=SCAN_TIMEOUT)
+                        result = post(
+                            f"/api/v1/jobs/{selected_id}/official-url",
+                            {"url": official, "confirmed_open": bool(confirmed_open)},
+                            timeout=SCAN_TIMEOUT,
+                        )
                         st.success(f"Saved. Pipeline status: {result['pipeline_status']}. {result.get('reason') or ''}")
                         st.rerun()
                     except Exception as exc:  # noqa: BLE001

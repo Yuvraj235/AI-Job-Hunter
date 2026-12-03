@@ -250,24 +250,251 @@ def candidate_years(profile: dict[str, Any]) -> float | None:
 
 
 def required_years(text: str) -> int | None:
-    values: list[int] = []
-    for match in YEARS_RE.finditer(text or ""):
-        low = int(match.group(1))
-        if 0 < low <= 25:
-            values.append(low)
-    return max(values) if values else None
+    """Largest lower bound (legacy scoring input). Use ``required_experience`` for gates."""
+    parsed = required_experience(text)
+    if not parsed["mentions"]:
+        return None
+    return int(parsed["lower"])
+
+
+# --------------------------------------------------------------------------------------
+# Range-aware experience parsing (P0 audit: keep both bounds, never drop a 0 lower bound).
+# --------------------------------------------------------------------------------------
+_WORD_NUMBERS = {
+    "zero": 0, "one": 1, "a": 1, "an": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15,
+    "twenty": 20,
+}
+_NUM = r"(\d{1,2}(?:\.\d)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty)"
+_UNIT = r"(years?|yrs?|months?)\b"
+_DASH = r"\s*(?:-|–|—|to)\s*"
+EXPERIENCE_CONTEXT_RE = re.compile(
+    r"\b(?:experience|experienced|exp\b|professional|industry|working|work(?:ed)?|hands[- ]on|"
+    r"track record|background|building|developing|shipping|in (?:a |an )?(?:similar|related|relevant)|"
+    r"post[- ]?(?:graduation|graduate)|as an? |in (?:software|ml|ai|machine learning|data|engineering|"
+    r"python|production|industry))",
+    re.I,
+)
+# Sentences about company age, contract length, vesting or leave are not experience requirements.
+NOT_EXPERIENCE_RE = re.compile(
+    r"\b(?:founded|in business|company is|we(?:'ve| have) been|since \d{4}|vesting|vest|cliff|"
+    r"contract (?:length|duration|term)|(?:\d+|six|twelve)[- ]month contract|"
+    r"parental leave|maternity|paternity|warranty|anniversary|old\b)",
+    re.I,
+)
+EXPERIENCE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("range", re.compile(rf"\bbetween\s+{_NUM}\s+and\s+{_NUM}\s*\+?\s*{_UNIT}", re.I)),
+    ("range", re.compile(rf"\b{_NUM}{_DASH}{_NUM}\s*\+?\s*{_UNIT}", re.I)),
+    (
+        "upper",
+        re.compile(
+            rf"\b(up\s*to|upto|maximum(?:\s+of)?|max\.?|no more than|not more than|at most|"
+            rf"less than|under|below|fewer than)\s+{_NUM}\s*\+?\s*{_UNIT}",
+            re.I,
+        ),
+    ),
+    (
+        "lower",
+        re.compile(
+            rf"\b(at least|at minimum|minimum(?:\s+of)?|min\.?|over|more than|greater than|in excess of)\s+"
+            rf"{_NUM}\s*\+?\s*{_UNIT}",
+            re.I,
+        ),
+    ),
+    ("plus", re.compile(rf"\b{_NUM}\s*(?:\+|plus)\s*{_UNIT}", re.I)),
+    ("or_more", re.compile(rf"\b{_NUM}\s*{_UNIT}\s*(?:\+|or more|and above|or above|or greater|minimum)", re.I)),
+    ("exact", re.compile(rf"\b{_NUM}\s*{_UNIT}", re.I)),
+    ("a_unit", re.compile(r"\b(?:a|an)\s+(year|month)\b(?=[^.;]{0,40}\bexperience\b)", re.I)),
+)
+AMBIGUOUS_EXPERIENCE_RE = re.compile(
+    r"\b(?:several|many|multiple|a few|a couple of|a number of|some|significant|substantial|"
+    r"considerable|extensive|proven|solid|deep|strong|seasoned|demonstrable|prior professional)\s+"
+    r"(?:\w+\s+){0,2}?(?:years?|experience)\b|"
+    r"\byears of (?:\w+\s+){0,3}?experience\b|\bexperienced (?:engineer|developer|professional|hire)\b",
+    re.I,
+)
+
+
+def _number(token: str) -> float:
+    token = token.casefold()
+    return float(_WORD_NUMBERS[token]) if token in _WORD_NUMBERS else float(token)
+
+
+def _years(value: float, unit: str) -> float:
+    return round(value / 12.0, 2) if unit.casefold().startswith("month") else value
+
+
+def required_experience(text: str) -> dict[str, Any]:
+    """Parse every experience requirement, keeping lower and upper bounds.
+
+    Returns ``{"lower", "upper", "required", "open_ended", "ambiguous", "ambiguous_quotes",
+    "mentions"}``. ``required`` is the most a posting asks for: the upper bound of a closed
+    range ("1-2 years" -> 2, "up to 1 year" -> 1, "0-1 years" -> 1) or the lower bound of an
+    open requirement ("2+ years" / "minimum 2 years" -> 2; "more than 1 year" -> 1.5). With
+    several mentions the strictest one wins, so a junior phrase cannot hide "3+ years".
+    """
+    mentions: list[dict[str, Any]] = []
+    ambiguous_quotes: list[str] = []
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+|•", text or ""):
+        sentence = sentence.strip()
+        if not sentence or NOT_EXPERIENCE_RE.search(sentence):
+            continue
+        has_context = bool(EXPERIENCE_CONTEXT_RE.search(sentence))
+        taken: list[tuple[int, int]] = []
+        found_number = False
+        for kind, pattern in EXPERIENCE_PATTERNS:
+            for match in pattern.finditer(sentence):
+                if any(match.start() < end and start < match.end() for start, end in taken):
+                    continue
+                groups = [group for group in match.groups() if group is not None]
+                unit = groups[-1]
+                if kind == "a_unit":
+                    groups = ["1", unit]
+                if not has_context and (len(sentence) > 60 or (kind in {"exact", "range"} and len(sentence) > 40)):
+                    continue
+                if kind in {"upper", "lower"}:
+                    qualifier, number = groups[0].casefold(), groups[1]
+                    value = _years(_number(number), unit)
+                else:
+                    qualifier = ""
+                    value = _years(_number(groups[0]), unit)
+                if kind == "range":
+                    low = value
+                    high = _years(_number(groups[1]), unit)
+                    lower, upper = min(low, high), max(low, high)
+                elif kind == "upper":
+                    exclusive = qualifier in {"less than", "under", "below", "fewer than"}
+                    lower, upper = 0.0, (max(value - 0.5, 0.0) if exclusive else value)
+                elif kind == "lower":
+                    exclusive = qualifier in {"over", "more than", "greater than", "in excess of"}
+                    lower, upper = (value + 0.5 if exclusive else value), None
+                elif kind in {"plus", "or_more"}:
+                    lower, upper = value, None
+                else:
+                    lower, upper = value, value
+                if lower > 25:
+                    continue
+                taken.append((match.start(), match.end()))
+                found_number = True
+                mentions.append(
+                    {
+                        "kind": kind,
+                        "lower": lower,
+                        "upper": upper,
+                        "required": upper if upper is not None else lower,
+                        "quote": sentence[:240],
+                    }
+                )
+        if not found_number and AMBIGUOUS_EXPERIENCE_RE.search(sentence):
+            ambiguous_quotes.append(sentence[:240])
+    if mentions:
+        lower = max(item["lower"] for item in mentions)
+        uppers = [item["upper"] for item in mentions]
+        upper = None if any(value is None for value in uppers) else max(value for value in uppers if value is not None)
+        required = max(float(item["required"]) for item in mentions)
+    else:
+        lower = upper = required = None
+    return {
+        "lower": lower,
+        "upper": upper,
+        "required": required,
+        "open_ended": bool(mentions) and upper is None,
+        "ambiguous": bool(ambiguous_quotes) and not mentions,
+        "ambiguous_quotes": ambiguous_quotes[:5],
+        "mentions": mentions,
+    }
+
+
+# Seniority wording beyond entry level, including levelled titles ("Engineer II", "SWE 3").
+TITLE_LEVEL_RE = re.compile(
+    r"\b(?:engineer|developer|scientist|swe|sde|mle|analyst|researcher)\s*[-,]?\s*(ii|2|iii|3|iv|4|v|5)\b"
+    r"|\b(?:level|lvl|grade)\s*([2-9])\b|\bL([3-9])\b",
+    re.I,
+)
+NON_ENTRY_TITLE_RE = re.compile(
+    r"\b(?:mid|mid[- ]level|midlevel|mid[- ]senior|intermediate|experienced|senior|sr\.?|snr|"
+    r"lead|leader|tech lead|team lead|staff|principal|distinguished|fellow|architect|manager|"
+    r"director|head of|vp|vice president|chief)\b",
+    re.I,
+)
+ENTRY_TITLE_RE = re.compile(
+    r"\b(?:junior|jr\.?|entry[- ]level|graduate|new grad|early[- ]career|fresher|associate|"
+    r"engineer i|level 1|l1|apprentice|trainee|intern|internship)\b",
+    re.I,
+)
+DESCRIPTION_SENIORITY_RE = re.compile(
+    r"\b(?:this is an?|we(?:'re| are) (?:looking|hiring|searching) for an?|seeking an?|"
+    r"you(?:'ll| will) (?:be|join as) an?|as an?|hire an?|role is an?|position is an?)\s+"
+    r"(?:highly\s+|very\s+)?(senior|staff|principal|lead|mid[- ]level|experienced|seasoned)\b"
+    r"|\b(senior|staff|principal|mid)[- ]level (?:role|position|engineer|hire|candidate)\b",
+    re.I,
+)
+
+
+def seniority_assessment(title: str, description: str = "") -> dict[str, Any]:
+    """Seniority from the title first, then explicit description wording and experience.
+
+    Returns ``{"level", "title_level", "non_entry_markers", "entry_markers",
+    "description_signal", "experience"}``. Any non-entry marker in the title (mid, senior,
+    lead, staff, principal, "Engineer II"...) is retained even when the title also says
+    "junior", so a misleading "Junior/Senior" title cannot pass as entry level.
+    """
+    title = title or ""
+    non_entry = [match.group(0) for match in NON_ENTRY_TITLE_RE.finditer(title)]
+    highest_level_number = 0
+    for match in TITLE_LEVEL_RE.finditer(title):
+        token = next(group for group in match.groups() if group)
+        roman = {"ii": 2, "iii": 3, "iv": 4, "v": 5}
+        level_number = roman.get(token.casefold(), None) or int(token)
+        if match.group(3):  # L3.. ladders: L3 is often entry level, L4+ is not.
+            if level_number >= 4:
+                non_entry.append(match.group(0))
+                highest_level_number = max(highest_level_number, level_number - 1)
+        elif level_number >= 2:
+            non_entry.append(match.group(0))
+            highest_level_number = max(highest_level_number, level_number)
+    entry = [match.group(0) for match in ENTRY_TITLE_RE.finditer(title)]
+    # "Associate Director", "Senior Associate": the non-entry word wins.
+    title_level = seniority_of(title)
+    description_match = DESCRIPTION_SENIORITY_RE.search(description or "")
+    experience = required_experience(f"{title}\n{description}")
+    if non_entry:
+        level = title_level if title_level not in {"junior", "intern", "unknown", "mid"} else "mid"
+        if level == "mid" and highest_level_number >= 3:
+            level = "senior"
+    elif title_level in {"junior", "intern"}:
+        level = title_level
+    elif description_match:
+        word = next(group for group in description_match.groups() if group).casefold()
+        level = {"experienced": "mid", "seasoned": "senior", "mid-level": "mid", "mid level": "mid"}.get(word, word)
+        level = "mid" if level.startswith("mid") else level
+    elif experience["required"] is not None:
+        required = float(experience["required"])
+        level = "junior" if required <= 1 else "mid" if required <= 3 else "senior"
+    else:
+        level = "unknown"
+    return {
+        "level": level,
+        "title_level": title_level,
+        "non_entry_markers": sorted(set(non_entry), key=str.casefold),
+        "entry_markers": sorted(set(entry), key=str.casefold),
+        "description_signal": description_match.group(0) if description_match else "",
+        "experience": experience,
+    }
 
 
 def seniority_of(title: str, description: str = "") -> str:
     for level, pattern in SENIORITY_LEVELS:
         if pattern.search(title or ""):
             return level
-    years = required_years(description)
-    if years is None:
+    if not description:
         return "unknown"
-    if years <= 1:
+    required = required_experience(description)["required"]
+    if required is None:
+        return "unknown"
+    if required <= 1:
         return "junior"
-    if years <= 3:
+    if required <= 3:
         return "mid"
     return "senior"
 

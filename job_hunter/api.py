@@ -62,6 +62,7 @@ from job_hunter.statuses import (
     transition_application,
     transition_job,
 )
+from job_hunter.vacancy import AGGREGATOR_HOSTS
 from job_hunter.workbook import export_workbook
 
 
@@ -1466,12 +1467,6 @@ async def llm_status():
     }
 
 
-AGGREGATOR_HOSTS = (
-    "himalayas.app", "remotive.com", "jobicy.com", "arbeitnow.com", "startup.jobs", "remoteok.com",
-    "remoteok.io", "weworkremotely.com", "workingnomads.com", "wellfound.com", "angel.co",
-    "news.ycombinator.com", "workatastartup.com", "glassdoor.com", "ziprecruiter.com", "monster.com",
-    "naukri.com", "linkedin.com", "indeed.com",
-)
 
 
 @app.post("/api/v1/jobs/{job_id}/official-url")
@@ -1501,6 +1496,22 @@ async def set_official_application_url(job_id: int, session: SessionDep, payload
         **(job.metadata_json or {}),
         "official_url_source": {"set_by": "local_user", "previous": previous, "at": datetime.now(UTC).isoformat()},
     }
+    if payload.get("confirmed_open") is True:
+        # The user checked the employer's own page and states it is open. This counts as an
+        # explicit OPEN verification for VACANCY_VERIFICATION_MAX_AGE_HOURS, then ages out.
+        job.official_vacancy_url = url[:1000]
+        job.official_vacancy_status = "open"
+        job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)
+        job.metadata_json = {
+            **(job.metadata_json or {}),
+            "official_vacancy_check": {
+                "status": "open",
+                "checked_url": url[:1000],
+                "evidence": "Confirmed open on the employer's page by the local user.",
+                "verified_by": "local_user",
+                "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            },
+        }
     session.add(AuditEvent(event_type="official_url_recorded", entity_type="job", entity_id=str(job_id),
                            details={"host": host}))
     session.commit()

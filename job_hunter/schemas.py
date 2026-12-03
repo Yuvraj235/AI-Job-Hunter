@@ -73,7 +73,8 @@ class AgentOutcome(BaseModel):
 
     status: TaskStatus
     data: dict[str, Any] = Field(default_factory=dict)
-    evidence: list[dict[str, str]] = Field(default_factory=list)
+    # Evidence items carry provenance (page type, role-level flag, confidence), not only strings.
+    evidence: list[dict[str, Any]] = Field(default_factory=list)
     reason: str = ""
     request_agent: str | None = None
     request_payload: dict[str, Any] = Field(default_factory=dict)

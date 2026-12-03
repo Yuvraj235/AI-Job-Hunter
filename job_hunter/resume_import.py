@@ -111,16 +111,51 @@ def _list_items(lines: list[str]) -> list[str]:
     ]
 
 
+DEFAULT_LINKS = {
+    "linkedin": "https://www.linkedin.com/in/yuvrajpratapsingh23",
+    "github": "https://github.com/Yuvraj235",
+    "website": "https://yuvraj235.github.io",
+}
+LINK_PATTERNS = {
+    "linkedin": re.compile(r"(?:https?://)?(?:[a-z]{2,3}\.)?linkedin\.com/in/([A-Za-z0-9_-]+)", re.I),
+    "github": re.compile(r"(?:https?://)?github\.com/([A-Za-z0-9-]+)", re.I),
+    "website": re.compile(r"(?:https?://)?([A-Za-z0-9-]+\.github\.io)\b", re.I),
+}
+
+
+def _bare(url: str) -> str:
+    return re.sub(r"^https?://(?:www\.)?", "", url.casefold()).rstrip("/")
+
+
+def _cv_links(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Profile links with provenance: "cv" when the link text appears in the CV itself."""
+    lowered = (text or "").casefold()
+    links: dict[str, str] = {}
+    provenance: dict[str, str] = {}
+    for key, default in DEFAULT_LINKS.items():
+        if _bare(default) in lowered:
+            links[key], provenance[key] = default, "cv"
+            continue
+        match = LINK_PATTERNS[key].search(text or "")
+        if match:
+            value = match.group(1)
+            links[key] = (
+                f"https://www.linkedin.com/in/{value}" if key == "linkedin"
+                else f"https://github.com/{value}" if key == "github"
+                else f"https://{value.casefold()}"
+            )
+            provenance[key] = "cv"
+        else:
+            links[key], provenance[key] = default, "configured_default"
+    return links, provenance
+
+
 def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[str, Any]:
     lines = [" ".join(line.split()).strip() for line in text.splitlines() if line.strip()]
     sections = _section_lines(text)
     email_match = re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I)
     phone_match = re.search(r"\+?\d[\d ()-]{8,}\d", text)
-    links = {
-        "linkedin": "https://www.linkedin.com/in/yuvrajpratapsingh23",
-        "github": "https://github.com/Yuvraj235",
-        "website": "https://yuvraj235.github.io",
-    }
+    links, link_provenance = _cv_links(text)
     summary = " ".join(_list_items(sections.get("PROFESSIONAL SUMMARY", [])))
     skill_groups: dict[str, list[str]] = {}
     skill_block = "\n".join(sections.get("TECHNICAL SKILLS", []))
@@ -176,6 +211,16 @@ def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[s
             break
 
     return {
+        # Which values were read from the CV text and which are configured fallbacks. Only
+        # "cv" values may be presented as CV facts in packets (P0 audit item 6).
+        "field_provenance": {
+            "full_name": "cv" if lines else "missing",
+            "headline": "cv" if len(lines) > 1 else "missing",
+            "email": "cv" if email_match else "missing",
+            "phone": "cv" if phone_match else "missing",
+            "location": "cv" if location else "default_assumption",
+            "links": link_provenance,
+        },
         "full_name": lines[0] if lines else "",
         "headline": lines[1] if len(lines) > 1 else "",
         "email": email_match.group(0) if email_match else "",

@@ -18,7 +18,26 @@ def test_company_site_url_rejects_local_and_nonstandard_addresses():
 
 
 def test_application_agent_never_submits():
+    import asyncio
+
+    from tests.p0_fixtures import ready_job, verified_profile
+
     message = AgentTaskMessage(
+        target_agent="ApplicationAgent",
+        task_type="prepare_application_packet",
+        payload={
+            "job": ready_job(score=99),
+            "profile": verified_profile(),
+            "controls": {"auto_submit_enabled": True, "dry_run": False},
+        },
+    )
+    result = asyncio.run(ApplicationAgent().execute(message))
+    assert result.status == TaskStatus.COMPLETED
+    assert result.data["ready"] is True
+    assert result.data["submission_attempted"] is False
+    assert result.data["requires_human_review"] is True
+    # A minimal job with only a high score is blocked, and nothing is submitted either way.
+    blocked = asyncio.run(ApplicationAgent().execute(AgentTaskMessage(
         target_agent="ApplicationAgent",
         task_type="prepare_application_packet",
         payload={
@@ -30,13 +49,8 @@ def test_application_agent_never_submits():
             },
             "controls": {"auto_submit_enabled": True, "dry_run": False},
         },
-    )
-    import asyncio
-
-    result = asyncio.run(ApplicationAgent().execute(message))
-    assert result.status == TaskStatus.COMPLETED
-    assert result.data["submission_attempted"] is False
-    assert result.data["requires_human_review"] is True
+    )))
+    assert blocked.data["ready"] is False and blocked.data["submission_attempted"] is False
 
 
 def test_workbook_exports_all_eleven_sheets_to_private_path(tmp_path: Path):

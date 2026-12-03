@@ -67,6 +67,48 @@ def _degree_line(profile: dict[str, Any]) -> str:
     return education[0].split("|", 1)[0].strip()
 
 
+ROLE_LABEL_RE = re.compile(
+    r"\b(?:ai|artificial intelligence|machine learning|ml|llm|data|software|research|nlp)\b[^|•·,]{0,30}?"
+    r"\b(?:engineer|scientist|developer|researcher)\b",
+    re.I,
+)
+
+
+def cv_role_labels(profile: dict[str, Any]) -> list[str]:
+    """Professional titles stated in the CV (headline segments and experience titles)."""
+    labels: list[str] = []
+    headline = str(profile.get("headline") or "")
+    labels.extend(part.strip() for part in re.split(r"[|•·]", headline) if part.strip())
+    labels.extend(str(role.get("title") or "").strip() for role in profile.get("experience") or [])
+    return [label for label in labels if label]
+
+
+def cv_role_label(profile: dict[str, Any]) -> str:
+    """The role label a letter may use: the CV headline's first title, else the latest job title."""
+    for label in cv_role_labels(profile):
+        match = ROLE_LABEL_RE.search(label)
+        if match:
+            return " ".join(match.group(0).split())
+    return ""
+
+
+def verified_location(profile: dict[str, Any]) -> str:
+    """CV location only when it was read from the CV; otherwise the candidate's stated country."""
+    provenance = dict(profile.get("field_provenance") or {})
+    location = str(profile.get("location") or "").strip()
+    if location and provenance.get("location") == "cv":
+        return location
+    policy = dict(profile.get("candidate_policy") or {})
+    return str(policy.get("physical_base_country") or "India")
+
+
+def _article(label: str) -> str:
+    first = label.split(" ", 1)[0]
+    if first[:1].isupper() and (len(first) == 1 or not first[1].islower()):  # "an MTech", "an M.Sc."
+        return "an" if first[0] in "AEFHILMNORSX" else "a"
+    return "an" if label[:1].casefold() in "aeiou" else "a"
+
+
 def pick_company_hook(
     research: dict[str, Any], job: dict[str, Any] | None, profile: dict[str, Any]
 ) -> dict[str, str] | None:
@@ -121,19 +163,27 @@ def company_hook_candidates(
     ]
 
 
+def highlight_pool(profile: dict[str, Any]) -> list[tuple[str, bool]]:
+    """Every verbatim CV statement a letter may quote: ``(text, is_experience_bullet)``."""
+    pool: list[tuple[str, bool]] = []
+    for role in profile.get("experience") or []:
+        for bullet in merge_wrapped_lines(role.get("bullets", [])):
+            pool.append((f"{bullet} ({role.get('title', '')}, {role.get('company', '')})", True))
+    for project in group_projects(profile.get("projects") or []):
+        name = project["header"].split("|", 1)[0].strip()
+        pool.append((f"{name}: {project['description']}" if project["description"] else name, False))
+    return pool
+
+
 def pick_highlights(profile: dict[str, Any], job: dict[str, Any], limit: int = 2) -> list[str]:
     """One or two verified CV statements most relevant to the job (verbatim)."""
     job_terms = detect_tech(f"{job.get('title', '')} {job.get('description', '')}")
-    pool: list[tuple[int, str]] = []
-    for role in profile.get("experience") or []:
-        for bullet in merge_wrapped_lines(role.get("bullets", [])):
-            pool.append((len(detect_tech(bullet) & job_terms) * 2 + 1, f"{bullet} ({role.get('title', '')}, {role.get('company', '')})"))
-    for project in group_projects(profile.get("projects") or []):
-        name = project["header"].split("|", 1)[0].strip()
-        text = f"{name}: {project['description']}" if project["description"] else name
-        pool.append((len(detect_tech(text) & job_terms) * 2, text))
-    pool.sort(key=lambda item: -item[0])
-    return [text for _, text in pool[:limit]]
+    ranked = [
+        (len(detect_tech(text) & job_terms) * 2 + (1 if is_bullet else 0), text)
+        for text, is_bullet in highlight_pool(profile)
+    ]
+    ranked.sort(key=lambda item: -item[0])
+    return [text for _, text in ranked[:limit]]
 
 
 def compose_cover_letter(
@@ -146,12 +196,14 @@ def compose_cover_letter(
     hook = pick_company_hook(research or {}, job, profile)
     highlights = highlights or pick_highlights(profile, job)
     degree = _degree_line(profile)
-    location = str(profile.get("location") or "")
+    location = verified_location(profile)
+    label = cv_role_label(profile)
+    identity = f"I am {_article(label)} {label} based in {location}" if label else f"I am based in {location}"
     parts = [
         f"Dear {job.get('company', '')} hiring team,",
         "",
-        f"I am applying for the {job.get('title', '')} role. I am an AI engineer based in {location}"
-        + (f" and hold an {degree}." if degree else "."),
+        f"I am applying for the {job.get('title', '')} role. {identity}"
+        + (f" and hold {_article(degree)} {degree}." if degree else "."),
     ]
     if hook:
         host = urlparse(hook["url"]).hostname or ""
@@ -185,6 +237,7 @@ def compose_outreach(
     name = _first_name(profile)
     highlights = pick_highlights(profile, job or {"title": "AI engineer", "description": hook["quote"]})
     degree = _degree_line(profile)
+    label = cv_role_label(profile) or "engineer"
     greeting_name = str(contact.get("name") or "").strip()
     greeting = f"Dear {greeting_name}," if greeting_name else f"Dear {company} team,"
     host = urlparse(hook["url"]).hostname or ""
@@ -202,7 +255,7 @@ def compose_outreach(
     lines = [
         greeting,
         "",
-        f"I am {name}, an AI engineer based in {profile.get('location', '')}"
+        f"I am {name}, {_article(label)} {label} based in {verified_location(profile)}"
         + (f" ({degree})." if degree else ".")
         + f" {ask}",
         "",

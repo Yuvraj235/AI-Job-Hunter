@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
-from job_hunter.policy import evaluate_application_gates, is_forbidden_application_url
+from job_hunter.policy import application_gate_report, is_forbidden_application_url
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
-from job_hunter.writing import check_claims, compose_cover_letter
+from job_hunter.truth import candidate_confirmed_answers, validate_application_truth
+from job_hunter.writing import compose_cover_letter
 
 try:  # The ATS helpers live in the sources package.
     from job_hunter.sources.ats import detect_ats
@@ -14,24 +15,44 @@ except ImportError:  # pragma: no cover - defensive
 
 
 def standard_answers(profile: dict, job: dict) -> dict[str, dict[str, str]]:
-    """Truthful answers from the CV and the candidate's stated policy; unknowns stay manual."""
+    """Truthful answers from the CV and the candidate's stated policy; unknowns stay manual.
+
+    A value is labelled ``cv`` only when the import recorded that it was read from the CV
+    text (``field_provenance``); configured fallbacks never pose as CV facts.
+    """
     links = profile.get("links") or {}
+    provenance = dict(profile.get("field_provenance") or {})
+    link_provenance = dict(provenance.get("links") or {})
+    confirmed = candidate_confirmed_answers(profile)
     answers: dict[str, dict[str, str]] = {
         "full_name": {"value": str(profile.get("full_name") or ""), "source": "cv"},
         "email": {"value": str(profile.get("email") or ""), "source": "cv"},
         "phone": {"value": str(profile.get("phone") or ""), "source": "cv"},
-        "location": {"value": str(profile.get("location") or ""), "source": "cv"},
-        "current_country": {"value": "India", "source": "candidate_policy"},
-        "willing_to_relocate": {"value": "No", "source": "candidate_policy"},
-        "work_arrangement": {"value": "Remote from India", "source": "candidate_policy"},
+        "location": (
+            {"value": str(profile.get("location") or ""), "source": "cv"}
+            if provenance.get("location") == "cv"
+            else {"value": confirmed["location"], "source": "candidate_policy"}
+        ),
+        "current_country": {"value": confirmed["current_country"], "source": "candidate_policy"},
+        "work_arrangement": {"value": confirmed["work_arrangement"], "source": "candidate_policy"},
         "highest_education": {
             "value": str((profile.get("education") or [""])[0]).split("|", 1)[0].strip(),
             "source": "cv",
         },
     }
+    if "willing_to_relocate" in confirmed:
+        answers["willing_to_relocate"] = {"value": confirmed["willing_to_relocate"], "source": "candidate_policy"}
     for key in ("linkedin", "github", "website"):
-        if links.get(key):
+        if not links.get(key):
+            continue
+        if link_provenance.get(key) == "cv":
             answers[key] = {"value": str(links[key]), "source": "cv"}
+        else:
+            answers[key] = {
+                "value": "",
+                "source": "manual_required",
+                "note": "This link was not read from the CV text; confirm it personally or re-import the CV.",
+            }
     for key in (
         "visa_sponsorship",
         "salary_expectation",
@@ -72,17 +93,28 @@ class ApplicationAgent(AgentService):
                 reason="Daily application preparation limit reached; no packet was created.",
             )
         controls.setdefault("emergency_stop", settings.emergency_stop)
-        ready, reasons = evaluate_application_gates(
-            job, controls, settings.min_application_score, settings.min_eligibility_confidence
+        report = application_gate_report(
+            job,
+            controls,
+            settings.min_application_score,
+            settings.min_eligibility_confidence,
+            max_vacancy_age_hours=settings.vacancy_verification_max_age_hours,
+            english_only=settings.english_only,
         )
-        if not ready:
+        gate_data = {
+            "gate_decision": report["decision"],
+            "candidate_policy": report["candidate_policy"],
+            "vacancy": report["vacancy"],
+        }
+        if not report["ready"]:
             return AgentOutcome(
                 status=TaskStatus.NEEDS_RESEARCH,
                 data={
                     "application_status": "blocked",
                     "ready": False,
-                    "blocked_reasons": reasons,
+                    "blocked_reasons": report["reasons"],
                     "submission_attempted": False,
+                    **gate_data,
                 },
                 reason="Application is not eligible for a prepared packet.",
             )
@@ -91,11 +123,24 @@ class ApplicationAgent(AgentService):
         tailoring = dict(message.payload.get("tailoring") or {})
         research = dict(message.payload.get("company_research") or {})
         letter = compose_cover_letter(profile, job, research)
-        sources = [str(job.get("description") or "")]
-        if letter.get("hook"):
-            sources.append(letter["hook"]["quote"])
-        claim_violations = check_claims(letter["text"], profile=profile, sources=sources)
         answers = standard_answers(profile, job)
+        claim_violations = validate_application_truth(
+            cover_letter=letter["text"], answers=answers, profile=profile, job=job, research=research
+        )
+        if claim_violations:
+            # Any unsupported candidate claim blocks readiness; nothing is prepared or stored.
+            return AgentOutcome(
+                status=TaskStatus.NEEDS_RESEARCH,
+                data={
+                    "application_status": "blocked_truth_check",
+                    "ready": False,
+                    "blocked_reasons": [f"Unsupported claim: {item}" for item in claim_violations],
+                    "claim_violations": claim_violations,
+                    "submission_attempted": False,
+                    **{**gate_data, "gate_decision": "review"},
+                },
+                reason="The packet contains statements that are not supported by the CV.",
+            )
         unresolved = [key for key, value in answers.items() if value["source"] == "manual_required"]
         return AgentOutcome(
             status=TaskStatus.COMPLETED,
@@ -120,6 +165,8 @@ class ApplicationAgent(AgentService):
                 "answers": answers,
                 "unresolved_questions": unresolved,
                 "claim_violations": claim_violations,
+                "truth_check": {"passed": True, "violations": []},
+                **gate_data,
                 "tailored_cv": tailoring.get("files") or {},
                 "tailored_cv_sha256": tailoring.get("content_sha256", ""),
             },

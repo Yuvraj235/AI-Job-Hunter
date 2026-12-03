@@ -38,6 +38,7 @@ class FakeSource:
                 company="Example AI",
                 location="Remote, India",
                 remote_type="remote",
+                job_type="Full-time",
                 language="en",
                 description=(
                     "We are hiring an LLM Engineer. You will build RAG systems with LangChain and FAISS "
@@ -280,7 +281,10 @@ async def test_rescan_never_overwrites_official_posting_data_or_revives_user_dis
     assert packet.status == "DISMISSED"
 
     # A packet the user dismissed is never revived automatically.
-    good.location, good.description = "Remote, India", "Remote role open to candidates in India. Python, LangChain, RAG."
+    good.location, good.description = "Remote, India", (
+        "Remote role open to candidates in India. Full-time employee position. "
+        "Requirements: 0-1 years of experience with Python, LangChain, RAG."
+    )
     packet.result = {**packet.result, "withdrawn_by_system": False}
     session.commit()
     await orchestrator.PersistentOrchestrator(session).process_job(good, orchestrator.uuid4())

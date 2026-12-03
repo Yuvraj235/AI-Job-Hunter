@@ -47,16 +47,14 @@ class FakeClient:
         return FakeResponse(url, body, content_type)
 
 
-def test_eligibility_evidence_scope_requires_a_careers_page_or_followup():
-    assert not company_research._is_careers_evidence_page(
-        "https://example.com/", "official_company_homepage_research"
-    )
-    assert company_research._is_careers_evidence_page(
-        "https://example.com/careers", "official_company_homepage_research"
-    )
-    assert company_research._is_careers_evidence_page(
-        "https://example.com/", "eligibility_followup_research"
-    )
+def test_eligibility_evidence_is_labelled_by_the_page_actually_fetched():
+    # P0 audit item 4: the old rule treated every page fetched during an eligibility follow-up
+    # as a careers page. The page type now comes from the fetched page itself.
+    assert not company_research._is_careers_evidence_page("https://example.com/")
+    assert not company_research._is_careers_evidence_page("https://example.com/about")
+    assert not company_research._is_careers_evidence_page("https://example.com/products/agents")
+    assert company_research._is_careers_evidence_page("https://example.com/careers")
+    assert company_research._is_careers_evidence_page("https://example.com/company/jobs")
 
 
 @pytest.mark.asyncio

@@ -102,7 +102,7 @@ async def test_company_research_v3_contacts_forms_ats_and_speculative(monkeypatc
                          payload={"job": {"company": "Example AI", "company_url": "https://example.com/"}})
     )
     data = outcome.data
-    assert data["research_version"] == 4 and data["researched_at"]
+    assert data["research_version"] == company_research.COMPANY_RESEARCH_VERSION and data["researched_at"]
     emails = {item["email"]: item for item in data["contacts"]}
     assert emails["jobs@example.com"]["channel_type"] == "official_recruitment_email"
     assert emails["jobs@example.com"]["rank"] == 1
