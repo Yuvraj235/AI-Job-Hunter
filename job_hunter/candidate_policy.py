@@ -28,13 +28,48 @@ from job_hunter.taxonomy import non_english_language_requirement, seniority_asse
 
 MAX_REQUIRED_EXPERIENCE_YEARS = 1.0
 REJECTED_LEVELS = {"mid", "senior", "lead", "staff", "principal", "director"}
+# Structured job types ("Full-time", "Contract") describe hours or tenure as reported by a
+# source; they never establish who employs the candidate. They are kept only as hints.
 CONTRACT_JOB_TYPE_RE = re.compile(r"\b(?:contract|contractor|freelance|temporary|temp|b2b)\b", re.I)
 EMPLOYEE_JOB_TYPE_RE = re.compile(r"\b(?:full[\s_-]?time|fulltime|permanent|part[\s_-]?time|employee)\b", re.I)
-EMPLOYEE_TEXT_RE = re.compile(
-    r"\b(?:full[- ]time (?:employee|employment|position|role|job|hire)|permanent (?:role|position|employment)|"
-    r"employment contract|as an employee|direct hire|salaried (?:role|position)|join (?:us|our team) as an employee)\b",
+# Direct employment needs wording that names the employment relationship itself, not the
+# schedule: "full-time employee", "as an employee", "direct hire", "on our payroll",
+# "permanent employment contract". "Full-time role/position/job" is only a schedule.
+DIRECT_EMPLOYEE_RE = re.compile(
+    r"\b(?:"
+    r"(?:full[- ]time|permanent|salaried|w-?2|direct) employees?|"
+    r"(?:as|become|becoming) an? (?:full[- ]time |permanent |salaried )?employee|"
+    r"employed (?:directly )?by us|employed directly by|"
+    r"direct[- ]hire|on our (?:own )?payroll|"
+    r"(?:direct|permanent) employment|full[- ]time employment (?:with|at|by)|"
+    r"(?:permanent|indefinite|unlimited|direct) employment contract|employment contract with us|"
+    r"employee (?:position|role)"
+    r")\b",
     re.I,
 )
+EMPLOYEE_TEXT_RE = DIRECT_EMPLOYEE_RE  # Backwards-compatible name.
+_EMPLOYEE_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|isn't|isnt|won't|will not|rather than|instead of|non)\b[^.;\n]{0,40}"
+    r"\b(?:employees?|employment|employed|payroll|hire)\b",
+    re.I,
+)
+_EOR_MENTION_RE = re.compile(r"\b(?:employer of record|eor|deel|remote\.com|oyster|papaya global|multiplier)\b", re.I)
+
+
+def direct_employee_evidence(text: str) -> str:
+    """The sentence that states direct employment by the employer ("" when none does).
+
+    Negated wording ("not an employee", "rather than direct employment") and sentences that
+    describe an employer of record are not direct-employment evidence.
+    """
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        match = DIRECT_EMPLOYEE_RE.search(sentence)
+        if not match or _EMPLOYEE_NEGATION_RE.search(sentence) or _EOR_MENTION_RE.search(sentence):
+            continue
+        return " ".join(sentence.split())[:300]
+    return ""
+
+
 ONSITE_OR_HYBRID_RE = re.compile(
     r"\b(?:this (?:is an? )?(?:role|position|job) is (?:a )?(?:hybrid|on[- ]?site|in[- ]office|office[- ]based)|"
     r"(?:hybrid|on[- ]?site|in[- ]office|office[- ]based|in[- ]person) (?:role|position|working model|work model|"
@@ -144,12 +179,19 @@ class CandidatePolicyGate:
         return _check("india", "pass", f"India eligibility is evidenced ({status}).", **evidence)
 
     def employment_model(self, job: dict[str, Any]) -> PolicyCheck:
+        """Employee, contractor or EOR only when the posting's own wording evidences it.
+
+        A structured job type (e.g. ``Full-time``) is never enough: it says how many hours,
+        not whether the employer itself employs the candidate, contracts them, or uses an
+        employer of record.
+        """
         status = normalize_eligibility(job.get("eligibility_status"))
         details = dict(job.get("eligibility_details") or {})
         job_type = str(job.get("job_type") or "")
         description = str(job.get("description") or "")
         model = str(details.get("employment_model") or "")
         model_quote = str(details.get("employment_model_evidence") or "")
+        hint = f" The job type '{job_type}' describes hours or tenure, not the employer relationship." if job_type else ""
         if status == EligibilityStatus.ELIGIBLE_EOR.value:
             if model == "eor" and model_quote:
                 return _check("employment_model", "pass", "Employer-of-record engagement is evidenced.",
@@ -160,27 +202,20 @@ class CandidatePolicyGate:
             if model == "contractor" and model_quote:
                 return _check("employment_model", "pass", "Contractor engagement is evidenced.",
                               model="contractor", quote=model_quote)
-            if CONTRACT_JOB_TYPE_RE.search(job_type):
-                return _check("employment_model", "pass", "Contractor engagement is stated in the job type.",
-                              model="contractor", quote=f"Job type: {job_type}")
-            return _check("employment_model", "review", "Classified as contractor without contractor wording.",
-                          model=model or "unknown")
+            return _check("employment_model", "review",
+                          "Classified as contractor without contractor wording in the posting." + hint,
+                          model=model or "unknown", job_type=job_type)
         if model in {"employee", "contractor", "eor"} and model_quote:
             return _check("employment_model", "pass", f"{model.capitalize()} engagement is evidenced.",
                           model=model, quote=model_quote)
-        if CONTRACT_JOB_TYPE_RE.search(job_type):
-            return _check("employment_model", "pass", "Contract engagement is stated in the job type.",
-                          model="contractor", quote=f"Job type: {job_type}")
-        if EMPLOYEE_JOB_TYPE_RE.search(job_type):
-            return _check("employment_model", "pass", "Employment type is stated by the source.",
-                          model="employee", quote=f"Job type: {job_type}")
-        text_match = EMPLOYEE_TEXT_RE.search(description)
-        if text_match:
-            return _check("employment_model", "pass", "Employee engagement is stated in the posting.",
-                          model="employee", quote=text_match.group(0))
+        quote = direct_employee_evidence(description)
+        if quote:
+            return _check("employment_model", "pass", "Direct employment is stated in the posting.",
+                          model="employee", quote=quote)
         return _check("employment_model", "review",
-                      "The engagement type (employee, contractor or EOR) is not stated; confirm with the employer.",
-                      model="unspecified", job_type=job_type)
+                      "The engagement (direct employee, contractor or employer of record) is not evidenced by "
+                      "the posting; confirm with the employer." + hint,
+                      model="unknown", job_type=job_type)
 
     def seniority(self, job: dict[str, Any], assessment: dict[str, Any]) -> PolicyCheck:
         level = assessment["level"]

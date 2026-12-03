@@ -733,6 +733,7 @@ class CompanyWebsiteIntelligenceAgent(AgentService):
                         role_level=role_level,
                         confidence=0.9 if role_level else 0.8 if trusted else 0.3,
                         retrieved_at=facts["retrieved_at"],
+                        page_title=str(facts.get("title") or ""),
                     )
                     for claim in facts["india_eligibility_evidence"]
                 )

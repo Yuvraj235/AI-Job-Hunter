@@ -110,8 +110,9 @@ def evidence_item(
     role_level: bool,
     confidence: float,
     retrieved_at: str = "",
+    page_title: str = "",
 ) -> dict[str, Any]:
-    return {
+    item = {
         "url": url,
         "domain": url_domain(url),
         "page_type": page_type,
@@ -122,3 +123,6 @@ def evidence_item(
         "role_level": role_level,
         "confidence": round(float(confidence), 2),
     }
+    if page_title:
+        item["page_title"] = " ".join(page_title.split())[:200]
+    return item

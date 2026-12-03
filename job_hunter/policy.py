@@ -13,11 +13,11 @@ Rules (from the candidate brief):
 from __future__ import annotations
 
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
-from job_hunter.candidate_policy import EMPLOYEE_TEXT_RE, evaluate_candidate_policy
+from job_hunter.candidate_policy import direct_employee_evidence, evaluate_candidate_policy
 from job_hunter.provenance import (
     evidence_item,
     is_trusted_eligibility_evidence,
@@ -25,7 +25,13 @@ from job_hunter.provenance import (
     url_domain,
 )
 from job_hunter.schemas import ELIGIBLE_STATUSES, EligibilityStatus, normalize_eligibility
-from job_hunter.vacancy import DEFAULT_MAX_AGE_HOURS, evaluate_vacancy, url_origin
+from job_hunter.vacancy import (
+    DEFAULT_MAX_AGE_HOURS,
+    evaluate_vacancy,
+    freshness_problem,
+    is_employer_owned_url,
+    url_origin,
+)
 
 E = EligibilityStatus
 
@@ -298,14 +304,18 @@ def eor_evidence(text: str) -> str:
 
 
 def employment_model(posting: str, contractor_term: str, eor_quote: str) -> tuple[str, str]:
-    """(model, quote): ``eor`` / ``contractor`` / ``employee`` / ``unspecified``."""
+    """(model, quote): ``eor`` / ``contractor`` / ``employee`` / ``unspecified``.
+
+    Only the posting's own wording counts; a structured "Full-time" job type is not
+    evidence that the employer directly employs the candidate.
+    """
     if eor_quote:
         return "eor", eor_quote
     if contractor_term:
         return "contractor", _quote(posting, contractor_term)
-    match = EMPLOYEE_TEXT_RE.search(posting)
-    if match:
-        return "employee", _quote(posting, EMPLOYEE_TEXT_RE) or match.group(0)
+    employee_quote = direct_employee_evidence(posting)
+    if employee_quote:
+        return "employee", employee_quote
     return "unspecified", ""
 
 
@@ -325,18 +335,77 @@ def _parse_iso(value: Any) -> datetime | None:
 ROLE_LEVEL_EVIDENCE_MAX_AGE_DAYS = 30
 
 
-def _official_role_level_india(company_evidence: list[dict[str, Any]] | None) -> dict[str, Any] | None:
-    """A current, official, role-level source (the employer's own posting) that names India."""
+def _comparable_url(url: str) -> str:
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").casefold().removeprefix("www.")
+    return f"{host}{parsed.path.rstrip('/')}".casefold()
+
+
+def _normalized_title(value: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9+#]+", (value or "").casefold()))
+
+
+def evidence_ownership(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
+    """Who controls the page an evidence item came from: the employer's own domain or its
+    verified ATS board (``owned``), an aggregator, or an unrelated site."""
+    url = str(item.get("url") or "")
+    origin = url_origin(url, job)
+    return {"url": url, "origin": origin, "owned": is_employer_owned_url(url, job)}
+
+
+def _role_relevant(item: dict[str, Any], job: dict[str, Any]) -> bool:
+    """The evidence is this vacancy's own posting: its URL is the job's posting URL, or the
+    fetched page's title names this role."""
+    if not item.get("role_level") or page_type_of(item) != "job_posting":
+        return False
+    url = _comparable_url(str(item.get("url") or ""))
+    job_urls = {
+        _comparable_url(str(job.get(key) or ""))
+        for key in ("official_vacancy_url", "application_url", "source_url")
+    } - {""}
+    if url and url in job_urls:
+        return True
+    wanted = _normalized_title(str(job.get("title") or ""))
+    return bool(wanted) and wanted in _normalized_title(str(item.get("page_title") or ""))
+
+
+def official_role_level_problems(item: dict[str, Any], job: dict[str, Any], *, now: datetime | None = None) -> list[str]:
+    """Why an item cannot override negative India evidence ([] when it can).
+
+    Requires: the employer's own domain or verified ATS board; this role's own posting; a
+    valid retrieval timestamp that is not in the future and at most 30 days old; and an
+    exact quotation that itself names India as eligible.
+    """
+    problems: list[str] = []
+    ownership = evidence_ownership(item, job)
+    if not ownership["owned"]:
+        problems.append(f"page is not controlled by the employer ({ownership['origin']}: {ownership['url'][:120]})")
+    if not _role_relevant(item, job):
+        problems.append("page is not this role's own posting")
+    stale = freshness_problem(
+        item.get("retrieved_at"), max_age=timedelta(days=ROLE_LEVEL_EVIDENCE_MAX_AGE_DAYS), now=now,
+        label="evidence",
+    )
+    if stale:
+        problems.append(stale)
+    quote = str(item.get("quote") or "")
+    if not quote.strip():
+        problems.append("no exact quotation")
+    elif INDIA_EXCLUSION_RE.search(quote) or not _india_eligibility_term(quote):
+        problems.append("the quotation does not itself name India as eligible")
+    return problems
+
+
+def _official_role_level_india(
+    company_evidence: list[dict[str, Any]] | None, job: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """A current, employer-controlled, role-level source (this vacancy's own posting) naming India."""
     for item in company_evidence or []:
-        if not item.get("role_level") or page_type_of(item) != "job_posting":
-            continue
-        claim = str(item.get("quote") or item.get("claim") or "")
-        if INDIA_EXCLUSION_RE.search(claim) or not _india_eligibility_term(claim):
-            continue
-        retrieved = _parse_iso(item.get("retrieved_at"))
-        if retrieved is None or (datetime.now(UTC) - retrieved).days > ROLE_LEVEL_EVIDENCE_MAX_AGE_DAYS:
-            continue
-        return item
+        if not official_role_level_problems(item, job or {}):
+            return item
     return None
 
 
@@ -443,7 +512,11 @@ def classify_india_eligibility(
     posting_url = (str(job.get("official_vacancy_url") or "") if official_lookup else "") or source_url
     posting_origin = url_origin(posting_url, job)
     posting_official = posting_origin in {"ats", "employer_domain"}
-    posting_page_type = "job_posting" if posting_official else "aggregator_job_posting"
+    posting_page_type = (
+        "job_posting" if posting_official
+        else "unverified_ats_job_posting" if posting_origin == "unverified_ats"
+        else "aggregator_job_posting"
+    )
     retrieved_at = str(job.get("official_verified_at") or "") if official_lookup else ""
 
     def result(status: EligibilityStatus, reason: str, **kwargs: Any) -> dict[str, Any]:
@@ -502,6 +575,9 @@ def classify_india_eligibility(
         if url_origin(str(item.get("url") or ""), job) != "aggregator"
         and india_negative_evidence(str(item.get("quote") or item.get("claim") or ""))
     ]
+    # Employer-controlled negative evidence first; a page we cannot tie to the employer can
+    # still block (review), but is never described as the employer's own statement.
+    negative_company.sort(key=lambda item: not is_employer_owned_url(str(item.get("url") or ""), job))
     if negative_posting or negative_aggregator or negative_company:
         details["india_negative_evidence"] = [
             *negative_posting,
@@ -511,7 +587,16 @@ def classify_india_eligibility(
         posting_positive = _india_eligibility_term(posting) or (
             INDIA_LOCATION_RE.search(location_text) and not INDIA_EXCLUSION_RE.search(location_text)
         )
-        role_level_positive = _official_role_level_india(company_evidence)
+        role_level_positive = _official_role_level_india(company_evidence, job)
+        rejected_overrides = [
+            {"url": str(item.get("url") or ""), "problems": official_role_level_problems(item, job)}
+            for item in company_evidence or []
+            if item.get("role_level")
+            and (_india_eligibility_term(str(item.get("quote") or "")) or _india_eligibility_term(str(item.get("claim") or "")))
+            and item is not role_level_positive
+        ]
+        if rejected_overrides:
+            details["rejected_positive_overrides"] = rejected_overrides[:5]
         if role_level_positive is not None:
             details["conflict_resolution"] = (
                 "A current official role-level posting explicitly names India; it overrides the "
@@ -553,6 +638,18 @@ def classify_india_eligibility(
         if negative_company and not (posting_official and posting_positive):
             item = negative_company[0]
             company_quote = india_negative_evidence(str(item.get("quote") or item.get("claim") or ""))[0]
+            if not is_employer_owned_url(str(item.get("url") or ""), job):
+                return result(
+                    E.UNKNOWN_REQUIRES_REVIEW,
+                    "A page not verified as the employer's own says India is excluded; confirm with the employer.",
+                    confidence=0.3,
+                    quote=company_quote,
+                    source_url=str(item.get("url") or source_url),
+                    page_type=page_type_of(item),
+                    role_level=False,
+                    retrieved_at=str(item.get("retrieved_at") or ""),
+                    details={**details, "negative_evidence_owner": "unverified"},
+                )
             if posting_positive:
                 return result(
                     E.UNKNOWN_REQUIRES_REVIEW,
@@ -732,8 +829,8 @@ def classify_india_eligibility(
     for item in company_evidence or []:
         # Trust only the employer's own careers or job-posting pages, judged by the page actually
         # fetched (legacy items are re-derived from their URL), never by the task that fetched it.
-        if not is_trusted_eligibility_evidence(item) or url_origin(str(item.get("url") or ""), job) == "aggregator":
-            continue
+        if not is_trusted_eligibility_evidence(item) or not is_employer_owned_url(str(item.get("url") or ""), job):
+            continue  # Only the employer's own domain or verified ATS board; never an unrelated site.
         raw_claim = str(item.get("quote") or item.get("claim") or "")
         claim = raw_claim.casefold()
         hit = {

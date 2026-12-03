@@ -6,9 +6,9 @@ For each discovered AI/ML role the pipeline researches the employer, verifies In
 
 1. **Official channel.** If the listing came from an aggregator, the system looks for the same vacancy on the employer's own public ATS board (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Personio). Boards already linked to the company (from its website or an earlier match) are checked first, then boards named after the company (e.g. `johnsnow`, `johnsnowlabs`). A posting is accepted only on the same title; a title that differs only by arrangement words or pay ("- Fully Remote | $85/hr") is accepted only when exactly one posting on the board fits; places are never ignored. Where the board reports an employer name (SmartRecruiters, Workable, Personio) it must match the company. Misses are rechecked after 3 days (`OFFICIAL_LOOKUP_RETRY_DAYS`); unreachable boards are retried on the next scan; at most `OFFICIAL_LOOKUP_BUDGET` lookups run per scan. The employer's own location and text then replace the aggregator's and eligibility is re-judged. (Live result on 2 Dec 2026: of 5 aggregator listings matched this way, only 1 was really open to India.)
 2. **Tailored CV** (`tailored_cvs/job_<id>/…pdf|docx|md` in the private volume): skills, bullets and projects reordered for the role; nothing added or removed; a truth check proves every line comes from your CV. The original CV is never changed.
-3. **Cover letter** quoting one verified sentence from the employer's own posting or site (with its URL) plus one or two verbatim CV highlights. Your role title, location and degree come only from the CV (a location the import could not read from the CV is written as "India", your stated base).
-4. **Answers**: name, email, phone, location, links, "willing to relocate: No", "remote from India". A value is labelled "from the CV" only when the import read it from the CV text; anything else (e.g. a configured link) is left for you to confirm. Visa, salary, notice period, start date and years of experience are left blank on purpose — answer them yourself.
-5. **Truth check.** Every candidate statement in the letter and every pre-filled answer must trace to the CV or to your stated policy (based in India, remote only, no relocation). Any unsupported claim blocks the packet (`blocked_truth_check`); nothing is stored.
+3. **Cover letter** quoting one verified sentence from the employer's own posting or site (with its URL) plus one or two verbatim CV highlights. Your role title, location and degree come only from the CV or from facts you confirmed yourself (a city that is in neither is written as "India", your stated base).
+4. **Answers**: name, email, phone, location, links, "willing to relocate: No", "remote from India". Each value carries its provenance: `cv` (read from the CV text) or `candidate_confirmed` (you confirmed it, see below). Nothing else is used: no default city, no configured GitHub/portfolio link, and the LinkedIn/GitHub reference notes are stored as `unverified` and never enter candidate materials. Visa, salary, notice period, start date and years of experience are left blank on purpose — answer them yourself.
+5. **Truth check.** The cover letter, every pre-filled answer, the tailored CV (header, summary, roles, skills, education, publications, achievements) and every recruiter email are checked line by line. A line must be a fixed template line, a verbatim CV highlight or a verified company quote; anything else is flagged, in the first person ("I led…") or the third person ("Test Candidate has…", "He holds…"). Any unsupported claim blocks the packet (`blocked_truth_check`); nothing is stored.
 6. Status `AWAITING_APPROVAL`. Nothing has been sent.
 
 ## Gates before any packet (P0 hardening, Dec 2026)
@@ -18,18 +18,32 @@ A packet is prepared only when **all** of these pass. The match score is never c
 | Check | Pass | Review | Reject |
 |---|---|---|---|
 | Remote | Listed as remote | Arrangement unstated, or "remote" contradicted by office wording | Hybrid or on-site |
-| India | Explicit evidence with quote, URL, page type, timestamp, confidence ≥ 0.8 | Unknown, conflicting or low confidence | Excluded (e.g. "worldwide except India", "not hiring in India", US-only, another country's work authorisation) |
-| Engagement | Employee, contractor or EOR stated in the posting or job type | Not stated | — |
+| India | Explicit evidence with quote, URL, page type, timestamp, confidence ≥ 0.8 | Unknown, conflicting or low confidence, or an exclusion found only on a page not verified as the employer's | Excluded (e.g. "worldwide except India", "not hiring in India", US-only, another country's work authorisation) |
+| Engagement | The posting states the relationship: direct employee ("as a full-time employee", "employed directly by", "direct hire", payroll), independent contractor, or employer of record | Not stated. A job type such as Full-time, Permanent or Contract describes hours or tenure, never the employer relationship, so it is not evidence | — |
 | Seniority | Junior / entry-level / graduate / associate | Intern, or no level signal at all | Mid, senior, lead, staff, principal, director, levelled titles ("Engineer II", "L5") and mixed titles ("Junior/Senior") |
 | Experience | At most 1 year required ("0-1", "up to 1", "1+") | Ambiguous ("several years") or none stated for an unlevelled title | More than 1 year ("1-2", "2+", "minimum 2"); the strictest mention wins |
 | English | Labelled English or clear English text | Not enough text to tell | Another language required |
-| Vacancy | Employer-origin posting (own ATS or own domain), explicitly OPEN, verified within 72 h (`VACANCY_VERIFICATION_MAX_AGE_HOURS`), application link also employer-origin | Unknown, unreachable, stale, or an aggregator link | Closed |
+| Vacancy | Employer-origin posting (own domain, or an ATS board verified as the employer's), explicitly OPEN, verified within 72 h (`VACANCY_VERIFICATION_MAX_AGE_HOURS`), application link on the same board and posting | Unknown, unreachable, stale, future-dated, missing or malformed verification time, an aggregator link, an ATS board not verified as the employer's, or an application link on another board or posting | Closed |
 
-Negative India wording beats generic worldwide wording unless the employer's own current posting for this role names India. A company having employees or an office in India never counts. Careers evidence is trusted only from pages whose own URL or title is a careers or job page; a homepage, About or Products page is never relabelled as careers.
+Negative India wording beats generic worldwide wording unless the employer's own current posting for this role names India. That override is accepted only when the page is employer-controlled (the employer's domain or its verified ATS board), is this role's own posting (same URL or same title), carries an exact quote that itself names India, and was retrieved within 30 days and not in the future. Overrides that fail are kept in `eligibility_details.rejected_positive_overrides` with the reasons. An unrelated site can never override an exclusion. A company having employees or an office in India never counts. Careers evidence is trusted only from pages whose own URL or title is a careers or job page; a homepage, About or Products page is never relabelled as careers.
+
+**Which ATS board is the employer's.** A recognised ATS URL is not enough. A board counts as the employer's only when its slug matches the company name exactly ("exampleai" for Example AI; "metabase" is not Meta), the employer's own website links to it, the board's API names the same employer, or you confirm it. **Verification times** must be a full ISO date and time; a missing, malformed, date-only or future time never passes, and the comparison uses the system's UTC clock.
 
 An aggregator application link never stands in for the employer's posting: the company-first lookup runs even when a job board supplies a link. If the employer page is not on a supported ATS, open it yourself, check it is open, and record it with **Employer's application URL** and `confirmed_open: true`; that counts as an explicit OPEN check for 72 hours.
 
-Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fails (posting closed, eligibility changed), the packet is withdrawn automatically with the reason. Packets you dismiss are never revived.
+Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fails (posting closed, eligibility changed), the packet and its emails are withdrawn automatically with the reason, and **every earlier approval is revoked**: a `revoked` approval row is appended for each outbound action, so the permission guard and the API refuse to send or submit, and the old approval can never become usable again. Only a fresh approval given after the revocation counts, and approving a withdrawn or dismissed packet is refused. Dismissing a packet yourself revokes its approvals the same way. Packets you dismiss are never revived.
+
+## Confirming facts that are not in your CV
+
+A city, LinkedIn, GitHub, website or portfolio link that your CV does not state is left out of every CV, letter, email and form until you confirm it yourself:
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/profile/confirmed-facts \
+  -H 'Content-Type: application/json' \
+  -d '{"location": "<your city>, India", "links": {"github": "https://github.com/<you>"}}'
+```
+
+Links must be https (`linkedin`, `github`, `website`, `portfolio`). An empty value withdraws a confirmation. The values are stored locally with `confirmed_by: local_user` and a timestamp, an audit event is written, and nothing is transmitted. Re-importing the CV keeps your confirmations.
 
 ## What you do
 
@@ -49,7 +63,7 @@ Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fai
 
 ## Outreach emails
 
-Drafted only for eligible vacancies that do not fail a hard gate above (or employers that publicly invite speculative applications) when a recruitment contact is **published** — by the hierarchy: recruitment email → careers contact → talent acquisition → recruiter → founder/CTO → recruitment form. Addresses are never guessed. Each email quotes the company's own words and your CV; see `docs/GMAIL_SETUP.md` for drafts and sending.
+Drafted only when the role is relevant, passed quality checks, is not rejected or dismissed and fails no hard gate. An email about a specific vacancy also needs confirmed India eligibility, a passing candidate policy with no review items and a verified-open employer posting: a review decision never authorises outreach. A speculative enquiry (only where the employer publicly invites one) may leave just the role's India eligibility and engagement unresolved. A recruitment contact must be **published** — by the hierarchy: recruitment email → careers contact → talent acquisition → recruiter → founder/CTO → recruitment form. Addresses are never guessed. Each email quotes the company's own words and your CV; see `docs/GMAIL_SETUP.md` for drafts and sending.
 
 ## Outcomes and follow-ups
 

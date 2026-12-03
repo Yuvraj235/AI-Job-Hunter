@@ -57,7 +57,7 @@ Build a local-first job research tool based on the supplied brief. The resume re
 - Docker Compose: API healthy; dashboard and n8n start locally.
 - API health confirms local profile imported and all outbound controls remain disabled.
 - Expanded discovery scan: the local database holds 252 unique jobs, 14 investigated companies, one startup classified from explicit evidence, and two confirmed eligible opportunities. Those two eligible jobs are below the configured 70/100 application preparation threshold, so the current prepared application count is zero. The latest full-source scan reported no feed errors. Feed selection is round-robin, and the database deduplicates across feeds and scans.
-- The import parser test checks that the location is normalized to `Noida, India`.
+- The import parser test originally checked that the location was normalized to `Noida, India`. Since the December 2026 remediation a city is used only when the CV states it or the candidate confirms it; nothing is filled in by default.
 
 ## Remaining work
 

@@ -36,11 +36,11 @@ from sqlalchemy.orm import Session
 from job_hunter.agents import AGENT_SERVICES
 from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.agents.contracts import CONTRACTS
+from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
 from job_hunter.models import (
     AgentTask,
     Application,
-    Approval,
     AppSetting,
     AtsBoard,
     AuditEvent,
@@ -54,7 +54,8 @@ from job_hunter.models import (
     SourceRun,
     TailoredCV,
 )
-from job_hunter.permissions import PermissionGuard
+from job_hunter.outreach_policy import outreach_block_reasons
+from job_hunter.permissions import PermissionGuard, active_approval_count, revoke_approvals
 from job_hunter.policy import is_confirmed_eligible
 from job_hunter.schemas import (
     AgentOutcome,
@@ -639,7 +640,7 @@ class PersistentOrchestrator:
             return
         transition_job(self.session, job, target, reason=reason, run_id=run_id)
 
-    async def process_job(self, job: Job, correlation_id: UUID) -> None:
+    async def process_job(self, job: Job, correlation_id: UUID, *, official_lookup_done: bool = False) -> None:
         run_id = str(correlation_id)
         profile_record = self.session.get(CandidateProfile, 1)
         profile = _profile_payload(profile_record)
@@ -683,6 +684,12 @@ class PersistentOrchestrator:
                 "status": research.get("status", ""),
                 "domain": research.get("domain", ""),
                 "official_url": research.get("official_url", ""),
+                # ATS boards linked from the employer's own pages (board identity evidence).
+                "ats_boards": [
+                    {key: str(board.get(key) or "") for key in ("provider", "slug", "url", "evidence_url")}
+                    for board in research.get("ats_boards", [])[:20]
+                    if isinstance(board, dict)
+                ],
                 "evidence": research.get("evidence", [])[:25],
                 "pages_researched": research.get("pages_researched", []),
                 "researched_at": research.get("researched_at", ""),
@@ -776,12 +783,14 @@ class PersistentOrchestrator:
         eligible = is_confirmed_eligible(job.eligibility_status)
         if eligible and job.score >= self.settings.min_application_score and job.is_relevant:
             self._set_pipeline(job, PipelineStatus.MATCHED, f"Score {job.score}/100.", run_id)
-            if not is_employer_origin_url(job.application_url, _job_payload(job)) and await self._find_official_posting(
-                job
+            if (
+                not official_lookup_done
+                and not is_employer_origin_url(job.application_url, _job_payload(job))
+                and await self._find_official_posting(job)
             ):
-                # No link, or only an aggregator link: confirm the vacancy on the employer's own
-                # board and re-judge everything on that posting (once: the URL is now employer-origin).
-                return await self.process_job(job, correlation_id)
+                # No link, an aggregator link or an unverified ATS board: confirm the vacancy on the
+                # employer's own board and re-judge everything on that posting (exactly once).
+                return await self.process_job(job, correlation_id, official_lookup_done=True)
 
         capacity = self._application_slots_remaining()
         app = await self.run_agent(
@@ -856,27 +865,58 @@ class PersistentOrchestrator:
             )
         self.session.commit()
 
-        # Outreach: company-specific email for eligible vacancies with a published contact. A role
-        # that fails a hard candidate-policy gate (e.g. senior, onsite) gets no vacancy email either.
+        # Outreach: a company-specific email only for a vacancy whose packet passed every gate. A
+        # hard-rejected, irrelevant, quality-rejected or review-only job never gets a draft.
         if (
             eligible
+            and app.data.get("ready")
             and app.data.get("application_status") != "daily_limit_reached"
-            and app.data.get("gate_decision") != "reject"
             and capacity
+            and not self._outreach_block_reasons(job, mode="vacancy")
         ):
             await self._prepare_outreach(job, profile, research, correlation_id, mode="vacancy")
 
+    def _outreach_block_reasons(self, job: Job, *, mode: str) -> list[str]:
+        return outreach_block_reasons(
+            _job_payload(job),
+            mode=mode,
+            min_eligibility_confidence=self.settings.min_eligibility_confidence,
+            english_only=self.settings.english_only,
+            max_vacancy_age_hours=self.settings.vacancy_verification_max_age_hours,
+        )
+
     def _withdraw_stale_packets(self, job: Job, reasons: list[str]) -> None:
-        """A packet prepared earlier must not stay approvable once its gates fail."""
+        """A packet or email prepared earlier must not stay approvable once its gates fail.
+
+        Withdrawal revokes every earlier approval (append-only revocation rows), clears the
+        authorisation time and the recorded human review, so neither the API nor
+        PermissionGuard can send or submit it, and a re-prepared packet needs a fresh review
+        and approval even if its content is identical.
+        """
         if not reasons or any("Daily application preparation limit" in reason for reason in reasons):
             return
         for application in job.applications:
-            if application.status in {"DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "prepared", "draft_only"}:
+            if application.status in {
+                "DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED", "prepared", "draft_only"
+            }:
                 previous = application.status
                 application.status = ApplicationStatus.DISMISSED.value
                 application.authorized_at = None
-                application.result = {**(application.result or {}), "withdrawn_by_system": True}
+                result = dict(application.result or {})
+                if result.get("human_review"):
+                    result["human_review_revoked"] = result.pop("human_review")
+                now = datetime.now(UTC).isoformat(timespec="seconds")
+                application.result = {
+                    **result,
+                    "withdrawn_by_system": True,
+                    "approvals_revoked_at": now,
+                    "send_blocked": True,
+                }
                 application.next_action = "Withdrawn automatically: " + "; ".join(reasons)[:280]
+                revoke_approvals(
+                    self.session, entity_type="application", entity_id=application.id,
+                    reason="Gates no longer pass: " + "; ".join(reasons), actor="orchestrator",
+                )
                 record_transition(
                     self.session, entity_type="application", entity_id=application.id,
                     from_status=previous, to_status="DISMISSED",
@@ -918,11 +958,7 @@ class PersistentOrchestrator:
             job.rejection_reason = "You dismissed this packet; it will not be re-prepared automatically."
             return {"ready": True, "kept": "dismissed_by_user"}
         never_approved = existing is not None and existing.status == "AWAITING_APPROVAL" and not (
-            self.session.scalar(
-                select(func.count(Approval.id)).where(
-                    Approval.entity_type == "application", Approval.entity_id == str(existing.id)
-                )
-            )
+            active_approval_count(self.session, "application", existing.id)
         )
         if existing is not None and not never_approved and existing.status not in {
             "DRAFT_READY", "prepared", "FAILED", "DISMISSED"
@@ -1010,17 +1046,9 @@ class PersistentOrchestrator:
         existing.next_action = "Review the packet, then approve submission or complete it manually."
         existing.result = {
             "withdrawn_by_system": False,
-            "candidate_snapshot": {
-                "full_name": str(profile.get("full_name") or ""),
-                "email": str(profile.get("email") or ""),
-                "phone": str(profile.get("phone") or ""),
-                "location": str(profile.get("location") or ""),
-                "links": {
-                    key: str(value)
-                    for key, value in dict(profile.get("links") or {}).items()
-                    if key in {"linkedin", "github", "website", "portfolio"} and value
-                },
-            },
+            # Facts the form assistant may type: read from the CV or confirmed by the
+            # candidate, each with its provenance. Configured fallbacks are never included.
+            "candidate_snapshot": verified_candidate_snapshot(profile),
             "tailoring": {k: tailor.data.get(k) for k in ("key_skills", "changes", "truth_check", "material_change")},
             "packet": {k: packet.data.get(k) for k in (
                 "application_method", "ats", "unresolved_questions", "claim_violations", "cover_letter_hook", "highlights"
@@ -1109,6 +1137,8 @@ class PersistentOrchestrator:
                 continue
             if not research.get("ai_ml_capabilities") or research.get("ai_ml_capabilities") == "unknown":
                 continue
+            if self._outreach_block_reasons(job, mode="speculative"):
+                continue  # Irrelevant, quality-rejected or hard-rejected anchor roles get no enquiry.
             before = self.session.scalar(select(func.count(Application.id)).where(Application.channel == "speculative_email")) or 0
             await self._prepare_outreach(job, profile, research, correlation_id, mode="speculative")
             after = self.session.scalar(select(func.count(Application.id)).where(Application.channel == "speculative_email")) or 0

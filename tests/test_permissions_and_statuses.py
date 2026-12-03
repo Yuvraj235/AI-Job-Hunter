@@ -90,6 +90,13 @@ def test_emergency_stop_in_database_blocks_everything(session):
 
 def test_approval_is_bound_to_exact_content_and_expires(session):
     guard = PermissionGuard(_open_settings(), session)
+    # PermissionGuard also requires the approved packet to exist in an approved state.
+    job = Job(fingerprint="approval-binding", source="test", title="AI Engineer", company="X")
+    session.add(job)
+    session.flush()
+    for index in (1, 2, 3):
+        session.add(Application(id=index, job_id=job.id, channel=f"local_email_draft_{index}", status="APPROVED"))
+    session.commit()
     digest = content_sha256("subject", "body")
     assert not guard.check(OutboundAction.EMAIL_SEND, entity_type="application", entity_id=1, content_hash=digest).allowed
     session.add(Approval(entity_type="application", entity_id="1", action="email_send", content_sha256=digest))

@@ -5,8 +5,10 @@ from typing import Any
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
 from job_hunter.llm import LLMError, choose_index, get_provider
+from job_hunter.outreach_policy import outreach_block_reasons
 from job_hunter.policy import is_confirmed_eligible
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
+from job_hunter.truth import validate_outreach
 from job_hunter.writing import check_claims, company_hook_candidates, compose_outreach
 
 #: Contact hierarchy from the brief (lower is preferred).
@@ -59,6 +61,22 @@ class RecruiterOutreachAgent(AgentService):
                 status=TaskStatus.NEEDS_RESEARCH,
                 data={"draft_created": False, "status": "speculative_not_invited"},
                 reason="The employer does not publicly invite speculative applications; nothing was drafted.",
+            )
+
+        settings = get_settings()
+        blocked = outreach_block_reasons(
+            job,
+            mode=mode,
+            min_eligibility_confidence=settings.min_eligibility_confidence,
+            english_only=settings.english_only,
+            max_vacancy_age_hours=settings.vacancy_verification_max_age_hours,
+        )
+        if blocked:
+            # Hard-rejected, irrelevant, quality-rejected or review-only jobs get no draft at all.
+            return AgentOutcome(
+                status=TaskStatus.NEEDS_RESEARCH,
+                data={"draft_created": False, "status": "outreach_gate_blocked", "blocked_reasons": blocked},
+                reason="Outreach is not permitted for this job: " + "; ".join(blocked[:3]),
             )
 
         contacts = list(message.payload.get("contacts") or []) + list(research.get("contacts") or [])
@@ -117,6 +135,14 @@ class RecruiterOutreachAgent(AgentService):
             )
         sources = [str(job.get("description") or ""), draft["hook"]["quote"]]
         violations = check_claims(draft["body"], profile=profile, sources=sources)
+        hook_research = {**research, "evidence": [*list(research.get("evidence") or []), {
+            "url": draft["hook"]["url"], "claim": draft["hook"]["quote"]}]} if draft["hook"]["source"] != "job_posting" else research
+        violations += [
+            item for item in validate_outreach(
+                draft["body"], profile=profile, company=company, research=hook_research,
+                job=job if mode == "vacancy" else None, mode=mode, contact_name=str(contact.get("name") or ""),
+            ) if item not in violations
+        ]
         if violations:
             return AgentOutcome(
                 status=TaskStatus.NEEDS_RESEARCH,

@@ -2,6 +2,11 @@ import pytest
 
 from job_hunter.agents.outreach import RecruiterOutreachAgent
 from job_hunter.schemas import AgentTaskMessage
+from tests.p0_fixtures import READY_DESCRIPTION, ready_job
+
+# Outreach is only drafted for a job that passes every gate (Codex review item 7), so these
+# contact-selection tests start from a fully evidenced job.
+GATED = {"is_relevant": True, "quality_status": "pass", "status": "application_ready"}
 
 
 @pytest.mark.asyncio
@@ -10,18 +15,16 @@ async def test_outreach_draft_uses_only_explicit_job_posting_contact():
         target_agent="RecruiterOutreachAgent",
         task_type="prepare_company_recruiting_draft",
         payload={
-            "job": {
-                "title": "ML Engineer",
-                "company": "Example AI",
-                "description": "Our team builds LLM agents that automate clinical documentation for hospitals.",
-                "source_url": "https://news.ycombinator.com/item?id=123",
-                "eligibility_status": "CONFIRMED_REMOTE_INDIA",
-                "match_details": {"matched_skills": ["Python", "RAG"]},
-                "metadata": {
+            "job": ready_job(
+                **GATED,
+                description="Our team builds LLM agents that automate clinical documentation for hospitals. "
+                + READY_DESCRIPTION,
+                match_details={"matched_skills": ["Python", "RAG"]},
+                metadata={
                     "recruiting_email": "careers@example.ai",
                     "recruiting_email_evidence_url": "https://news.ycombinator.com/item?id=123",
                 },
-            },
+            ),
             "profile": {
                 "full_name": "Yuvraj Singh",
                 "location": "Noida, India",
@@ -45,12 +48,12 @@ async def test_outreach_draft_uses_only_explicit_job_posting_contact():
 
 @pytest.mark.asyncio
 async def test_outreach_never_guesses_addresses_and_needs_verified_company_research():
-    base_job = {
-        "title": "ML Engineer",
-        "company": "Example AI",
-        "eligibility_status": "ELIGIBLE_CONFIRMED",
-        "source_url": "https://example.ai/jobs/1",
-    }
+    # A posting with no sentence about what the company builds, so no verified hook exists.
+    base_job = ready_job(
+        **GATED,
+        description="Junior AI Engineer. This is a full-time employee position. This is a remote role open "
+        "to candidates in India. Requirements: 0-1 years of experience with Python.",
+    )
     no_contact = await RecruiterOutreachAgent().execute(
         AgentTaskMessage(
             target_agent="RecruiterOutreachAgent",

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from job_hunter.candidate_facts import field_source, verified_links, verified_value
 from job_hunter.taxonomy import detect_tech
 
 CONTINUATION_RE = re.compile(r"^[a-z0-9(%~+&,;:]")
@@ -184,14 +185,9 @@ def tailor_cv(profile: dict[str, Any], job: dict[str, Any], match_details: dict[
     projects = group_projects(profile.get("projects") or [])
     projects.sort(key=lambda item: -_relevance(f"{item['header']} {item['description']}", job_terms, keywords))
 
-    header = {
-        "full_name": profile.get("full_name", ""),
-        "headline": profile.get("headline", ""),
-        "email": profile.get("email", ""),
-        "phone": profile.get("phone", ""),
-        "location": profile.get("location", ""),
-        "links": {k: v for k, v in (profile.get("links") or {}).items() if v},
-    }
+    # Header facts only when read from the CV text or confirmed by the candidate; a configured
+    # fallback city or profile link is never written into a CV.
+    header = verified_header(profile)
     original_group_order = list(groups.keys())
     changes = {
         "operations": [
@@ -221,9 +217,52 @@ def tailor_cv(profile: dict[str, Any], job: dict[str, Any], match_details: dict[
     )
 
 
-def verify_tailored_cv(cv: TailoredCV, profile: dict[str, Any]) -> dict[str, Any]:
-    """Prove that every statement in the tailored CV exists in the imported CV."""
+def verified_header(profile: dict[str, Any]) -> dict[str, Any]:
+    """CV header values with provenance ``cv`` or ``candidate_confirmed`` only."""
+    return {
+        "full_name": verified_value(profile, "full_name")[0],
+        "headline": verified_value(profile, "headline")[0],
+        "email": verified_value(profile, "email")[0],
+        "phone": verified_value(profile, "phone")[0],
+        "location": verified_value(profile, "location")[0],
+        "links": verified_links(profile),
+    }
+
+
+def _norm(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
+def _verify_header(cv: TailoredCV, profile: dict[str, Any]) -> list[str]:
     violations: list[str] = []
+    allowed = verified_header(profile)
+    header = dict(cv.header or {})
+    for key in ("full_name", "headline", "email", "phone", "location"):
+        value = _norm(header.get(key))
+        if value and value != _norm(allowed[key]):
+            source = field_source(profile, key)
+            violations.append(
+                f"Header {key} '{value[:80]}' is not a verified CV or candidate-confirmed value ({source})."
+            )
+    allowed_links = {_norm(url).rstrip("/").casefold() for url in allowed["links"].values()}
+    for key, url in dict(header.get("links") or {}).items():
+        if url and _norm(url).rstrip("/").casefold() not in allowed_links:
+            violations.append(f"Header link {key} '{str(url)[:80]}' is not in the CV or confirmed by the candidate.")
+    unknown = set(header) - {"full_name", "headline", "email", "phone", "location", "links"}
+    if unknown:
+        violations.append("Header contains fields that are not CV facts: " + ", ".join(sorted(unknown)))
+    return violations
+
+
+def verify_tailored_cv(cv: TailoredCV, profile: dict[str, Any]) -> dict[str, Any]:
+    """Prove that every statement in the tailored CV exists in the imported CV.
+
+    Every rendered field is checked: header facts (provenance ``cv`` or candidate-confirmed
+    only — no fallback city or configured link), summary, skills, roles and their context,
+    bullets, projects, education, publications and achievements. Any sentence that is not a
+    verbatim CV statement — first or third person — fails.
+    """
+    violations: list[str] = _verify_header(cv, profile)
     source_blob = " ".join(
         [str(profile.get("summary") or "")]
         + [str(item) for item in profile.get("projects") or []]
@@ -248,10 +287,28 @@ def verify_tailored_cv(cv: TailoredCV, profile: dict[str, Any]) -> dict[str, Any
     tailored_roles = [(r.get("title"), r.get("company"), r.get("dates")) for r in cv.experience]
     if original_roles != tailored_roles:
         violations.append("Employment history (titles, employers, dates or order) changed.")
+    original_context = [_norm(r.get("context")) for r in profile.get("experience") or []]
+    if [_norm(r.get("context")) for r in cv.experience] != original_context:
+        violations.append("Role context (team, location or employer detail) differs from the CV.")
     for role in cv.experience:
         for bullet in role["bullets"]:
             if " ".join(bullet.split()) not in normalized_source:
                 violations.append(f"Bullet not traceable to CV: {bullet[:80]}")
+    group_names = {_norm(name) for name in (profile.get("skill_groups") or {})}
+    for name, _items in cv.skill_groups:
+        if _norm(name) not in group_names:
+            violations.append(f"Skill group not in CV: {name}")
+    for label, items, key in (
+        ("Education", cv.education, "education"),
+        ("Publication", cv.publications, "publications"),
+        ("Achievement", cv.achievements, "achievements"),
+    ):
+        source_items = {_norm(item) for item in profile.get(key) or []}
+        for item in items:
+            if _norm(item) not in source_items:
+                violations.append(f"{label} not in CV: {str(item)[:80]}")
+    if cv.changes.get("content_added"):
+        violations.append("The tailoring step reports added content; only reordering and selection are allowed.")
     for project in cv.projects:
         for part in (project["header"], project["description"]):
             if part and " ".join(part.split()) not in normalized_source:

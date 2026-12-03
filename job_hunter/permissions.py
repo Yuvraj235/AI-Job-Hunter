@@ -69,6 +69,13 @@ class PermissionDenied(RuntimeError):
         super().__init__(f"{decision.action.value} blocked: {'; '.join(decision.reasons)}")
 
 
+#: Approval decisions that cancel every earlier approval for the same item.
+REVOKING_DECISIONS = frozenset({"revoked", "withdrawn", "invalidated"})
+#: Application states from which an approved external action may still run. A dismissed,
+#: withdrawn, failed or closed packet can never be sent or submitted, whatever approvals exist.
+SENDABLE_APPLICATION_STATUSES = frozenset({"APPROVED", "MANUAL_ACTION_REQUIRED"})
+
+
 def content_sha256(*parts: Any) -> str:
     """Stable hash of the exact content a human approved (subject, body, attachment, …)."""
     digest = hashlib.sha256()
@@ -162,7 +169,41 @@ class PermissionGuard:
             expires = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=UTC)
             if expires < datetime.now(UTC):
                 return False
-        return True
+        # A revocation recorded for *any* action on this item (withdrawal, dismissal, failed
+        # gate) cancels every approval given before it; old approvals never become usable again.
+        revoked_after = self.session.scalar(
+            select(func.count(Approval.id)).where(
+                Approval.entity_type == entity_type,
+                Approval.entity_id == str(entity_id),
+                Approval.decision.in_(sorted(REVOKING_DECISIONS)),
+                Approval.id > row.id,
+            )
+        )
+        return not revoked_after
+
+    def entity_state_reasons(self, entity_type: str, entity_id: str) -> list[str]:
+        """Reasons the item itself may not be transmitted (withdrawn, dismissed, failed gate)."""
+        if entity_type != "application" or self.session is None:
+            return []
+        from job_hunter.models import Application
+
+        try:
+            application = self.session.get(Application, int(entity_id))
+        except (TypeError, ValueError):
+            application = None
+        if application is None:
+            return ["The application packet does not exist."]
+        reasons: list[str] = []
+        result = dict(application.result or {})
+        if application.status not in SENDABLE_APPLICATION_STATUSES:
+            reasons.append(f"The packet is {application.status}, not approved for sending or submission.")
+        if result.get("withdrawn_by_system"):
+            reasons.append("The packet was withdrawn; its earlier approvals are revoked.")
+        job = application.job
+        gates = dict((job.metadata_json or {}).get("application_gates") or {}) if job is not None else {}
+        if gates.get("decision") == "reject":
+            reasons.append("The job now fails a hard application gate.")
+        return list(dict.fromkeys(reasons))
 
     # --------------------------------------------------------------- decision
     def check(
@@ -183,6 +224,8 @@ class PermissionGuard:
             enabled, why = self._action_flag(action)
             if not enabled:
                 reasons.append(why)
+            if entity_type:
+                reasons.extend(self.entity_state_reasons(entity_type, str(entity_id)))
             if self.settings.outbound_approval_required and not self.has_valid_approval(
                 action, entity_type, str(entity_id), content_hash
             ):
@@ -221,3 +264,66 @@ class PermissionGuard:
                 action.value: self.check(action).as_dict() for action in OutboundAction
             },
         }
+
+
+def active_approval_count(session: Session, entity_type: str, entity_id: str | int) -> int:
+    """Approvals still in force for an item (given after its latest revocation)."""
+    from job_hunter.models import Approval
+
+    latest_revocation = session.scalar(
+        select(func.max(Approval.id)).where(
+            Approval.entity_type == entity_type,
+            Approval.entity_id == str(entity_id),
+            Approval.decision.in_(sorted(REVOKING_DECISIONS)),
+        )
+    ) or 0
+    return int(
+        session.scalar(
+            select(func.count(Approval.id)).where(
+                Approval.entity_type == entity_type,
+                Approval.entity_id == str(entity_id),
+                Approval.decision == "approved",
+                Approval.id > latest_revocation,
+            )
+        )
+        or 0
+    )
+
+
+def revoke_approvals(
+    session: Session, *, entity_type: str, entity_id: str | int, reason: str, actor: str = "orchestrator"
+) -> int:
+    """Revoke every approval for an item (append-only: history is kept, never deleted).
+
+    One ``revoked`` row is recorded for each external action, so ``has_valid_approval`` and
+    any reader of the latest approval see the revocation, and an approval given earlier can
+    never authorise a send or submission again — even if identical content is re-prepared.
+    Returns the number of approvals that were still in force.
+    """
+    from job_hunter.models import Approval, AuditEvent
+
+    active = active_approval_count(session, entity_type, entity_id)
+    now = datetime.now(UTC)
+    for action in sorted(EXTERNAL_ACTIONS, key=lambda item: item.value):
+        session.add(
+            Approval(
+                entity_type=entity_type,
+                entity_id=str(entity_id),
+                action=action.value,
+                decision="revoked",
+                content_sha256="",
+                actor=actor,
+                note=f"Revoked automatically: {reason}"[:2000],
+                created_at=now,
+            )
+        )
+    session.add(
+        AuditEvent(
+            event_type="approvals_revoked",
+            entity_type=entity_type,
+            entity_id=str(entity_id),
+            details={"reason": reason[:500], "approvals_in_force": active, "actor": actor},
+        )
+    )
+    session.flush()
+    return active

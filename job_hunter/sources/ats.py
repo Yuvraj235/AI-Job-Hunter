@@ -690,6 +690,9 @@ async def find_official_posting(
                 "workplace": posting["workplace"],
                 "match": match,
                 "board_source": "known" if (provider, slug) in known else "company_name",
+                # The employer name the board's own API reports ("" when it reports none); used
+                # later to verify that the board belongs to this employer.
+                "board_name": board_name,
                 "board_size": len(board["postings"]),
                 "evidence": f"{provider} board '{slug}' lists '{posting['title']}' "
                 f"({match} title match{named}; {board['endpoint']}).",

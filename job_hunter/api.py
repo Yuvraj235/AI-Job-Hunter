@@ -40,7 +40,13 @@ from job_hunter.models import (
     TailoredCV,
 )
 from job_hunter.orchestrator import PersistentOrchestrator, _job_payload, reevaluate_jobs, run_scan
-from job_hunter.permissions import OutboundAction, PermissionDenied, PermissionGuard, content_sha256
+from job_hunter.permissions import (
+    OutboundAction,
+    PermissionDenied,
+    PermissionGuard,
+    content_sha256,
+    revoke_approvals,
+)
 from job_hunter.resume_import import import_resume
 from job_hunter.schemas import (
     ELIGIBLE_STATUSES,
@@ -383,6 +389,49 @@ def get_profile(session: SessionDep):
         "resume_path": profile.resume_path,
         "payload": profile.payload,
     }
+
+
+@app.post("/api/v1/profile/confirmed-facts")
+def confirm_candidate_facts(session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Record facts the candidate confirms personally (e.g. a city or a portfolio link that is
+    not in the CV). Only confirmed or CV facts may appear in CVs, letters, emails and forms."""
+    from urllib.parse import urlparse
+
+    record = session.get(CandidateProfile, 1)
+    if record is None:
+        raise HTTPException(status_code=404, detail="No resume has been imported yet.")
+    profile = dict(record.payload or {})
+    confirmed = dict(profile.get("candidate_confirmed") or {})
+    if "location" in payload:
+        location = " ".join(str(payload.get("location") or "").split())
+        if len(location) > 120:
+            raise HTTPException(status_code=422, detail="Location is too long.")
+        if location:
+            confirmed["location"] = location
+        else:
+            confirmed.pop("location", None)
+    links = dict(confirmed.get("links") or {})
+    for key, value in dict(payload.get("links") or {}).items():
+        if key not in {"linkedin", "github", "website", "portfolio"}:
+            raise HTTPException(status_code=422, detail=f"Unknown link type: {key}.")
+        url = str(value or "").strip()
+        if not url:
+            links.pop(key, None)
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or len(url) > 300:
+            raise HTTPException(status_code=422, detail=f"The {key} link must be an https URL.")
+        links[key] = url
+    confirmed["links"] = links
+    confirmed["confirmed_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+    confirmed["confirmed_by"] = "local_user"
+    profile["candidate_confirmed"] = confirmed
+    record.payload = profile
+    session.add(AuditEvent(event_type="candidate_facts_confirmed", entity_type="profile", entity_id="1",
+                           details={"fields": sorted(k for k in confirmed if k not in {"confirmed_at", "confirmed_by"}),
+                                    "transmitted": False}))
+    session.commit()
+    return {"candidate_confirmed": confirmed}
 
 
 @app.post("/api/v1/profile/import", status_code=201)
@@ -841,6 +890,11 @@ def review_application(
         transition_application(
             session, application, ApplicationStatus.DISMISSED, reason="Dismissed in local review.", actor="local_user"
         )
+        application.authorized_at = None
+        revoke_approvals(
+            session, entity_type="application", entity_id=application.id,
+            reason="Dismissed in local review.", actor="local_user",
+        )
     session.add(
         AuditEvent(
             event_type="application_packet_reviewed",
@@ -1141,6 +1195,15 @@ def download_tailored_cv(
 def approve_application(application_id: int, request: ApprovalRequest, session: SessionDep):
     """Record a human decision for one exact packet and one action. Nothing is transmitted."""
     application = _application_or_404(session, application_id)
+    result = dict(application.result or {})
+    if application.status == "DISMISSED" or result.get("withdrawn_by_system"):
+        raise HTTPException(
+            status_code=409,
+            detail="This packet was withdrawn or dismissed; its approvals are revoked. Wait for a re-prepared packet.",
+        )
+    gates = dict((application.job.metadata_json or {}).get("application_gates") or {}) if application.job else {}
+    if request.decision == "approved" and gates.get("decision") == "reject":
+        raise HTTPException(status_code=409, detail="The job now fails a hard application gate; it cannot be approved.")
     content_hash = _application_content_hash(application, session)
     session.add(
         Approval(
@@ -1237,6 +1300,11 @@ def send_application_email(application_id: int, session: SessionDep):
         raise HTTPException(status_code=409, detail="Create and review the Gmail draft first.")
     if application.sent_at:
         return {"id": application.id, "sent": True, "already_sent": True}
+    if application.status != "APPROVED" or (application.result or {}).get("withdrawn_by_system"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"The packet is {application.status}; only a currently approved, non-withdrawn email can be sent.",
+        )
     guard = PermissionGuard(get_settings(), session)
     try:
         decision = guard.require(
@@ -1499,6 +1567,24 @@ async def set_official_application_url(job_id: int, session: SessionDep, payload
     if payload.get("confirmed_open") is True:
         # The user checked the employer's own page and states it is open. This counts as an
         # explicit OPEN verification for VACANCY_VERIFICATION_MAX_AGE_HOURS, then ages out.
+        # It also records the user's confirmation that this page (or ATS board) is the employer's.
+        from job_hunter.sources.ats import detect_ats_details
+
+        confirmed_at = datetime.now(UTC).isoformat(timespec="seconds")
+        metadata = dict(job.metadata_json or {})
+        board = detect_ats_details(url)
+        if board:
+            metadata["verified_ats_boards"] = [
+                *[item for item in metadata.get("verified_ats_boards") or [] if isinstance(item, dict)],
+                {"provider": board["provider"], "slug": board["slug"], "basis": "user_confirmed",
+                 "confirmed_by": "local_user", "evidence_url": url[:1000], "at": confirmed_at},
+            ][-10:]
+        else:
+            metadata["user_confirmed_employer_pages"] = [
+                *[item for item in metadata.get("user_confirmed_employer_pages") or [] if isinstance(item, dict)],
+                {"url": url[:1000], "confirmed_by": "local_user", "at": confirmed_at},
+            ][-10:]
+        job.metadata_json = metadata
         job.official_vacancy_url = url[:1000]
         job.official_vacancy_status = "open"
         job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)

@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
 
+from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import Settings, get_settings
 from job_hunter.forms import CAPTCHA_MARKERS, classify_form, extract_fields
 from job_hunter.permissions import OutboundAction, PermissionDenied, PermissionGuard
@@ -232,16 +233,23 @@ def plan_fill(inspection: FormInspection, candidate: dict, packet: dict) -> Fill
             "email": str(snapshot.get("email") or ""),
             "phone": str(snapshot.get("phone") or ""),
             "location": str(snapshot.get("location") or ""),
+            "country": str(snapshot.get("country") or ""),
             "links": {
                 key: value
                 for key in ("linkedin", "github", "website", "portfolio")
                 if (value := snapshot.get("links", {}).get(key))
             },
         }
+    else:
+        # A raw profile may hold configured fallbacks; only verified facts may be typed.
+        verified = verified_candidate_snapshot(candidate)
+        candidate = {key: verified[key] for key in ("full_name", "email", "phone", "location", "country", "links")}
     links = dict(candidate.get("links") or {})
     full_name = str(candidate.get("full_name") or "").strip()
     name_parts = full_name.split()
     city, country = _split_location(str(candidate.get("location") or ""))
+    # The country the candidate stated in their brief (India) when the CV gives no location.
+    country = country or str(candidate.get("country") or "")
     cv_path = str(packet.get("cv_path") or "")
     cover_letter = str(packet.get("cover_letter") or "")
 

@@ -43,6 +43,8 @@ class FakeSource:
                 description=(
                     "We are hiring an LLM Engineer. You will build RAG systems with LangChain and FAISS "
                     "and Python for our clinical agents. This is a remote role open to candidates in India. "
+                    # Direct employment must be stated in the posting; "Full-time" alone is not evidence.
+                    "You will join Example AI as a full-time employee. "
                     "Requirements: Python, LangChain, RAG. 1+ years of experience."
                 ),
                 source_url="https://jobicy.com/jobs/1",

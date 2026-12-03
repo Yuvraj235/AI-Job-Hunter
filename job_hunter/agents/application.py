@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from job_hunter.agents.base import AgentService
+from job_hunter.candidate_facts import link_source, verified_links, verified_value
 from job_hunter.config import get_settings
 from job_hunter.policy import application_gate_report, is_forbidden_application_url
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
@@ -14,23 +15,33 @@ except ImportError:  # pragma: no cover - defensive
         return None
 
 
+def _fact_answer(profile: dict, field: str) -> dict[str, str]:
+    value, source = verified_value(profile, field)
+    if source in {"cv", "candidate_confirmed"}:
+        return {"value": value, "source": source}
+    return {
+        "value": "",
+        "source": "manual_required",
+        "note": f"The {field.replace('_', ' ')} was not read from the CV or confirmed by you; answer personally.",
+    }
+
+
 def standard_answers(profile: dict, job: dict) -> dict[str, dict[str, str]]:
     """Truthful answers from the CV and the candidate's stated policy; unknowns stay manual.
 
     A value is labelled ``cv`` only when the import recorded that it was read from the CV
-    text (``field_provenance``); configured fallbacks never pose as CV facts.
+    text (``field_provenance``), or ``candidate_confirmed`` when the candidate confirmed it.
+    Configured fallbacks (a default city or profile link) are never used.
     """
-    links = profile.get("links") or {}
-    provenance = dict(profile.get("field_provenance") or {})
-    link_provenance = dict(provenance.get("links") or {})
     confirmed = candidate_confirmed_answers(profile)
+    location_value, location_source = verified_value(profile, "location")
     answers: dict[str, dict[str, str]] = {
-        "full_name": {"value": str(profile.get("full_name") or ""), "source": "cv"},
-        "email": {"value": str(profile.get("email") or ""), "source": "cv"},
-        "phone": {"value": str(profile.get("phone") or ""), "source": "cv"},
+        "full_name": _fact_answer(profile, "full_name"),
+        "email": _fact_answer(profile, "email"),
+        "phone": _fact_answer(profile, "phone"),
         "location": (
-            {"value": str(profile.get("location") or ""), "source": "cv"}
-            if provenance.get("location") == "cv"
+            {"value": location_value, "source": location_source}
+            if location_source in {"cv", "candidate_confirmed"}
             else {"value": confirmed["location"], "source": "candidate_policy"}
         ),
         "current_country": {"value": confirmed["current_country"], "source": "candidate_policy"},
@@ -43,11 +54,10 @@ def standard_answers(profile: dict, job: dict) -> dict[str, dict[str, str]]:
     if "willing_to_relocate" in confirmed:
         answers["willing_to_relocate"] = {"value": confirmed["willing_to_relocate"], "source": "candidate_policy"}
     for key in ("linkedin", "github", "website"):
-        if not links.get(key):
-            continue
-        if link_provenance.get(key) == "cv":
-            answers[key] = {"value": str(links[key]), "source": "cv"}
-        else:
+        source = link_source(profile, key)
+        if source in {"cv", "candidate_confirmed"}:
+            answers[key] = {"value": verified_links(profile)[key], "source": source}
+        elif source == "unverified":
             answers[key] = {
                 "value": "",
                 "source": "manual_required",
@@ -127,6 +137,11 @@ class ApplicationAgent(AgentService):
         claim_violations = validate_application_truth(
             cover_letter=letter["text"], answers=answers, profile=profile, job=job, research=research
         )
+        tailored_truth = dict(tailoring.get("truth_check") or {})
+        if tailoring.get("files") and not tailored_truth.get("passed", False):
+            claim_violations += [
+                f"Tailored CV: {item}" for item in tailored_truth.get("violations") or ["truth check did not pass"]
+            ]
         if claim_violations:
             # Any unsupported candidate claim blocks readiness; nothing is prepared or stored.
             return AgentOutcome(

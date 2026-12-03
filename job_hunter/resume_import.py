@@ -111,6 +111,8 @@ def _list_items(lines: list[str]) -> list[str]:
     ]
 
 
+# The candidate's known profile URLs. They are used only to *recognise* a link that the CV
+# text itself contains; a link that is not in the CV is never added to the profile.
 DEFAULT_LINKS = {
     "linkedin": "https://www.linkedin.com/in/yuvrajpratapsingh23",
     "github": "https://github.com/Yuvraj235",
@@ -123,12 +125,22 @@ LINK_PATTERNS = {
 }
 
 
+UNVERIFIED_REFERENCE = {
+    "verified": False,
+    "verification": "unverified_configured_reference",
+    "use_in_candidate_materials": False,
+}
+
+
 def _bare(url: str) -> str:
     return re.sub(r"^https?://(?:www\.)?", "", url.casefold()).rstrip("/")
 
 
 def _cv_links(text: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Profile links with provenance: "cv" when the link text appears in the CV itself."""
+    """Profile links read from the CV text, with provenance ("cv"; "missing" when absent).
+
+    A configured link is never inserted when the CV does not contain it (Codex review item 6).
+    """
     lowered = (text or "").casefold()
     links: dict[str, str] = {}
     provenance: dict[str, str] = {}
@@ -146,7 +158,7 @@ def _cv_links(text: str) -> tuple[dict[str, str], dict[str, str]]:
             )
             provenance[key] = "cv"
         else:
-            links[key], provenance[key] = default, "configured_default"
+            provenance[key] = "missing"
     return links, provenance
 
 
@@ -218,14 +230,16 @@ def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[s
             "headline": "cv" if len(lines) > 1 else "missing",
             "email": "cv" if email_match else "missing",
             "phone": "cv" if phone_match else "missing",
-            "location": "cv" if location else "default_assumption",
+            "location": "cv" if location else "missing",
             "links": link_provenance,
         },
         "full_name": lines[0] if lines else "",
         "headline": lines[1] if len(lines) > 1 else "",
         "email": email_match.group(0) if email_match else "",
         "phone": phone_match.group(0).strip() if phone_match else "",
-        "location": location or "Noida, India",
+        # No fallback city: a location is used only when the CV states it or the candidate
+        # confirms it (``candidate_confirmed``).
+        "location": location,
         "summary": summary,
         "skill_groups": skill_groups,
         "skills": sorted(
@@ -246,19 +260,25 @@ def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[s
             },
             {
                 "kind": "linkedin_read_only_snapshot",
-                "url": links["linkedin"],
+                "url": links.get("linkedin", ""),
                 "authoritative": False,
                 "automation_allowed": False,
-                "verified_fields": ["headline", "about_summary", "top_skills"],
+                "verified": False,
+                "verified_fields": [],
             },
             {
                 "kind": "github_public_profile",
-                "url": links["github"],
+                "url": links.get("github", ""),
                 "authoritative": False,
                 "automation_allowed": False,
+                "verified": False,
             },
         ],
+        # Configured reference notes, kept for provenance only. They were not verified against
+        # the live LinkedIn or GitHub pages and are never used as candidate facts in a CV,
+        # letter, email, answer or form.
         "linkedin_snapshot": {
+            **UNVERIFIED_REFERENCE,
             "headline": "Artificial Intelligence Engineer @REDACTED-EMPLOYER | LLMs · Multi-Agent Systems · RAG · Deep Learning · Full-Stack AI Products",
             "about_summary": "Builds production-grade AI systems for healthcare, legal tech, manufacturing, and defense; focuses on multi-agent workflows, LLM/RAG applications, computer vision, and MLOps.",
             "top_skills": [
@@ -268,36 +288,39 @@ def extract_profile(text: str, relative_resume_path: str, sha256: str) -> dict[s
                 "Large Language Models",
                 "GitHub Copilot",
             ],
-            "source_url": links["linkedin"],
-            "read_only_checked": True,
+            "source_url": DEFAULT_LINKS["linkedin"],
+            "read_only_checked": False,
             "private_analytics_excluded": True,
         },
         "github_portfolio": [
-            {
-                "name": "Lex-Indic",
-                "url": "https://github.com/Yuvraj235/Lex-Indic-legal",
-                "evidence": "Public repository README describes an Indian legal-tech assistant and BNS transition engine.",
-            },
-            {
-                "name": "ColonAI",
-                "url": "https://github.com/Yuvraj235/Agentic_Multimodal_Colon_Cancer_AI",
-                "evidence": "Public repository README describes a multimodal colon-cancer screening research project with uncertainty handling.",
-            },
-            {
-                "name": "Black personal agent",
-                "url": "https://github.com/Yuvraj235/black-agent",
-                "evidence": "Public repository README describes a Telegram-controlled personal Mac agent with confirmation gates.",
-            },
-            {
-                "name": "Surface Metal Detection",
-                "url": "https://github.com/Yuvraj235/Surface-Metal-Detection",
-                "evidence": "Public repository description identifies a machine-learning metal defect detection project.",
-            },
-            {
-                "name": "Resume matching engine",
-                "url": "https://github.com/Yuvraj235/Build-a-Resume-Matching-Engine_RedRobAI",
-                "evidence": "Public repository title identifies a resume-matching project; implementation details not yet verified.",
-            },
+            {**UNVERIFIED_REFERENCE, **item}
+            for item in (
+                {
+                    "name": "Lex-Indic",
+                    "url": "https://github.com/Yuvraj235/Lex-Indic-legal",
+                    "note": "Configured description: an Indian legal-tech assistant and BNS transition engine.",
+                },
+                {
+                    "name": "ColonAI",
+                    "url": "https://github.com/Yuvraj235/Agentic_Multimodal_Colon_Cancer_AI",
+                    "note": "Configured description: a multimodal colon-cancer screening research project.",
+                },
+                {
+                    "name": "Black personal agent",
+                    "url": "https://github.com/Yuvraj235/black-agent",
+                    "note": "Configured description: a Telegram-controlled personal Mac agent with confirmation gates.",
+                },
+                {
+                    "name": "Surface Metal Detection",
+                    "url": "https://github.com/Yuvraj235/Surface-Metal-Detection",
+                    "note": "Configured description: a machine-learning metal defect detection project.",
+                },
+                {
+                    "name": "Resume matching engine",
+                    "url": "https://github.com/Yuvraj235/Build-a-Resume-Matching-Engine_RedRobAI",
+                    "note": "Configured description: a resume-matching project.",
+                },
+            )
         ],
         "candidate_policy": {
             "physical_base_country": "India",
@@ -339,6 +362,9 @@ def import_resume(path: Path | str, session: Session) -> CandidateProfile:
     if record is None:
         record = CandidateProfile(id=1)
         session.add(record)
+    previous_confirmed = dict((record.payload or {}).get("candidate_confirmed") or {})
+    if previous_confirmed:
+        profile["candidate_confirmed"] = previous_confirmed  # The candidate's own confirmations survive.
     record.full_name = profile.get("full_name", "")
     record.email = profile.get("email", "")
     record.location = profile.get("location", "")

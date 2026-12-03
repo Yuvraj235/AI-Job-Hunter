@@ -12,8 +12,25 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
+from job_hunter.candidate_facts import (
+    location_for_letters,
+    verified_links,
+    verified_value,
+)
+from job_hunter.candidate_facts import (
+    verified_location as verified_city,
+)
 from job_hunter.cv_tailor import group_projects, merge_wrapped_lines
 from job_hunter.taxonomy import TECH_ALIASES, detect_tech
+
+# Fixed outreach sentences. ``truth.validate_outreach`` accepts only these templates.
+VACANCY_ASK = "I am writing about the {title} opening."
+SPECULATIVE_ASK = "I am writing to ask whether {company} is considering AI/ML engineers for current or future roles."
+VACANCY_CLOSE = "Would you consider me for the {title} role? My CV is attached."
+SPECULATIVE_CLOSE = (
+    "If there is a relevant current or future opening, I would be grateful to be considered. My CV is attached."
+)
+OUTREACH_LINK_KEYS = ("github", "website", "portfolio")
 
 AI_HOOK_RE = re.compile(
     r"\b(?:ai|artificial intelligence|machine learning|ml|llms?|language models?|agents?|agentic|"
@@ -57,7 +74,8 @@ def _strip_leading_heading(sentence: str) -> str:
 
 
 def _first_name(profile: dict[str, Any]) -> str:
-    return str(profile.get("full_name") or "").strip()
+    """The candidate's name as read from the CV (or confirmed by them)."""
+    return verified_value(profile, "full_name")[0]
 
 
 def _degree_line(profile: dict[str, Any]) -> str:
@@ -93,13 +111,17 @@ def cv_role_label(profile: dict[str, Any]) -> str:
 
 
 def verified_location(profile: dict[str, Any]) -> str:
-    """CV location only when it was read from the CV; otherwise the candidate's stated country."""
-    provenance = dict(profile.get("field_provenance") or {})
-    location = str(profile.get("location") or "").strip()
-    if location and provenance.get("location") == "cv":
-        return location
-    policy = dict(profile.get("candidate_policy") or {})
-    return str(policy.get("physical_base_country") or "India")
+    """The CV's (or candidate-confirmed) location; otherwise the candidate's stated country.
+
+    A configured fallback city (e.g. "Noida") is never used.
+    """
+    return location_for_letters(profile)
+
+
+def outreach_links(profile: dict[str, Any]) -> list[str]:
+    """Portfolio links an email may list: read from the CV text or confirmed by the candidate."""
+    links = verified_links(profile)
+    return [links[key] for key in OUTREACH_LINK_KEYS if links.get(key)]
 
 
 def _article(label: str) -> str:
@@ -237,25 +259,24 @@ def compose_outreach(
     name = _first_name(profile)
     highlights = pick_highlights(profile, job or {"title": "AI engineer", "description": hook["quote"]})
     degree = _degree_line(profile)
-    label = cv_role_label(profile) or "engineer"
+    label = cv_role_label(profile)  # Only a title stated in the CV; no generic fallback label.
     greeting_name = str(contact.get("name") or "").strip()
     greeting = f"Dear {greeting_name}," if greeting_name else f"Dear {company} team,"
     host = urlparse(hook["url"]).hostname or ""
     if mode == "vacancy" and job:
         subject = f"Application: {job.get('title', '')} — {name}"
-        ask = f"I am writing about the {job.get('title', '')} opening."
-        close = f"Would you consider me for the {job.get('title', '')} role? My CV is attached."
+        ask = VACANCY_ASK.format(title=job.get("title", ""))
+        close = VACANCY_CLOSE.format(title=job.get("title", ""))
     else:
         subject = f"AI/ML engineer interested in {company} — {name}"
-        ask = f"I am writing to ask whether {company} is considering AI/ML engineers for current or future roles."
-        close = "If there is a relevant current or future opening, I would be grateful to be considered. My CV is attached."
-    links = " · ".join(
-        link for key, link in (profile.get("links") or {}).items() if link and key in {"github", "website"}
-    )
+        ask = SPECULATIVE_ASK.format(company=company)
+        close = SPECULATIVE_CLOSE
+    links = " · ".join(outreach_links(profile))
+    identity = f"{_article(label)} {label} based in" if label else "based in"
     lines = [
         greeting,
         "",
-        f"I am {name}, {_article(label)} {label} based in {verified_location(profile)}"
+        f"I am {name}, {identity} {verified_location(profile)}"
         + (f" ({degree})." if degree else ".")
         + f" {ask}",
         "",
@@ -263,7 +284,7 @@ def compose_outreach(
     ]
     if highlights:
         lines += ["", "Relevant work from my CV:"] + [f"- {item}" for item in highlights]
-    lines += ["", close, "", "Kind regards,", name, str(profile.get("email") or "")]
+    lines += ["", close, "", "Kind regards,", name, verified_value(profile, "email")[0]]
     if links:
         lines.append(links)
     body = "\n".join(line for line in lines if line is not None)
@@ -279,11 +300,12 @@ def compose_outreach(
 def check_claims(text: str, *, profile: dict[str, Any], sources: list[str]) -> list[str]:
     """Return violations: numbers or technologies not present in the CV or quoted sources."""
     cv_text = " ".join(
-        [str(profile.get(key) or "") for key in ("full_name", "summary", "location", "email", "phone", "headline")]
+        [verified_value(profile, key)[0] for key in ("full_name", "email", "phone", "headline")]
+        + [str(profile.get("summary") or ""), verified_city(profile)]
         + [str(item) for item in profile.get("skills") or []]
         + [str(item) for item in profile.get("projects") or []]
         + [str(item) for item in profile.get("education") or []]
-        + [str(link) for link in (profile.get("links") or {}).values()]
+        + list(verified_links(profile).values())
         + [f"{r.get('title', '')} {r.get('company', '')} {r.get('dates', '')} {' '.join(r.get('bullets', []))}" for r in profile.get("experience") or []]
     )
     allowed = " ".join([cv_text, *sources])

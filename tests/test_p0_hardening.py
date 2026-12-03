@@ -39,6 +39,9 @@ NO_STOP = {"emergency_stop": False}
 def _job(**overrides):
     base = {
         "title": "AI Engineer",
+        "company": "Example AI",
+        # The employer's own domain: evidence is trusted only from here or a verified board.
+        "company_url": "https://example.ai",
         "description": "",
         "location": "Remote",
         "remote_type": "remote",
@@ -284,6 +287,7 @@ def _role_level_item(**overrides):
         "source": "employer_careers_page",
         "page_type": "job_posting",
         "role_level": True,
+        "page_title": "Junior AI Engineer",
         "retrieved_at": now_iso(),
         "confidence": 0.9,
     }
@@ -637,12 +641,12 @@ def test_unsupported_application_answers_are_reported(answers, phrase):
 def test_configured_fallbacks_never_pose_as_cv_facts():
     text = "Test Candidate\nAI Engineer\ncandidate@example.com\nPROFESSIONAL SUMMARY\nAI engineer."
     profile = extract_profile(text, "resumes/x.pdf", "a" * 64)
-    assert profile["field_provenance"]["location"] == "default_assumption"
-    assert set(profile["field_provenance"]["links"].values()) == {"configured_default"}
+    # Codex review item 6: configured fallbacks are not inserted at all (not even labelled).
+    assert profile["field_provenance"]["location"] == "missing" and profile["location"] == ""
+    assert set(profile["field_provenance"]["links"].values()) == {"missing"} and profile["links"] == {}
     answers = standard_answers(profile, {})
     assert answers["location"] == {"value": "India", "source": "candidate_policy"}
-    assert all(answers[key]["source"] == "manual_required" and not answers[key]["value"]
-               for key in ("linkedin", "github", "website"))
+    assert not any(key in answers for key in ("linkedin", "github", "website"))
     letter = compose_cover_letter(profile, {"title": "Junior AI Engineer", "company": "X"}, {})["text"]
     assert "Noida" not in letter and "based in India" in letter
 
