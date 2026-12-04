@@ -393,10 +393,10 @@ async def test_user_confirmation_through_the_api_verifies_only_that_board(env, m
     result = await api.set_official_application_url(
         job.id, session, {"url": url, "confirmed_open": True, "confirmed_employer_identity": True}
     )
-    assert result["identity_recorded"] == "ats_board:greenhouse:exacareers"
+    assert result["identity_recorded"] == "ats_board:greenhouse:exa-careers"  # board keys keep punctuation now
     boards = identity_snapshot(session, "Example AI")["boards"]
     assert [(b["provider"], b["slug"], b["basis"], b["verified_by"]) for b in boards] == [
-        ("greenhouse", "exacareers", "user_confirmed", "local_user")
+        ("greenhouse", "exa-careers", "user_confirmed", "local_user")
     ]
     assert url_origin(url, as_job(url)) == "ats"
     # ...and only that board: another slug on the same provider is still unverified.

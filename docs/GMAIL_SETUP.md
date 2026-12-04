@@ -1,6 +1,6 @@
 # Gmail setup (optional)
 
-Gmail is used for **drafts**. Sending exists in code but is blocked unless you deliberately enable it (see the last section). Nothing is ever reported as sent unless the Gmail API returns the message with the `SENT` label.
+Gmail is used for **preview drafts**. Sending exists in code but is blocked unless you deliberately enable it (see section 4). Nothing is ever reported as sent unless the Gmail API returns the message with the `SENT` label.
 
 ## 1. Create an OAuth client (once)
 
@@ -18,37 +18,100 @@ Gmail is used for **drafts**. Sending exists in code but is blocked unless you d
 
 ## 2. Connect
 
-Dashboard → **Applications & outreach** → **Connect Gmail**. Google shows the requested scopes; approve. The refresh token is saved to the private Docker volume at `PRIVATE_DATA_DIR/google/gmail-token.json` (directory 700, file 600). It is never logged or committed. To disconnect, revoke the app at <https://myaccount.google.com/permissions> and delete that file.
+Sign in to the dashboard → **Applications & outreach** → **Connect Gmail** → **Open Google consent**. The link carries a single-use ticket valid for two minutes, because a browser navigation cannot carry the API's bearer token. Google shows the requested scopes; approve. The refresh token is saved to the private Docker volume at `PRIVATE_DATA_DIR/google/gmail-token.json` (directory 700, file 600). It is never logged or committed. To disconnect, revoke the app at <https://myaccount.google.com/permissions> and delete that file.
 
 ## 3. Create a draft
 
 Open an outreach packet → read the recipient, message, evidence and attachment → record the local review → **Create Gmail draft (unsent)**. The review is tied to the exact recipient, subject, body and resume bytes. Any change requires another review. The Gmail draft includes the job's **tailored CV PDF** when available (otherwise the original CV). The draft ID is stored on the packet. Creating a draft never sends anything.
 
+The draft is a **preview** in your mailbox. It is never what gets sent: anyone or anything holding a Gmail grant can edit a draft after the app checked it, and Gmail offers no conditional (versioned) draft send. So checking a draft can never bind what `drafts.send` would send.
+
 ## 4. Sending (disabled by default)
 
-Sending a draft requires **all** of:
+Sending requires **all** of:
 
-* `DRY_RUN=false` and `EMAIL_SEND_ENABLED=true` in `.env` (and `FOLLOW_UP_SEND_ENABLED=true` for follow-ups),
-* emergency stop off and the daily cap not reached,
-* an approval you recorded in the dashboard (**Approve this exact content**) — editing the packet or its resume afterwards invalidates it,
-* the recipient published by the employer's independently verified identity (see `docs/APPLICATION_WORKFLOW.md`).
+* `DRY_RUN=false` and `EMAIL_SEND_ENABLED=true` in `.env` (and `FOLLOW_UP_SEND_ENABLED=true` for follow-ups);
+* emergency stop off and the daily cap not reached;
+* an approval you recorded in the dashboard (**Approve this exact content**). Editing the packet or its resume afterwards invalidates it;
+* the recipient published by the employer's independently verified, unexpired identity (see `docs/APPLICATION_WORKFLOW.md`);
+* an owner session: `send` is an owner-only API scope that no service token can hold.
 
-Sending is serialized with withdrawal through a durable state machine (`job_hunter/email_dispatch.py`, table `email_dispatches`):
+### What is sent: the approved bytes, never the draft
 
-1. **Reserve** (`APPROVED` → `SENDING`): one write-locked transaction re-reads the packet and runs every check above against the database. A withdrawal, dismissal, revocation or edit that committed first wins: nothing is reserved and nothing is sent. Only one active dispatch per email can exist (a partial unique index enforces it).
-2. **Verify the draft**: the app reads the Gmail draft and checks its recipient, subject, body and attachment against the approved packet. A changed Gmail draft releases the reservation.
-3. **Begin** (`reserved` → `dispatching`): the Gmail client itself performs this second locked compare-and-set immediately before calling `drafts.send`, re-checking approval, content, draft, switches, emergency stop, gates and recipient identity. A withdrawal that landed after the reservation cancels it here, so Gmail is never called. The client refuses anything but a live reservation (a permission decision or a reused, forged or expired reservation is refused).
-4. **Outcome**: `SENT` only when Gmail confirms the SENT label. A definite refusal (401, 403, 429, no connection) returns the packet to `APPROVED` (or `DISMISSED` if it was withdrawn meanwhile); anything else is `SEND_UNCERTAIN` and is **never retried automatically**.
+1. The app builds one RFC 5322 message from the approved packet (`job_hunter/outbound_email.py`).
+   * It contains exactly one plain recipient, the subject, the body and the approved attachment
+     bytes.
+   * It has a fixed `Date`, a unique `Message-ID` (`<jh-<token>@job-hunter.invalid>`) and a
+     deterministic MIME boundary.
+   * The only headers are `To`, `Subject`, `Date`, `Message-ID` and the MIME headers. There is
+     no Cc, Bcc or Reply-To.
+2. The bytes are parsed again and checked against the approved recipient, subject, body and
+   attachment hash.
+3. Their SHA-256 is recorded in `email_dispatches.rfc822_sha256`.
+4. These exact bytes are sent with Gmail's `messages.send` (the `gmail.compose` scope is enough).
+   * The Gmail client refuses to send without the hand-off ticket that the state machine issues
+     for exactly that digest.
+   * `drafts.send` is no longer used anywhere.
+5. The preview draft is checked after the reservation and before the message is rendered:
+   * If it no longer matches the approved packet, the reservation is released, the send is
+     refused (409), and nothing is sent.
+   * After a successful send, the draft is deleted if it still matches, so sending it by hand
+     cannot duplicate the email.
+   * If it was edited, it is kept and flagged `kept_changed`; its content was **not** sent.
 
-Withdrawing (`POST /api/v1/applications/{id}/withdraw`, dismissing, revoking the approval, closing the job or a failed gate) answers truthfully: `prevented: true` only if nothing was or can be handed to Gmail; once dispatch began it says the email may already be with Gmail and cannot be recalled, revokes the approvals and records the request.
+### Serialization with withdrawal and the emergency stop
 
-Recovery and uncertainty:
+The send runs through a durable state machine (`job_hunter/email_dispatch.py`, table `email_dispatches`):
 
-* `POST /api/v1/email-dispatches/recover` (also run before every send): a reservation whose 5-minute lease expired before dispatch began is released as not sent; a dispatch interrupted after it began (10-minute lease) becomes `SEND_UNCERTAIN`.
-* `POST /api/v1/applications/{id}/reconcile-send` checks Gmail read-only: a draft that still exists was not sent; a message with the SENT label was. Otherwise it stays uncertain.
-* `POST /api/v1/applications/{id}/resolve-send` with `{"outcome": "sent" | "not_sent"}` records your own check of the Sent folder; `not_sent` revokes the approval, so re-approve before any retry.
+1. **Reserve** (`APPROVED` → `SENDING`, dispatch `reserved`).
+   * One write-locked transaction re-runs every check against the database.
+   * A withdrawal, dismissal, revocation or edit that committed first wins, and nothing is
+     reserved.
+   * Only one active dispatch per email can exist (enforced by a partial unique index).
+2. **Begin** (`reserved` → `dispatching`). The exact message is rendered and its digest recorded.
+3. **Hand-off.** This is ONE write-locked transaction held across the Gmail request. In order:
+   1. the final check (withdrawal, emergency stop, approval of exactly this content, switches,
+      gates, verified recipient, unchanged bytes);
+   2. a durable, fsync'd hand-off marker file;
+   3. the request;
+   4. recording the outcome.
 
-Every step (approval, reservation, start of dispatch, outcome, failure, cancellation, withdrawal) is an audit event. Replies (with reply tracking on) are detected per thread from senders other than you, mark the packet `REPLY_RECEIVED` and cancel pending follow-ups.
+**Point of no return:** the moment the hand-off's final check has passed and its marker is
+written.
+
+* A withdrawal or emergency stop that commits *before* that point (after reserve, after begin,
+  or just before the request) cancels the dispatch, and Gmail is never called. The response
+  says `prevented: true`.
+* One that arrives *during* the request waits for the write lock. It is then told the truth:
+  * the email was sent; or
+  * the outcome is uncertain (`prevented: false`, listed under `not_prevented`).
+* No withdrawal is ever reported as having prevented an email that was handed to Gmail.
+
+The write lock is held for at most the Gmail request (HTTP timeout 20 s). Other writers wait up
+to `busy_timeout` (30 s) and retry, so the wait is bounded.
+
+### Outcomes and recovery
+
+* **`SENT`:** only when Gmail returns the message with the `SENT` label.
+* **Definite refusal** (401, 403, 429, no connection): nothing was sent. The packet returns to
+  `APPROVED`, or to `DISMISSED` if it was withdrawn meanwhile.
+* **Anything else:** `SEND_UNCERTAIN`. It is **never retried automatically**.
+* **Crash recovery** (`POST /api/v1/email-dispatches/recover`, also run before every send):
+  * A `dispatching` row **without** a marker never reached Gmail, and is expired as not sent.
+  * A row **with** a marker may have been sent, and becomes `SEND_UNCERTAIN`.
+* **`POST /api/v1/applications/{id}/reconcile-send`** searches your Sent mail for the unique
+  `Message-ID`. A match proves it was sent.
+  * This needs the optional read-only scope (`GMAIL_REPLY_TRACKING_ENABLED=true`, then reconnect).
+  * Absence never proves "not sent".
+* **`POST /api/v1/applications/{id}/resolve-send`** with `{"outcome": "sent" | "not_sent"}`
+  records your own check of the Sent folder. `not_sent` revokes the approval, so re-approve
+  before any retry.
+
+Every step is an audit event: approval, reservation, begin with the message digest, hand-off,
+outcome, cancellation, withdrawal, and draft cleanup.
+
+With reply tracking on, replies are detected per thread from senders other than you. A reply
+marks the packet `REPLY_RECEIVED` and cancels pending follow-ups.
 
 ## Troubleshooting
 
@@ -57,4 +120,6 @@ Every step (approval, reservation, start of dispatch, outcome, failure, cancella
 | `redirect_uri_mismatch` | The redirect URI in Google must match `GOOGLE_OAUTH_REDIRECT_URI` exactly |
 | "did not return an offline refresh token" | Remove the app from your Google account permissions and connect again |
 | Reconnect needed every 7 days | The OAuth app is in Testing; publish it for your own use or reconnect |
-| Reply check says read-only scope missing | Set `GMAIL_REPLY_TRACKING_ENABLED=true`, restart, reconnect |
+| Reply check or reconcile says read-only scope missing | Set `GMAIL_REPLY_TRACKING_ENABLED=true`, restart, reconnect (or resolve the send yourself) |
+| Send refused: "draft changed after review" | The preview draft was edited in Gmail. Update the packet locally, review and approve again |
+| "Connect link is missing, used or expired" | Click **Connect Gmail** again; each link works once, for two minutes |

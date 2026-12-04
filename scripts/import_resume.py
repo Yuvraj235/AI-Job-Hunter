@@ -1,3 +1,8 @@
+"""Import the CV through the running API (needs an owner session token in JOB_HUNTER_API_TOKEN,
+because importing changes the candidate profile), or directly into the database when the API is
+not running. The dashboard's upload is the simpler route while the API is up."""
+
+import os
 from pathlib import Path
 
 import httpx
@@ -12,6 +17,7 @@ def main() -> None:
             response = httpx.post(
                 "http://127.0.0.1:8000/api/v1/profile/import",
                 files={"file": (resume.name, source, "application/pdf")},
+                headers={"Authorization": f"Bearer {os.getenv('JOB_HUNTER_API_TOKEN', '').strip()}"},
                 timeout=60,
             )
     except httpx.ConnectError:
@@ -24,6 +30,11 @@ def main() -> None:
             print(f"Imported {profile.full_name}; resume hash {profile.resume_hash[:16]}…")
             print(f"Private profile saved at {profile.resume_path}")
         return
+    if response.status_code in {401, 403}:
+        raise SystemExit(
+            "The API needs the owner's session to import a CV. Upload it from the dashboard instead "
+            "(sign in at http://localhost:8501)."
+        )
     response.raise_for_status()
     result = response.json()
     print(f"Imported {result['full_name']}; resume hash {result['resume_hash'][:16]}…")

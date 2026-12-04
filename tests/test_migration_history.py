@@ -1,0 +1,347 @@
+"""P1: migrations 04/05 keep security and audit history through rollback and re-upgrade.
+
+Every test runs Alembic against its own temporary SQLite file (never the live database):
+upgrade, insert history, downgrade, check that nothing was deleted, re-upgrade, check that
+everything is back. Also covers the refusal cases, the schema constraints, the schema guard the
+API applies at startup, the verified pre-migration backup and the opt-in container entrypoint.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+import subprocess
+from pathlib import Path
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine
+
+from job_hunter.config import Settings, get_settings
+from job_hunter.database import SCHEMA_HEAD, SchemaMismatch, require_current_schema, schema_revision
+from job_hunter.db_backup import BackupError, backup_database
+
+ROOT = Path(__file__).resolve().parents[1]
+NOW = "2026-12-04 10:00:00.000000"
+
+
+@pytest.fixture()
+def alembic_db(tmp_path, monkeypatch):
+    db = tmp_path / "migration.sqlite3"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db}")
+    get_settings.cache_clear()
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    yield config, db
+    get_settings.cache_clear()
+
+
+def _connect(db: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(db)
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+def _insert(con: sqlite3.Connection, table: str, **values) -> int:
+    """Insert a row, filling NOT NULL columns without a default with neutral values."""
+    for _cid, name, kind, notnull, default, pk in con.execute(f'PRAGMA table_info("{table}")'):
+        if name in values or pk or not notnull or default is not None:
+            continue
+        kind = (kind or "").upper()
+        values[name] = (NOW if "DATE" in kind or "TIME" in kind else 0 if any(t in kind for t in ("INT", "BOOL", "FLOAT", "NUM"))
+                        else "{}" if "JSON" in kind else "x")
+    columns = ", ".join(values)
+    marks = ", ".join("?" for _ in values)
+    cursor = con.execute(f'INSERT INTO "{table}" ({columns}) VALUES ({marks})', tuple(values.values()))
+    return int(cursor.lastrowid)
+
+
+def _tables(db: Path) -> set[str]:
+    with sqlite3.connect(db) as con:
+        return {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def _rows(db: Path, table: str, order: str = "id") -> list[tuple]:
+    with sqlite3.connect(db) as con:
+        return con.execute(f'SELECT * FROM "{table}" ORDER BY {order}').fetchall()
+
+
+def _revision(db: Path) -> str:
+    with sqlite3.connect(db) as con:
+        return con.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+
+
+def _security_history(db: Path) -> dict[str, int]:
+    """Identity links (a root domain and a board derived from it) and a dispatched send."""
+    with _connect(db) as con:
+        job = _insert(con, "jobs", fingerprint="fp-1", title="AI Engineer", company="Acme")
+        application = _insert(con, "applications", job_id=job, channel="local_email_draft", status="SENT")
+        domain = _insert(con, "employer_identity_links", company_key="acme", company="Acme", kind="domain",
+                         value="acme.ai", status="verified", basis="user_confirmed", verified_at=NOW,
+                         expires_at="2027-12-04 10:00:00.000000", created_at=NOW)
+        _insert(con, "employer_identity_links", company_key="acme", company="Acme", kind="ats_board",
+                value="lever:acme", status="revoked", basis="linked_from_verified_domain", parent_id=domain,
+                verified_at=NOW, expires_at="2027-03-04 10:00:00.000000", created_at=NOW, revoked_by="cascade")
+        _insert(con, "email_dispatches", application_id=application, attempt=1, state="dispatched",
+                reservation_token="tok-1", rfc822_sha256="a" * 64, provider_message_id="m-1",
+                reserved_at=NOW, lease_expires_at=NOW)
+    return {"job": job, "application": application, "domain": domain}
+
+
+# ----------------------------------------------------------------------------- head and guard
+def test_the_code_schema_head_is_the_alembic_head(alembic_db):
+    config, _db = alembic_db
+    assert ScriptDirectory.from_config(config).get_current_head() == SCHEMA_HEAD
+
+
+def test_the_api_refuses_a_schema_that_is_not_the_head(alembic_db):
+    config, db = alembic_db
+    engine = create_engine(f"sqlite:///{db}")
+    assert schema_revision(engine) == (False, None, True)
+    require_current_schema(engine)  # an empty database is created and stamped by init_db
+    command.upgrade(config, "20261204_04")
+    with pytest.raises(SchemaMismatch, match="20261204_04"):
+        require_current_schema(engine)
+    command.upgrade(config, "head")
+    require_current_schema(engine)
+    engine.dispose()
+
+
+# ------------------------------------------------------------------------- 04: archive/restore
+def test_04_rollback_archives_history_and_re_upgrade_restores_it(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    _security_history(db)
+    links, dispatches = _rows(db, "employer_identity_links"), _rows(db, "email_dispatches")
+
+    command.downgrade(config, "20261202_03")
+    tables = _tables(db)
+    assert {"employer_identity_links", "email_dispatches"}.isdisjoint(tables)
+    assert _rows(db, "archived_20261204_04_employer_identity_links") == links
+    assert _rows(db, "archived_20261204_04_email_dispatches") == dispatches
+
+    command.upgrade(config, "20261204_04")
+    assert _rows(db, "employer_identity_links") == links
+    assert _rows(db, "email_dispatches") == dispatches
+    assert not {name for name in _tables(db) if name.startswith("archived_20261204_04")}
+
+
+@pytest.mark.parametrize("state", ["reserved", "dispatching", "uncertain"])
+def test_04_rollback_refuses_while_a_send_is_unresolved(alembic_db, state):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    ids = _security_history(db)
+    with _connect(db) as con:
+        other = _insert(con, "applications", job_id=ids["job"], channel="speculative_email", status="SENDING")
+        _insert(con, "email_dispatches", application_id=other, attempt=1, state=state, reservation_token="tok-2",
+                reserved_at=NOW, lease_expires_at=NOW)
+    with pytest.raises(RuntimeError, match="Refusing to downgrade"):
+        command.downgrade(config, "20261202_03")
+    assert _revision(db) == "20261204_04"
+    assert {"employer_identity_links", "email_dispatches"} <= _tables(db)
+
+
+def test_04_rollback_refuses_while_a_packet_is_sending(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    ids = _security_history(db)
+    with _connect(db) as con:
+        _insert(con, "applications", job_id=ids["job"], channel="speculative_email", status="SEND_UNCERTAIN")
+    with pytest.raises(RuntimeError, match="unresolved send"):
+        command.downgrade(config, "20261202_03")
+    assert _revision(db) == "20261204_04"
+
+
+def test_04_constraints_protect_identity_and_dispatch_history(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    ids = _security_history(db)
+    con = _connect(db)
+    bad_rows = [
+        ("email_dispatches", {"application_id": ids["application"], "attempt": 2, "state": "bogus",
+                              "reservation_token": "t3", "reserved_at": NOW, "lease_expires_at": NOW}),
+        ("email_dispatches", {"application_id": ids["application"], "attempt": 0, "state": "failed",
+                              "reservation_token": "t4", "reserved_at": NOW, "lease_expires_at": NOW}),
+        ("email_dispatches", {"application_id": ids["application"], "attempt": 3, "state": "dispatched",
+                              "reservation_token": "t5", "reserved_at": NOW, "lease_expires_at": NOW}),
+        ("email_dispatches", {"application_id": 999, "attempt": 1, "state": "failed",
+                              "reservation_token": "t6", "reserved_at": NOW, "lease_expires_at": NOW}),
+        ("employer_identity_links", {"company_key": "acme", "kind": "domain", "value": "x.ai", "status": "maybe",
+                                     "basis": "user_confirmed", "verified_at": NOW, "expires_at": NOW, "created_at": NOW}),
+        ("employer_identity_links", {"company_key": "acme", "kind": "ats_board", "value": "ashby:acme",
+                                     "status": "verified", "basis": "linked_from_verified_domain",
+                                     "verified_at": NOW, "expires_at": NOW, "created_at": NOW}),
+        ("employer_identity_links", {"company_key": "acme", "kind": "email", "value": "x", "status": "verified",
+                                     "basis": "user_confirmed", "verified_at": NOW, "expires_at": NOW, "created_at": NOW}),
+        ("employer_identity_links", {"company_key": "acme", "kind": "ats_board", "value": "x:y", "status": "verified",
+                                     "basis": "linked_from_verified_domain", "parent_id": 999,
+                                     "verified_at": NOW, "expires_at": NOW, "created_at": NOW}),
+    ]
+    for table, values in bad_rows:
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert(con, table, **values)
+    # One active (reserved/dispatching/uncertain/dispatched) dispatch per packet; history may be long.
+    other = _insert(con, "applications", job_id=ids["job"], channel="speculative_email", status="SEND_UNCERTAIN")
+    _insert(con, "email_dispatches", application_id=other, attempt=1, state="failed",
+            reservation_token="t6b", reserved_at=NOW, lease_expires_at=NOW)
+    _insert(con, "email_dispatches", application_id=other, attempt=2, state="uncertain",
+            reservation_token="t7", reserved_at=NOW, lease_expires_at=NOW)
+    for application_id, attempt in ((other, 3), (ids["application"], 2)):
+        with pytest.raises(sqlite3.IntegrityError):
+            _insert(con, "email_dispatches", application_id=application_id, attempt=attempt, state="reserved",
+                    reservation_token=f"t8-{application_id}", reserved_at=NOW, lease_expires_at=NOW)
+    # Send history and verified parents cannot be deleted out from under their records.
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute("DELETE FROM applications WHERE id = ?", (ids["application"],))
+    with pytest.raises(sqlite3.IntegrityError):
+        con.execute("DELETE FROM employer_identity_links WHERE id = ?", (ids["domain"],))
+    con.close()
+
+
+# ------------------------------------------------------------------- 05: rekey + auth archive
+def _legacy_company_rows(db: Path) -> None:
+    with _connect(db) as con:
+        _insert(con, "company_research", company="A B", company_key="ab", domain="ab.example")
+        _insert(con, "company_research", company="A.C", company_key="ac", domain="ac.example")
+        # Different legacy keys that become the same new key with the same e-mail: kept apart.
+        _insert(con, "contacts", company="ＡＣＭＥ", company_key="ａｃｍｅ", email="hr@acme.ai")
+        _insert(con, "contacts", company="Acme", company_key="acme", email="hr@acme.ai")
+        _insert(con, "contacts", company="Acme", company_key="acme", email="jobs@acme.ai")
+        _insert(con, "contact_forms", company="Acme Inc.", company_key="acmeinc", url="https://acme.ai/contact")
+        _insert(con, "ats_boards", company="A B", company_key="ab", provider="greenhouse", slug="ab")
+
+
+def _key_rows(db: Path, table: str) -> list[tuple]:
+    with sqlite3.connect(db) as con:
+        return con.execute(f"SELECT id, company, company_key FROM {table} ORDER BY id").fetchall()
+
+
+def test_05_rekeys_without_merging_and_rolls_back_exactly(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    _legacy_company_rows(db)
+    legacy = {table: _key_rows(db, table) for table in ("company_research", "contacts", "contact_forms", "ats_boards")}
+
+    command.upgrade(config, "20261205_05")
+    new = {table: {row[0]: row[2] for row in _key_rows(db, table)} for table in legacy}
+    assert new["company_research"] == {1: "a b", 2: "a.c"}
+    assert new["contacts"] == {1: "acme", 2: "acme#contacts-2", 3: "acme"}  # collision kept apart, not merged
+    assert new["contact_forms"] == {1: "acme inc."}
+    assert new["ats_boards"] == {1: "a b"}
+    assert sum(len(rows) for rows in legacy.values()) == sum(len(rows) for rows in new.values())
+
+    command.downgrade(config, "20261204_04")
+    assert {table: _key_rows(db, table) for table in legacy} == legacy
+    assert "company_key_migration_20261205_05" not in _tables(db)
+
+    command.upgrade(config, "20261205_05")
+    assert {table: {row[0]: row[2] for row in _key_rows(db, table)} for table in legacy} == new
+
+
+def test_05_rollback_archives_credentials_and_restore_revokes_sessions(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    with _connect(db) as con:
+        _insert(con, "api_credentials", kind="owner_password", secret_hash="scrypt$...", created_at=NOW, updated_at=NOW)
+        for kind, digest in (("session", "1" * 64), ("ticket", "2" * 64), ("service", "3" * 64)):
+            _insert(con, "api_tokens", kind=kind, name=kind, token_sha256=digest, scopes='["read"]',
+                    created_at=NOW, expires_at="2099-01-01 00:00:00.000000")
+    credentials, tokens = _rows(db, "api_credentials"), _rows(db, "api_tokens")
+
+    command.downgrade(config, "20261204_04")
+    assert {"api_credentials", "api_tokens"}.isdisjoint(_tables(db))
+    assert _rows(db, "archived_20261205_05_api_credentials") == credentials
+    assert _rows(db, "archived_20261205_05_api_tokens") == tokens
+
+    command.upgrade(config, "head")
+    assert _rows(db, "api_credentials") == credentials
+    with sqlite3.connect(db) as con:
+        state = dict(con.execute("SELECT kind, revoked_reason FROM api_tokens").fetchall())
+    # A rollback can never revive a login: restored sessions and tickets are revoked.
+    assert state == {"session": "restored from archive", "ticket": "restored from archive", "service": ""}
+
+
+def test_full_rollback_to_phase2_and_back_preserves_all_history(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    _security_history(db)
+    _legacy_company_rows(db)
+    command.upgrade(config, "head")
+    with _connect(db) as con:
+        _insert(con, "api_tokens", kind="service", name="n8n", token_sha256="4" * 64, scopes='["read"]',
+                created_at=NOW, expires_at="2099-01-01 00:00:00.000000")
+    snapshot = {table: _rows(db, table) for table in ("employer_identity_links", "email_dispatches", "api_tokens",
+                                                       "contacts", "company_research")}
+    command.downgrade(config, "20261202_03")
+    archived = {name for name in _tables(db) if name.startswith("archived_")}
+    assert archived == {"archived_20261204_04_employer_identity_links", "archived_20261204_04_email_dispatches",
+                        "archived_20261205_05_api_credentials", "archived_20261205_05_api_tokens"}
+    command.upgrade(config, "head")
+    assert {table: _rows(db, table) for table in snapshot} == snapshot
+    assert _revision(db) == SCHEMA_HEAD
+
+
+def test_05_refuses_a_pre_release_draft_of_04(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261204_04")
+    with sqlite3.connect(db) as con:
+        con.execute("ALTER TABLE employer_identity_links DROP COLUMN expires_at")
+    with pytest.raises(RuntimeError, match="pre-release draft"):
+        command.upgrade(config, "head")
+    assert _revision(db) == "20261204_04"
+    assert "api_tokens" not in _tables(db)
+
+
+# --------------------------------------------------------------------- backup and entrypoint
+def test_verified_backup_copies_everything_and_never_overwrites(alembic_db, tmp_path, monkeypatch):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    _security_history(db)
+    settings = Settings(_env_file=None, private_data_dir=tmp_path / "private", database_url=f"sqlite:///{db}")
+    monkeypatch.setattr("job_hunter.db_backup.get_settings", lambda: settings)
+    path = backup_database()
+    assert path is not None and path.parent == tmp_path / "private" / "backups"
+    assert SCHEMA_HEAD in path.name and stat.S_IMODE(path.stat().st_mode) == 0o600
+    for table in ("employer_identity_links", "email_dispatches", "alembic_version"):
+        assert _rows(path, table, "1") == _rows(db, table, "1")
+    assert backup_database(url=f"sqlite:///{tmp_path / 'missing.sqlite3'}") is None
+    with pytest.raises(BackupError):
+        backup_database(url="sqlite:///:memory:")
+    with pytest.raises(BackupError):
+        backup_database(url="postgresql://localhost/x")
+
+
+def _entrypoint(tmp_path: Path, run_migrations: str | None, backup_status: int = 0) -> tuple[int, list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    for name, status in (("python", backup_status), ("alembic", 0)):
+        script = bin_dir / name
+        script.write_text(f'#!/bin/sh\necho "{name} $*" >> "{log}"\nexit {status}\n')
+        script.chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "PRIVATE_DATA_DIR": str(tmp_path / "private")}
+    if run_migrations is not None:
+        env["RUN_MIGRATIONS"] = run_migrations
+    result = subprocess.run(["/bin/sh", str(ROOT / "scripts" / "container-entrypoint.sh"), "echo", "started"],
+                            env=env, capture_output=True, text=True, check=False)
+    calls = log.read_text().splitlines() if log.exists() else []
+    if result.returncode == 0:
+        assert result.stdout.strip() == "started"
+    return result.returncode, calls
+
+
+def test_the_entrypoint_never_migrates_implicitly(tmp_path):
+    assert os.access(ROOT / "scripts" / "container-entrypoint.sh", os.X_OK)
+    assert _entrypoint(tmp_path, None) == (0, [])
+    assert _entrypoint(tmp_path, "0") == (0, [])
+    assert _entrypoint(tmp_path, "yes") == (0, [])  # only the exact opt-in value migrates
+
+
+def test_the_entrypoint_migrates_only_after_a_verified_backup(tmp_path):
+    assert _entrypoint(tmp_path, "1") == (0, ["python -m job_hunter.db_backup", "alembic upgrade head"])
+    (tmp_path / "calls.log").unlink()
+    status, calls = _entrypoint(tmp_path, "1", backup_status=1)
+    assert status != 0 and calls == ["python -m job_hunter.db_backup"]  # no backup, no migration

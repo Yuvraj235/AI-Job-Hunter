@@ -36,7 +36,9 @@
     {
       "parameters": {
         "method": "GET",
-        "url": "http://api:8000/api/v1/health",
+        "url": "http://api:8000/api/v1/system/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "options": {
           "timeout": 30000
         }
@@ -48,7 +50,13 @@
       "position": [
         500,
         380
-      ]
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
     },
     {
       "parameters": {
@@ -68,6 +76,8 @@
       "parameters": {
         "method": "POST",
         "url": "http://api:8000/api/v1/scan",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.scanRequest) }}",
@@ -82,12 +92,20 @@
       "position": [
         1020,
         380
-      ]
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
     },
     {
       "parameters": {
         "method": "GET",
         "url": "http://api:8000/api/v1/stats",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "options": {
           "timeout": 30000
         }
@@ -99,7 +117,13 @@
       "position": [
         1280,
         380
-      ]
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
     },
     {
       "parameters": {

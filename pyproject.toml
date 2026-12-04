@@ -24,6 +24,10 @@ dependencies = [
   "streamlit>=1.40,<2",
   "beautifulsoup4>=4.12,<5",
   "fpdf2>=2.7,<3",
+  # Employer-domain validation: the maintained Public Suffix List (private section included) and
+  # IDNA 2008 / UTS-46 host normalization (job_hunter/domains.py).
+  "publicsuffixlist>=1.0.2,<2",
+  "idna>=3.7,<4",
 ]
 
 [project.optional-dependencies]

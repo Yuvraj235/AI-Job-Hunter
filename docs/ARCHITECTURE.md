@@ -7,6 +7,7 @@ YUVRAJ AI JOB HUNTER is a local-first, company-first AI/ML recruitment assistant
                           │                                   │ /usr/bin/curl
                           ▼                                   ▼
  Streamlit dashboard ──► FastAPI (job_hunter/api.py) ── PermissionGuard (job_hunter/permissions.py)
+   (owner sign-in)        bearer auth + scopes (auth.py)
    :8501                  :8000        │                      ▲   ▲
                                        ▼                      │   │ approvals, switches, emergency stop, daily cap
                           PersistentOrchestrator (orchestrator.py)
@@ -25,8 +26,10 @@ YUVRAJ AI JOB HUNTER is a local-first, company-first AI/ML recruitment assistant
 
 | Layer | Technology | Notes |
 | --- | --- | --- |
-| API | FastAPI + Pydantic | All writes and every external action |
-| Storage | SQLite + SQLAlchemy 2, Alembic | Volume `jobagent_jobhunter_db`; migrations run on container start |
+| API | FastAPI + Pydantic | All writes and every external action. Every route is authenticated (bearer session/service token) and authorized per action (`job_hunter/auth.py`, `ROUTE_POLICY`); Host/Origin checks against DNS rebinding and cross-site requests (`docs/SECURITY.md`) |
+| Storage | SQLite + SQLAlchemy 2, Alembic | Volume `jobagent_jobhunter_db`; never migrated implicitly: the API refuses a schema that is not `SCHEMA_HEAD`, and `RUN_MIGRATIONS=1` migrates once after a verified backup (`docs/DEPLOYMENT.md`) |
+| Outbound email | `outbound_email.py`, `email_dispatch.py` | The app's own validated RFC 5322 bytes via `messages.send`, serialized with withdrawal and the emergency stop; the Gmail draft is only a preview (`docs/GMAIL_SETUP.md`) |
+| Employer identity | `employer_identity.py`, `domains.py` | Collision-resistant company keys; Public Suffix List (private section included) domain validation; expiring, revocable trust with propagation |
 | Dashboard | Streamlit | Read-mostly; approvals and outcome entry |
 | Orchestration | n8n Community Edition (primary), launchd (recovery) | See `docs/SCHEDULER.md` |
 | Browser | Playwright (host) | Pre-fill and evidence; submit only when permitted |

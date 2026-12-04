@@ -11,17 +11,23 @@ It runs on your Mac (FastAPI + SQLite + Streamlit + self-hosted n8n in Docker/Or
 * "Remote" never implies India eligibility. Unknown stays in manual review. Relocation roles are ineligible.
 * LinkedIn/Indeed automation, CAPTCHA/MFA bypass and guessed email addresses are never used.
 * CVs, tokens, database and evidence stay in git-ignored private storage. See `docs/SECURITY.md`.
+* Every API route needs a credential and an action-level scope. Loopback binding is not
+  authentication. The dashboard signs in with the owner password; automation uses scoped service
+  tokens that can never approve, send, confirm an employer or lift the emergency stop.
 
 ## Quick start
 
 ```bash
 python3.13 -m venv .venv && .venv/bin/pip install -e '.[dev,browser]'
 ./scripts/start.sh                         # builds and starts api (:8000), dashboard (:8501), n8n (:5678)
-.venv/bin/python scripts/import_resume.py  # imports data/private/resumes/yuvraj_resume_2026.pdf locally
-.venv/bin/python scripts/healthcheck.py
+docker compose exec api python -m job_hunter.auth set-password   # once: the owner password for the dashboard
+docker compose exec api python -m job_hunter.auth create-token --name n8n --scopes read,pipeline   # for n8n
 ```
 
-Open <http://localhost:8501>. Discovery runs weekdays at 08:00 IST through n8n; you can also click **Run discovery now**. Optional recovery scheduler for runs missed while the Mac slept: `.venv/bin/python scripts/launch_agent.py install-scheduler`.
+Open <http://localhost:8501>, sign in, and upload the CV. `scripts/import_resume.py` imports it
+directly only while the API is stopped. Set up the n8n credential as described in
+`docs/SCHEDULER.md`. Database upgrades are explicit, after a verified backup; see
+`docs/DEPLOYMENT.md`. Discovery runs weekdays at 08:00 IST through n8n; you can also click **Run discovery now**. Optional recovery scheduler for runs missed while the Mac slept: `.venv/bin/python scripts/launch_agent.py install-scheduler`.
 
 ## How it works
 
@@ -43,16 +49,17 @@ Open <http://localhost:8501>. Discovery runs weekdays at 08:00 IST through n8n; 
 * `docs/CONTACT_FORM_AUTOMATION.md` — Playwright employer-form assistant
 * `docs/GMAIL_SETUP.md` — OAuth, drafts, guarded sending, replies
 * `docs/SCHEDULER.md` — n8n, launchd recovery, start/stop/health
-* `docs/SECURITY.md` — controls, privacy, backups
+* `docs/SECURITY.md` — controls, API authentication, privacy, backups
+* `docs/DEPLOYMENT.md` — backups, explicit migrations, rollback and forward recovery
 * `docs/TROUBLESHOOTING.md`
 * `CLAUDE_AUDIT.md` — Phase 2 audit; `docs/PHASE2_REPORT.md` — final report; `PHASE2_REMAINING.md` — open items
 
 ## Development
 
 ```bash
-.venv/bin/python -m pytest -q      # 176 tests, no network
+.venv/bin/python -m pytest -q      # no network; never touches the live database
 .venv/bin/ruff check .
-LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose up -d --build api dashboard   # deploy code changes
+# deploy code changes: follow docs/DEPLOYMENT.md (back up first; migrations need RUN_MIGRATIONS=1)
 ```
 
 The repository is local only (no remote).

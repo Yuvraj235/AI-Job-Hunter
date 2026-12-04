@@ -78,6 +78,23 @@ class Settings(BaseSettings):
     # Employer-form assistant (Playwright, host-side).
     form_assist_headless: bool = False
 
+    # API authentication (job_hunter.auth). Loopback binding is NOT authentication: every
+    # route except /health, /auth/login and the two Gmail OAuth browser hops needs a bearer
+    # credential with the route's scope. Host and Origin are validated (DNS rebinding).
+    api_allowed_hosts: str = "localhost,127.0.0.1,::1,api"
+    #: Browser origins allowed to call the API with an Origin header (none by default: the
+    #: dashboard calls the API from its server, never from browser JavaScript).
+    api_allowed_origins: str = ""
+    api_session_hours: int = Field(default=12, ge=1, le=72)
+    api_session_idle_minutes: int = Field(default=30, ge=5, le=720)
+    api_service_token_days: int = Field(default=90, ge=1, le=365)
+    api_login_max_failures: int = Field(default=5, ge=3, le=20)
+
+    # Employer identity trust lifetime (job_hunter.employer_identity).
+    identity_confirmation_ttl_days: int = Field(default=365, ge=1, le=1095)
+    identity_registry_ttl_days: int = Field(default=365, ge=1, le=1095)
+    identity_linked_board_ttl_days: int = Field(default=90, ge=1, le=365)
+
     source_timeout_seconds: float = 20.0
 
     @field_validator("llm_provider")
@@ -87,6 +104,18 @@ class Settings(BaseSettings):
         if normalized not in {"none", "ollama", "openai"}:
             raise ValueError("LLM_PROVIDER must be none, ollama or openai.")
         return normalized
+
+    @property
+    def allowed_hosts(self) -> frozenset[str]:
+        return frozenset(
+            item.strip().casefold().strip("[]") for item in self.api_allowed_hosts.split(",") if item.strip()
+        )
+
+    @property
+    def allowed_origins(self) -> frozenset[str]:
+        return frozenset(
+            item.strip().rstrip("/").casefold() for item in self.api_allowed_origins.split(",") if item.strip()
+        )
 
     @property
     def resume_dir(self) -> Path:

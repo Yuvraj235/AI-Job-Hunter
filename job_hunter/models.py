@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -336,31 +337,57 @@ class AtsBoard(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+#: Allowed values, enforced by CHECK constraints (migration 20261204_04).
+IDENTITY_LINK_KINDS = ("domain", "ats_board")
+IDENTITY_LINK_STATUSES = ("verified", "revoked", "expired")
+IDENTITY_LINK_BASES = ("user_confirmed", "trusted_configuration", "linked_from_verified_domain")
+
+
 class EmployerIdentityLink(Base):
     """One independently established fact about an employer's identity: a domain or an ATS board.
 
     Written only by trusted paths (see ``job_hunter.employer_identity``): explicit local-user
     confirmation, a board-registry entry the user marked verified, or an ATS board linked from
     an already verified employer domain. A job source's own company URL, company name, ATS URL
-    or fetched page never writes here; those stay claims. Rows are revoked, never deleted.
+    or fetched page never writes here; those stay claims. Every link expires (``expires_at``)
+    unless renewed; rows are revoked or expired, never deleted (security audit history).
     """
 
     __tablename__ = "employer_identity_links"
-    __table_args__ = (UniqueConstraint("company_key", "kind", "value", name="uq_employer_identity_link"),)
+    __table_args__ = (
+        UniqueConstraint("company_key", "kind", "value", name="uq_employer_identity_link"),
+        CheckConstraint("kind IN ('domain', 'ats_board')", name="ck_identity_link_kind"),
+        CheckConstraint("status IN ('verified', 'revoked', 'expired')", name="ck_identity_link_status"),
+        CheckConstraint(
+            "basis IN ('user_confirmed', 'trusted_configuration', 'linked_from_verified_domain')",
+            name="ck_identity_link_basis",
+        ),
+        CheckConstraint(
+            "basis != 'linked_from_verified_domain' OR parent_id IS NOT NULL", name="ck_identity_link_parent"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     company_key: Mapped[str] = mapped_column(String(300), index=True)
     company: Mapped[str] = mapped_column(String(300), default="")
     kind: Mapped[str] = mapped_column(String(20))  # "domain" | "ats_board"
     value: Mapped[str] = mapped_column(String(300))  # registrable domain or "provider:slug"
-    status: Mapped[str] = mapped_column(String(20), default="verified")  # "verified" | "revoked"
+    status: Mapped[str] = mapped_column(String(20), default="verified")
     basis: Mapped[str] = mapped_column(String(60), default="")
     evidence_url: Mapped[str] = mapped_column(String(1000), default="")
     verified_by: Mapped[str] = mapped_column(String(100), default="")
-    parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        ForeignKey("employer_identity_links.id", ondelete="RESTRICT", name="fk_identity_link_parent"),
+        nullable=True, index=True,
+    )
     note: Mapped[str] = mapped_column(Text, default="")
     verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_by: Mapped[str] = mapped_column(String(100), default="")
+    revoked_reason: Mapped[str] = mapped_column(Text, default="")
+    key_version: Mapped[str] = mapped_column(String(40), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -368,20 +395,35 @@ class EmployerIdentityLink(Base):
 ACTIVE_DISPATCH_STATES = ("reserved", "dispatching", "uncertain", "dispatched")
 
 
+DISPATCH_STATES = (
+    "reserved", "dispatching", "dispatched", "failed", "uncertain", "cancelled", "aborted", "expired",
+)
+
+
 class EmailDispatch(Base):
     """Durable, per-attempt ledger of one email send (see ``job_hunter.email_dispatch``).
 
-    ``reserved`` → ``dispatching`` (the provider may now receive it) → ``dispatched`` /
-    ``failed`` (provider refused, not sent) / ``uncertain`` (outcome unknown); or, before the
-    provider is ever called, ``cancelled`` (withdrawn), ``aborted`` (authorization no longer
-    valid) or ``expired`` (process stopped before dispatch). At most one row per application
-    may be in an active state, enforced by a partial unique index.
+    ``reserved`` → ``dispatching`` (exact message fixed: ``rfc822_sha256``) → hand-off →
+    ``dispatched`` / ``failed`` (provider refused, not sent) / ``uncertain`` (outcome unknown);
+    or, before the hand-off, ``cancelled`` (withdrawn), ``aborted`` (authorization no longer
+    valid, emergency stop) or ``expired`` (process stopped before the hand-off). At most one row
+    per application may be in an active state (partial unique index). Rows are security audit
+    history: never deleted, and an application with dispatches cannot be deleted (RESTRICT).
     """
 
     __tablename__ = "email_dispatches"
     __table_args__ = (
         UniqueConstraint("application_id", "attempt", name="uq_email_dispatch_attempt"),
         UniqueConstraint("reservation_token", name="uq_email_dispatch_token"),
+        CheckConstraint(
+            "state IN ('reserved', 'dispatching', 'dispatched', 'failed', 'uncertain', 'cancelled', "
+            "'aborted', 'expired')",
+            name="ck_email_dispatch_state",
+        ),
+        CheckConstraint("attempt >= 1", name="ck_email_dispatch_attempt"),
+        CheckConstraint(
+            "state != 'dispatched' OR provider_message_id != ''", name="ck_email_dispatch_dispatched_has_id"
+        ),
         Index(
             "uq_email_dispatch_active",
             "application_id",
@@ -392,14 +434,19 @@ class EmailDispatch(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    application_id: Mapped[int] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"), index=True)
+    application_id: Mapped[int] = mapped_column(
+        ForeignKey("applications.id", ondelete="RESTRICT", name="fk_email_dispatch_application"), index=True
+    )
     attempt: Mapped[int] = mapped_column(Integer, default=1)
     action: Mapped[str] = mapped_column(String(40), default="email_send")
     state: Mapped[str] = mapped_column(String(30), default="reserved", index=True)
     reservation_token: Mapped[str] = mapped_column(String(64))
     content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    rfc822_sha256: Mapped[str] = mapped_column(String(64), default="")
+    rfc822_message_id: Mapped[str] = mapped_column(String(250), default="")
     draft_id: Mapped[str] = mapped_column(String(200), default="")
     draft_message_id: Mapped[str] = mapped_column(String(200), default="")
+    draft_cleanup: Mapped[str] = mapped_column(String(40), default="")
     recipient: Mapped[str] = mapped_column(String(320), default="")
     actor: Mapped[str] = mapped_column(String(100), default="")
     reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -451,3 +498,52 @@ class ContactForm(Base):
     fields: Mapped[list] = mapped_column(JSON, default=list)
     evidence: Mapped[str] = mapped_column(Text, default="")
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApiCredential(Base):
+    """The single local owner's password (scrypt hash only) and its login-throttling state.
+
+    See ``job_hunter.auth``. Never holds a plaintext secret; rows are updated, never deleted.
+    """
+
+    __tablename__ = "api_credentials"
+    __table_args__ = (
+        UniqueConstraint("kind", name="uq_api_credential_kind"),
+        CheckConstraint("kind IN ('owner_password')", name="ck_api_credential_kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30))
+    secret_hash: Mapped[str] = mapped_column(String(300))
+    failed_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class ApiToken(Base):
+    """A bearer credential, stored only as a SHA-256 hash: an owner login ``session``, a scoped
+    ``service`` token (n8n, form assistant) or a single-use ``ticket`` (Gmail connect link).
+
+    Revoked and expired rows are kept as audit history; nothing is deleted.
+    """
+
+    __tablename__ = "api_tokens"
+    __table_args__ = (
+        UniqueConstraint("token_sha256", name="uq_api_token_hash"),
+        CheckConstraint("kind IN ('session', 'service', 'ticket')", name="ck_api_token_kind"),
+        Index("ix_api_tokens_kind", "kind"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(100), default="")
+    token_sha256: Mapped[str] = mapped_column(String(64))
+    scopes: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    idle_timeout_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str] = mapped_column(String(300), default="")

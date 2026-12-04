@@ -18,6 +18,10 @@ READY_DESCRIPTION = (
 )
 
 
+#: Identity entries are only trusted until they expire (see ``vacancy.verified_identity``).
+IDENTITY_EXPIRES_AT = "2099-01-01T00:00:00+00:00"
+
+
 def verified_identity(
     domain: str = "example.ai",
     boards: tuple[tuple[str, str], ...] = (("greenhouse", "exampleai"),),
@@ -30,19 +34,20 @@ def verified_identity(
         "company_key": "exampleai",
         "status": "verified",
         "domains": [{"domain": domain, "basis": domain_basis, "evidence_url": f"https://{domain}/",
-                     "verified_by": "local_user"}] if domain else [],
+                     "verified_by": "local_user", "expires_at": IDENTITY_EXPIRES_AT}] if domain else [],
         "boards": [
             {"provider": provider, "slug": slug, "basis": "linked_from_verified_domain",
-             "evidence_url": f"https://{domain}/careers", "verified_by": "company_research"}
+             "evidence_url": f"https://{domain}/careers", "verified_by": "company_research",
+             "expires_at": IDENTITY_EXPIRES_AT}
             for provider, slug in boards
         ],
-        "trust_model": "independent_identity_v1",
+        "trust_model": "independent_identity_v2",
     }
 
 
 UNVERIFIED_IDENTITY: dict[str, Any] = {
     "company_key": "exampleai", "status": "unverified", "domains": [], "boards": [],
-    "trust_model": "independent_identity_v1",
+    "trust_model": "independent_identity_v2",
 }
 
 

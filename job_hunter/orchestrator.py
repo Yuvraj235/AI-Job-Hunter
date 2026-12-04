@@ -38,8 +38,10 @@ from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.agents.contracts import CONTRACTS
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
+from job_hunter.domains import employer_key
 from job_hunter.email_dispatch import withdraw_application
 from job_hunter.employer_identity import (
+    expire_identity_links,
     identity_snapshot,
     record_linked_boards,
     record_trusted_configuration,
@@ -121,7 +123,9 @@ def _utc_naive(value: datetime | None) -> datetime | None:
 
 
 def company_key(name: str) -> str:
-    return re.sub(r"\W+", "", (name or "").casefold())
+    """The collision-resistant employer key (``job_hunter.domains.employer_key``): ``"A B"`` and
+    ``"AB"`` are different employers for research, contacts, forms and ATS boards."""
+    return employer_key(name)
 
 
 def fingerprint_job(data: JobInput) -> str:
@@ -1380,7 +1384,11 @@ class PersistentOrchestrator:
             sources = list(dict.fromkeys(sources + self.settings.default_sources))
         # Only entries the user marked "identity_verified": true in their own registry; boards
         # discovered at runtime are merged into the source list but never trusted.
-        if record_trusted_configuration(self.session, load_user_board_registry()):
+        # The registry is re-read every scan: removed or unflagged entries are revoked, and links
+        # whose time ran out are recorded as expired; both propagate to jobs and packets.
+        changed = record_trusted_configuration(self.session, load_user_board_registry())
+        changed += expire_identity_links(self.session)
+        if changed:
             self.session.commit()
         payload = {
             **request.model_dump(mode="json"),

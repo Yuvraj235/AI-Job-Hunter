@@ -11,13 +11,25 @@ import sys
 import httpx
 
 API = os.getenv("JOB_HUNTER_API_URL", "http://127.0.0.1:8000").rstrip("/")
+TOKEN_ENV = "JOB_HUNTER_API_TOKEN"  # a service token with the "read" scope (python -m job_hunter.auth create-token)
 
 
 def main() -> int:
     problems: list[str] = []
+    token = os.getenv(TOKEN_ENV, "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
-        health = httpx.get(f"{API}/api/v1/health", timeout=10).json()
-        stats = httpx.get(f"{API}/api/v1/stats", timeout=30).json()
+        alive = httpx.get(f"{API}/api/v1/health", timeout=10)
+        if not token:
+            print(f"API: {alive.json().get('status')} (liveness only). Set {TOKEN_ENV} to a token with the 'read' "
+                  "scope for safety switches, scheduler and sources.")
+            return 1
+        status = httpx.get(f"{API}/api/v1/system/status", headers=headers, timeout=10)
+        if status.status_code in {401, 403}:
+            print(f"The API refused the credential in {TOKEN_ENV} (HTTP {status.status_code}); it needs the 'read' scope.")
+            return 1
+        health = status.json()
+        stats = httpx.get(f"{API}/api/v1/stats", headers=headers, timeout=30).json()
     except httpx.HTTPError as exc:
         print(f"API unreachable at {API}: {type(exc).__name__}. Start OrbStack, then scripts/start.sh.")
         return 2

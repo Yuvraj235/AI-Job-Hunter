@@ -7,6 +7,11 @@
   skips automatically when n8n already ran a scan. launchd also fires a missed calendar
   job once the Mac wakes, which n8n's cron does not.
 * ``status``: show what is installed and loaded.
+
+The API requires a credential. ``install-scheduler`` takes a service token with the
+``pipeline`` scope (``--token-file`` or ``JOB_HUNTER_API_TOKEN``) and writes it, as a curl header
+file readable by you only, to ``~/Library/Application Support/YuvrajAIJobHunter``; the plist only
+names that file, so the token never appears in the plist, the process list or the logs.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import plistlib
+import stat
 import subprocess
 from pathlib import Path
 
@@ -24,6 +30,9 @@ PLIST_PATH = AGENTS_DIR / f"{LABEL}.plist"
 SCHEDULER_PLIST_PATH = AGENTS_DIR / f"{SCHEDULER_LABEL}.plist"
 LOG_DIR = Path.home() / "Library" / "Logs" / "YuvrajAIJobHunter"
 API = os.getenv("JOB_HUNTER_API_URL", "http://127.0.0.1:8000").rstrip("/")
+SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "YuvrajAIJobHunter"
+AUTH_HEADER_PATH = SUPPORT_DIR / "scheduler-auth.header"
+TOKEN_ENV = "JOB_HUNTER_API_TOKEN"
 
 
 def launchctl(*arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -71,7 +80,35 @@ def install() -> None:
     print(f"Installed and started {LABEL} at login: {PLIST_PATH}")
 
 
-def scheduler_plist(hour: int = 8, minute: int = 30) -> dict:
+def read_token(token_file: str | None, environ: dict[str, str] | None = None) -> str:
+    environ = os.environ if environ is None else environ
+    if token_file:
+        path = Path(token_file).expanduser()
+        if stat.S_IMODE(path.stat().st_mode) & 0o077:
+            raise SystemExit("The token file must be readable by you only: chmod 600 it.")
+        token = path.read_text(encoding="utf-8").strip()
+    else:
+        token = str(environ.get(TOKEN_ENV) or "").strip()
+    if not token.startswith("jht_") or any(ch.isspace() for ch in token):
+        raise SystemExit(
+            "Give a service token with the 'pipeline' scope (--token-file or JOB_HUNTER_API_TOKEN). Create one with "
+            "`python -m job_hunter.auth create-token --name launchd-recovery --scopes pipeline`."
+        )
+    return token
+
+
+def write_auth_header(token: str, path: Path = AUTH_HEADER_PATH) -> Path:
+    """Write the curl header file with mode 0600 (directory 0700); the token is never printed."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.chmod(0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(f"Authorization: Bearer {token}\n")
+    path.chmod(0o600)
+    return path
+
+
+def scheduler_plist(hour: int = 8, minute: int = 30, header_path: Path = AUTH_HEADER_PATH) -> dict:
     return {
         "Label": SCHEDULER_LABEL,
         "ProgramArguments": [
@@ -81,6 +118,8 @@ def scheduler_plist(hour: int = 8, minute: int = 30) -> dict:
             "--fail",
             "--max-time",
             "1800",
+            "-H",
+            f"@{header_path}",
             "-X",
             "POST",
             f"{API}/api/v1/scan/scheduled?min_interval_hours=6",
@@ -96,8 +135,9 @@ def scheduler_plist(hour: int = 8, minute: int = 30) -> dict:
     }
 
 
-def install_scheduler(hour: int, minute: int) -> None:
+def install_scheduler(hour: int, minute: int, token_file: str | None = None) -> None:
     _require_macos()
+    write_auth_header(read_token(token_file))
     LOG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     AGENTS_DIR.mkdir(parents=True, exist_ok=True)
     SCHEDULER_PLIST_PATH.write_bytes(
@@ -121,7 +161,9 @@ def uninstall() -> None:
 def uninstall_scheduler() -> None:
     launchctl("bootout", f"gui/{os.getuid()}/{SCHEDULER_LABEL}", check=False)
     SCHEDULER_PLIST_PATH.unlink(missing_ok=True)
-    print(f"Removed {SCHEDULER_LABEL}.")
+    AUTH_HEADER_PATH.unlink(missing_ok=True)
+    print(f"Removed {SCHEDULER_LABEL} and its stored credential. Revoke the token with "
+          "`python -m job_hunter.auth revoke-token <id>`.")
 
 
 def status() -> None:
@@ -138,13 +180,14 @@ def main() -> None:
     )
     parser.add_argument("--hour", type=int, default=8)
     parser.add_argument("--minute", type=int, default=30)
+    parser.add_argument("--token-file", help="Service token with the 'pipeline' scope (chmod 600); else $JOB_HUNTER_API_TOKEN.")
     args = parser.parse_args()
     if args.action == "install":
         install()
     elif args.action == "uninstall":
         uninstall()
     elif args.action == "install-scheduler":
-        install_scheduler(args.hour, args.minute)
+        install_scheduler(args.hour, args.minute, args.token_file)
     elif args.action == "uninstall-scheduler":
         uninstall_scheduler()
     else:

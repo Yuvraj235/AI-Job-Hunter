@@ -23,6 +23,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlparse
 
+from job_hunter.domains import board_slug_key, is_private_hosting_tenant
+from job_hunter.domains import registrable_domain as _public_registrable_domain
 from job_hunter.sources.ats import (
     _company_words,
     candidate_board_slugs,
@@ -41,7 +43,6 @@ AGGREGATOR_HOSTS = (
     "hirist.tech", "iimjobs.com", "ycombinator.com",
 )
 DEFAULT_MAX_AGE_HOURS = 72
-_SECOND_LEVEL = {"co", "com", "org", "net", "ac", "gov", "edu"}
 #: Hosting, ATS and social domains shared by many organisations: never an employer's own domain.
 SHARED_HOST_DOMAINS = frozenset({
     "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com", "workable.com", "personio.de",
@@ -50,7 +51,8 @@ SHARED_HOST_DOMAINS = frozenset({
     "github.io", "github.com", "gitlab.io", "notion.site", "notion.so", "medium.com", "substack.com",
     "wixsite.com", "webflow.io", "vercel.app", "netlify.app", "herokuapp.com", "pages.dev", "google.com",
     "wordpress.com", "blogspot.com", "squarespace.com", "carrd.co", "linkedin.com", "facebook.com",
-    "twitter.com", "x.com",
+    "twitter.com", "x.com", "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "yahoo.com", "icloud.com", "proton.me", "protonmail.com", "zoho.com", "aol.com",
 })
 #: Independent bases that may establish an employer domain or board by themselves.
 IDENTITY_ROOT_BASES = frozenset({"user_confirmed", "trusted_configuration"})
@@ -73,11 +75,11 @@ def _host(url: str) -> str:
 
 
 def registrable_domain(url_or_host: str) -> str:
-    host = _host(url_or_host) if "://" in (url_or_host or "") else (url_or_host or "").casefold().rstrip(".")
-    labels = [label for label in host.split(".") if label]
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL:
-        return ".".join(labels[-3:])
-    return ".".join(labels[-2:])
+    """Registrable domain under the full Public Suffix List (private section included), or ""
+    for IP literals, local/reserved names and anything that is not a public domain. One
+    implementation (``job_hunter.domains``) serves confirmation, the registry, evidence, ATS
+    relationships and vacancy verification."""
+    return _public_registrable_domain(url_or_host)
 
 
 def is_aggregator_url(url: str) -> bool:
@@ -86,16 +88,33 @@ def is_aggregator_url(url: str) -> bool:
 
 
 def _usable_employer_domain(domain: str) -> bool:
-    return bool(domain) and "." in domain and domain not in SHARED_HOST_DOMAINS and not is_aggregator_url(
-        f"https://{domain}/"
+    """A normalized public registrable domain that can belong to one employer: not shared
+    hosting, ATS, social, webmail or job-board infrastructure, and not a tenant of a private
+    (hosting) public suffix such as ``*.appspot.com`` or ``*.github.io``."""
+    domain = str(domain or "")
+    return (
+        bool(domain)
+        and registrable_domain(domain) == domain
+        and domain not in SHARED_HOST_DOMAINS
+        and not is_private_hosting_tenant(domain)
+        and not is_aggregator_url(f"https://{domain}/")
     )
 
 
 def _domain_of(value: str) -> str:
-    value = str(value or "").strip()
-    if not value:
-        return ""
-    return registrable_domain(value if "://" in value else value.split("/", 1)[0])
+    return registrable_domain(str(value or "").strip())
+
+
+def _unexpired(entry: dict[str, Any], now: datetime) -> bool:
+    """Trust is never open-ended: an entry without a parseable future ``expires_at`` (for
+    example a snapshot stored before expiry existed, or one kept past its time) is ignored."""
+    try:
+        expires = datetime.fromisoformat(str(entry.get("expires_at") or ""))
+    except ValueError:
+        return False
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    return expires > now
 
 
 def verified_identity(job: dict[str, Any]) -> dict[str, Any]:
@@ -109,9 +128,12 @@ def verified_identity(job: dict[str, Any]) -> dict[str, Any]:
     identity = job.get("employer_identity")
     domains: dict[str, dict[str, Any]] = {}
     boards: dict[tuple[str, str], dict[str, Any]] = {}
+    current = datetime.now(UTC)
     if isinstance(identity, dict):
         for entry in identity.get("domains") or []:
             if not isinstance(entry, dict) or str(entry.get("basis") or "") not in IDENTITY_ROOT_BASES:
+                continue
+            if not _unexpired(entry, current):
                 continue
             domain = _domain_of(str(entry.get("domain") or ""))
             if _usable_employer_domain(domain):
@@ -120,9 +142,9 @@ def verified_identity(job: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(entry, dict):
                 continue
             provider = str(entry.get("provider") or "").casefold()
-            slug = _alnum(str(entry.get("slug") or ""))
+            slug = board_slug_key(str(entry.get("slug") or ""))
             basis = str(entry.get("basis") or "")
-            if not provider or not slug:
+            if not provider or not slug or not _unexpired(entry, current):
                 continue
             linked = basis in IDENTITY_DERIVED_BASES and _domain_of(str(entry.get("evidence_url") or "")) in domains
             if basis in IDENTITY_ROOT_BASES or linked:
@@ -195,7 +217,7 @@ def ats_board_identity(url: str, job: dict[str, Any]) -> dict[str, Any]:
         "board_reports_company_name": bool(board_name) and same_company_name(company, board_name),
     }
     identity = {"provider": provider, "slug": slug, "verified": False, "basis": "", "evidence": "", "claims": claims}
-    entry = verified_identity(job)["boards"].get((provider.casefold(), _alnum(slug)))
+    entry = verified_identity(job)["boards"].get((provider.casefold(), board_slug_key(slug)))
     if entry is not None:
         evidence = str(entry.get("evidence_url") or entry.get("evidence") or "")
         return {**identity, "verified": True, "basis": str(entry.get("basis") or ""),
@@ -247,7 +269,9 @@ def vacancy_relationship_reasons(job: dict[str, Any]) -> list[str]:
     application = detect_ats_details(application_url) if application_url else None
     if not (vacancy and application):
         return []
-    if vacancy["provider"] != application["provider"] or _alnum(vacancy["slug"]) != _alnum(application["slug"]):
+    if vacancy["provider"] != application["provider"] or (
+        board_slug_key(vacancy["slug"]) != board_slug_key(application["slug"])
+    ):
         return [
             "The application link is on a different ATS board "
             f"({application['provider']}:{application['slug']}) than the verified posting "

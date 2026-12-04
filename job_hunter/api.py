@@ -18,16 +18,26 @@ from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from job_hunter.auth import (
+    HostOriginGuard,
+    authorize,
+    consume_ticket,
+    current_principal,
+    install_log_redaction,
+    issue_ticket,
+)
+from job_hunter.auth import register_routes as register_auth_routes
 from job_hunter.config import get_settings
 from job_hunter.database import get_session, init_db
 from job_hunter.email_dispatch import (
     EMAIL_CHANNELS,
     PRE_DISPATCH_STATUSES,
     DispatchRefused,
-    complete_dispatch,
-    fail_dispatch,
+    begin_dispatch,
+    handoff,
     locked_application,
     reconcile_uncertain_dispatch,
+    record_draft_cleanup,
     recover_stale_dispatches,
     release_reservation,
     reserve_email_dispatch,
@@ -35,6 +45,7 @@ from job_hunter.email_dispatch import (
     run_locked,
     withdraw_application,
 )
+from job_hunter.email_dispatch import set_emergency_stop as apply_emergency_stop
 from job_hunter.employer_identity import (
     IdentityError,
     confirm_employer_board,
@@ -46,8 +57,6 @@ from job_hunter.gmail import (
     GMAIL_COMPOSE_SCOPE,
     GmailDraftClient,
     GmailIntegrationError,
-    GmailSendOutcomeUnknown,
-    GmailSendRefused,
 )
 from job_hunter.models import (
     AgentTask,
@@ -68,6 +77,7 @@ from job_hunter.models import (
     TailoredCV,
 )
 from job_hunter.orchestrator import PersistentOrchestrator, _job_payload, reevaluate_jobs, run_scan
+from job_hunter.outbound_email import OutboundMessage, build_message
 from job_hunter.permissions import (
     OutboundAction,
     PermissionGuard,
@@ -100,16 +110,37 @@ from job_hunter.workbook import export_workbook
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    install_log_redaction()
+    init_db()  # refuses to start on an un-migrated schema; never migrates implicitly
     yield
 
 
-app = FastAPI(title="YUVRAJ AI JOB HUNTER API", version="0.2.0", lifespan=lifespan)
+install_log_redaction()
+# Every route is authenticated and authorized by ``job_hunter.auth.authorize`` against the
+# reviewed ``ROUTE_POLICY`` (unmapped routes are refused). The interactive docs and the OpenAPI
+# schema are disabled: they would be unauthenticated.
+app = FastAPI(
+    title="YUVRAJ AI JOB HUNTER API",
+    version="0.3.0",
+    lifespan=lifespan,
+    dependencies=[Depends(authorize)],
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+app.add_middleware(HostOriginGuard)
+register_auth_routes(app)
 SessionDep = Annotated[Session, Depends(get_session)]
 
 
 @app.get("/api/v1/health")
-def health(session: SessionDep):
+def health():
+    """Unauthenticated liveness only; the configuration is at ``/api/v1/system/status``."""
+    return {"status": "ok"}
+
+
+@app.get("/api/v1/system/status")
+def system_status(session: SessionDep):
     settings = get_settings()
     profile = session.get(CandidateProfile, 1)
     return {
@@ -718,8 +749,22 @@ def gmail_status():
     }
 
 
+@app.post("/api/v1/gmail/connect-ticket")
+def gmail_connect_ticket(request: Request, session: SessionDep):
+    """A single-use, two-minute link for the browser to start the Gmail OAuth consent."""
+    principal = current_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    ticket = issue_ticket(session, principal, "gmail_connect")
+    return {"path": f"/api/v1/gmail/connect?{urlencode({'ticket': ticket})}", "expires_in_seconds": 120}
+
+
 @app.get("/api/v1/gmail/connect")
-def gmail_connect(session: SessionDep):
+def gmail_connect(session: SessionDep, ticket: str | None = None):
+    """Browser hop to Google's consent page. Needs a ticket from ``/gmail/connect-ticket``
+    (browsers cannot send the bearer header on a navigation)."""
+    if not consume_ticket(session, ticket, "gmail_connect"):
+        raise HTTPException(status_code=401, detail="The Gmail connect link is missing, used or expired.")
     settings = get_settings()
     client = GmailDraftClient(settings)
     if not client.configured:
@@ -1000,23 +1045,15 @@ def safety_controls(session: SessionDep):
 
 
 @app.post("/api/v1/safety/emergency-stop")
-def set_emergency_stop(enabled: bool, session: SessionDep):
-    setting = session.get(AppSetting, "emergency_stop")
-    if setting is None:
-        setting = AppSetting(key="emergency_stop", value={"enabled": enabled})
-        session.add(setting)
-    else:
-        setting.value = {"enabled": enabled}
-    session.add(
-        AuditEvent(
-            event_type="emergency_stop_changed",
-            entity_type="setting",
-            entity_id="emergency_stop",
-            details={"enabled": enabled},
-        )
-    )
-    session.commit()
-    return {"emergency_stop": enabled}
+def set_emergency_stop(enabled: bool, request: Request, session: SessionDep):
+    """Turn the emergency stop on (``safety:stop``) or off (owner-only ``safety:resume``).
+
+    Applied under the dispatch write lock: dispatches not yet handed to Gmail are cancelled and
+    listed under ``prevented``; a message already handed over is listed under ``not_prevented``.
+    """
+    principal = current_principal(request)
+    actor = principal.actor if principal is not None else "local_user"
+    return apply_emergency_stop(session, enabled, actor=actor)
 
 
 @app.get("/api/v1/workbook")
@@ -1101,6 +1138,26 @@ def _application_content_hash(
         tailored.content_sha256 if tailored else "",
         attachment_sha256,
     )
+
+
+def _outbound_message(
+    application: Application, session: Session, message_id: str, date: datetime
+) -> tuple[OutboundMessage, str]:
+    """The exact message for an approved email and the content hash of exactly that content.
+
+    The attachment is read once; its digest feeds the content hash, so the bytes that are sent
+    are the bytes the approval covers (a file changed on disk changes the hash and is refused).
+    """
+    private_dir = get_settings().private_data_dir.resolve()
+    path = _gmail_attachment_for(application, session, private_dir)
+    data = path.read_bytes() if path is not None else None
+    digest = hashlib.sha256(data).hexdigest() if data is not None else ""
+    content_hash = _application_content_hash(application, session, attachment_sha256=digest)
+    recipient = str(application.recipient or (application.result or {}).get("recipient", "")).strip()
+    message = build_message(recipient=recipient, subject=application.subject, body=application.body,
+                            message_id=message_id, date=date, attachment_name=path.name if path else "",
+                            attachment=data)
+    return message, content_hash
 
 
 def _gmail_draft_matches_application(
@@ -1362,16 +1419,19 @@ def record_form_result(application_id: int, session: SessionDep, result: dict = 
 
 @app.post("/api/v1/applications/{application_id}/send-email")
 def send_application_email(application_id: int, session: SessionDep):
-    """Send an approved Gmail draft through the serialized dispatch state machine.
+    """Send an approved email through the serialized, content-bound dispatch state machine.
 
     1. Recover dispatches left behind by a stopped process.
     2. Reserve: ``APPROVED`` → ``SENDING`` under a write lock, re-checking every permission
-       against the database (a concurrent withdrawal makes this fail; nothing is sent).
-    3. Verify the remote Gmail draft is still the reviewed packet (else the reservation is released).
-    4. The Gmail client moves the reservation to ``dispatching`` under the lock, re-checking
-       again, immediately before the request (a withdrawal that won cancels it here).
-    5. Record ``SENT`` only when Gmail confirms the SENT label; a refusal returns the packet to
-       ``APPROVED``; an unknown outcome becomes ``SEND_UNCERTAIN`` and is never retried blindly.
+       against the database for exactly the content that would be sent.
+    3. Check the Gmail preview draft still shows the approved packet (fail closed if it was
+       edited; the draft itself is never sent).
+    4. Begin: render and fix the exact message bytes (recipient, subject, body, attachment,
+       headers) from the approved content.
+    5. Hand-off: in ONE write-locked transaction, re-check everything, then send exactly those
+       bytes with ``messages.send`` and record the outcome. A withdrawal or emergency stop that
+       committed earlier prevents the request; one that arrives during it waits and is told the
+       truth. Nothing is retried after the request may have reached Gmail.
     """
     application = _application_or_404(session, application_id)
     if application.channel not in {"local_email_draft", "speculative_email"}:
@@ -1386,7 +1446,7 @@ def send_application_email(application_id: int, session: SessionDep):
     settings = get_settings()
     try:
         authorization = reserve_email_dispatch(
-            session, application.id, content_hash_fn=_application_content_hash, settings=settings, actor="local_user"
+            session, application.id, message_fn=_outbound_message, settings=settings, actor="local_user"
         )
     except DispatchRefused as exc:
         if exc.code == "already_sent":
@@ -1401,6 +1461,7 @@ def send_application_email(application_id: int, session: SessionDep):
         raise HTTPException(status_code=409, detail=detail) from exc
     client = GmailDraftClient(settings)
     try:
+        access_token = client.access_token()
         remote_draft = client.get_draft_message(authorization.draft_id)
         current = session.get(Application, application.id)
         if not _gmail_draft_matches_application(remote_draft, current, session, settings.private_data_dir.resolve()):
@@ -1409,41 +1470,55 @@ def send_application_email(application_id: int, session: SessionDep):
                 status_code=409,
                 detail="The Gmail draft changed after review; update the local packet and approval before sending.",
             )
-        authorization.draft_message_id = str(remote_draft.get("message_id") or "")
-        sent = client.send_draft(authorization.draft_id, authorization=authorization)
+        begin_dispatch(authorization)
     except HTTPException:
         raise
     except DispatchRefused as exc:
-        # begin() refused (withdrawn, cancelled, revoked, expired, content changed): never sent.
         raise HTTPException(status_code=409 if exc.code == "not_reserved" else 403,
                             detail={"blocked": exc.reasons, "sent": False}) from exc
-    except GmailSendRefused as exc:
-        fail_dispatch(authorization, str(exc), definitive=True)
-        raise HTTPException(status_code=502, detail={"error": str(exc), "sent": False}) from exc
-    except GmailSendOutcomeUnknown as exc:
-        fail_dispatch(authorization, str(exc), definitive=False)
-        raise HTTPException(
-            status_code=502,
-            detail={"error": str(exc), "sent": "unknown",
-                    "next": "Not retried automatically. Reconcile with Gmail or check the Sent folder."},
-        ) from exc
-    except GmailIntegrationError as exc:
-        if authorization.begun:
-            fail_dispatch(authorization, str(exc), definitive=False)
-            raise HTTPException(status_code=502, detail={"error": str(exc), "sent": "unknown"}) from exc
-        release_reservation(authorization, str(exc))
-        raise HTTPException(status_code=502, detail={"error": str(exc), "sent": False}) from exc
     except BaseException as exc:
-        if authorization.begun:
-            fail_dispatch(authorization, f"{type(exc).__name__} during dispatch", definitive=False)
-        else:
-            release_reservation(authorization, f"{type(exc).__name__} before dispatch")
+        # Nothing has been handed to Gmail before the hand-off: release truthfully.
+        release_reservation(authorization, f"{type(exc).__name__} before the hand-off")
+        if isinstance(exc, GmailIntegrationError):
+            raise HTTPException(status_code=502, detail={"error": str(exc), "sent": False}) from exc
         raise
     try:
-        complete_dispatch(authorization, message_id=sent["message_id"], thread_id=sent["thread_id"])
+        outcome = handoff(
+            authorization,
+            lambda raw, ticket: client.send_raw_message(raw, ticket=ticket, access_token=access_token),
+        )
     except DispatchRefused as exc:
-        raise HTTPException(status_code=409, detail={"error": exc.reasons, "sent": "unknown"}) from exc
-    return {"id": application.id, "sent": True, "gmail_message_id": sent["message_id"]}
+        raise HTTPException(status_code=409 if exc.code == "not_dispatching" else 403,
+                            detail={"blocked": exc.reasons, "sent": False}) from exc
+    if outcome["outcome"] == "refused":
+        raise HTTPException(status_code=502, detail={"error": outcome["error"], "sent": False})
+    if outcome["outcome"] == "uncertain":
+        raise HTTPException(
+            status_code=502,
+            detail={"error": outcome["error"], "sent": "unknown",
+                    "next": "Not retried automatically. Reconcile with Gmail or check the Sent folder."},
+        )
+    cleanup = _cleanup_preview_draft(client, session, authorization, settings)
+    return {"id": application.id, "sent": True, "gmail_message_id": outcome["message_id"],
+            "rfc822_sha256": authorization.message.raw_sha256 if authorization.message else "",
+            "preview_draft": cleanup}
+
+
+def _cleanup_preview_draft(client: GmailDraftClient, session: Session, authorization, settings) -> str:
+    """After a send, delete the Gmail preview draft only if it still shows exactly what was sent
+    (otherwise sending it by hand would duplicate the email). An edited draft is kept and flagged:
+    it was NOT sent."""
+    try:
+        remote = client.get_draft_message(authorization.draft_id)
+        current = session.get(Application, authorization.application_id)
+        if _gmail_draft_matches_application(remote, current, session, settings.private_data_dir.resolve()):
+            result = "deleted" if client.delete_draft(authorization.draft_id) else "missing"
+        else:
+            result = "kept_changed"
+    except GmailIntegrationError:
+        result = "kept_unverified"
+    record_draft_cleanup(session, authorization.dispatch_id, result)
+    return result
 
 
 @app.post("/api/v1/applications/{application_id}/withdraw")
@@ -1772,7 +1847,10 @@ def confirm_employer_identity(session: SessionDep, payload: dict = Body(...)):  
         if detect_ats_details(url):
             row = confirm_employer_board(session, company, url, actor="local_user", note=str(payload.get("note") or ""))
         else:
-            row = confirm_employer_domain(session, company, url, actor="local_user", note=str(payload.get("note") or ""))
+            # replace=true: this domain replaces every other verified domain of the company (their
+            # boards are revoked too and every dependent packet is withdrawn).
+            row = confirm_employer_domain(session, company, url, actor="local_user", note=str(payload.get("note") or ""),
+                                          replace=payload.get("replace") is True)
     except IdentityError as exc:
         session.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc

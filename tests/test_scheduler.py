@@ -30,6 +30,11 @@ def test_launchd_scheduler_plist_is_weekday_8_and_never_runs_files_in_documents(
     assert plist["ProgramArguments"][0] == "/usr/bin/curl"
     assert all("Documents" not in str(arg) for arg in plist["ProgramArguments"])
     assert plist["ProgramArguments"][-1].endswith("/api/v1/scan/scheduled?min_interval_hours=6")
+    # The credential is read by curl from an owner-only header file outside ~/Documents; the plist
+    # (and therefore the process list) only names that file.
+    header = plist["ProgramArguments"][plist["ProgramArguments"].index("-H") + 1]
+    assert header == f"@{launch.AUTH_HEADER_PATH}" and "Application Support" in header
+    assert "jht_" not in plistlib.dumps(plist).decode()
     assert [entry["Weekday"] for entry in plist["StartCalendarInterval"]] == [1, 2, 3, 4, 5]
     assert {entry["Hour"] for entry in plist["StartCalendarInterval"]} == {8}
     assert "Library/Logs" in plist["StandardOutPath"]
@@ -69,7 +74,7 @@ def test_form_assist_remote_guard_denies_on_any_error(monkeypatch):
     with pytest.raises(PermissionDenied):
         guard.require(OutboundAction.APPLICATION_SUBMIT)
 
-    def allow(url, json=None, timeout=None):
+    def allow(url, json=None, timeout=None, headers=None):
         assert json == {"action": "application_submit", "application_id": 1}
         return httpx.Response(200, json={"allowed": True, "reasons": []}, request=httpx.Request("POST", url))
 
@@ -79,3 +84,23 @@ def test_form_assist_remote_guard_denies_on_any_error(monkeypatch):
         {"email": {"value": "a@b.c", "source": "cv"}, "salary_expectation": {"value": "", "source": "manual_required"}}
     )
     assert flat == {"email": "a@b.c"}
+
+
+def test_launchd_scheduler_credential_is_scoped_owner_only_and_never_inline(tmp_path):
+    launch = _load("launch_agent", ROOT / "scripts" / "launch_agent.py")
+    with pytest.raises(SystemExit, match="pipeline"):
+        launch.read_token(None, environ={})
+    with pytest.raises(SystemExit):
+        launch.read_token(None, environ={"JOB_HUNTER_API_TOKEN": "jhs_owner-session"})  # not a service token
+    token_file = tmp_path / "token"
+    token_file.write_text("jht_service-token\n")
+    token_file.chmod(0o640)
+    with pytest.raises(SystemExit, match="chmod 600"):
+        launch.read_token(str(token_file))
+    token_file.chmod(0o600)
+    token = launch.read_token(str(token_file))
+    header = launch.write_auth_header(token, tmp_path / "support" / "scheduler-auth.header")
+    assert header.read_text() == "Authorization: Bearer jht_service-token\n"
+    assert header.stat().st_mode & 0o777 == 0o600 and header.parent.stat().st_mode & 0o777 == 0o700
+    plist = launch.scheduler_plist(8, 30, header_path=header)
+    assert f"@{header}" in plist["ProgramArguments"] and token not in str(plist)

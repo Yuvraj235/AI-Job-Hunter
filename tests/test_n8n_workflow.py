@@ -70,3 +70,21 @@ def test_daily_discovery_workflow_has_safety_and_reporting_steps():
     assert "indeed" not in sources
     assert "limit_per_source: 100" in gate_code
     assert "include_default_sources: true" in gate_code
+
+
+def test_daily_discovery_workflow_authenticates_without_embedding_a_secret():
+    workflow_path = Path(__file__).parents[1] / "n8n" / "workflows" / "daily-discovery.json"
+    raw = workflow_path.read_text()
+    workflow = json.loads(raw)
+    http_nodes = [node for node in workflow["nodes"] if node["type"] == "n8n-nodes-base.httpRequest"]
+    assert len(http_nodes) == 3
+    for node in http_nodes:
+        assert node["parameters"]["authentication"] == "genericCredentialType"
+        assert node["parameters"]["genericAuthType"] == "httpHeaderAuth"
+        assert node["credentials"] == {"httpHeaderAuth": {"id": "jobHunterApiToken", "name": "Job Hunter API token"}}
+        assert "headerParameters" not in node["parameters"]
+    urls = {node["name"]: node["parameters"]["url"] for node in http_nodes}
+    # The safety preflight reads the switches from the authenticated status route (health is liveness only).
+    assert urls["Check local API health"] == "http://api:8000/api/v1/system/status"
+    for secret_marker in ("jht_", "jhs_", "Bearer ", "Authorization"):
+        assert secret_marker not in raw

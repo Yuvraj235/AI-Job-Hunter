@@ -14,4 +14,6 @@ export LOCAL_UID="$(id -u)"
 export LOCAL_GID="$(id -g)"
 docker compose up -d --build
 docker compose ps
-printf '%s\n' "Dashboard: http://localhost:8501" "API docs: http://localhost:8000/docs" "n8n: http://localhost:5678"
+printf '%s\n' "Dashboard: http://localhost:8501 (sign in with the owner password)" \
+  "API: http://localhost:8000 (bearer-token authenticated; interactive docs are disabled)" "n8n: http://localhost:5678" \
+  "If the API refuses to start with a schema message, follow docs/DEPLOYMENT.md (back up, then migrate)."

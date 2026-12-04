@@ -56,16 +56,37 @@ PIPELINE = [
 ]
 
 
-def get(path: str, params: dict | None = None):
-    response = httpx.get(f"{API_BASE}{path}", params=params, timeout=TIMEOUT)
+class LoginRequired(Exception):
+    """The API session is missing, expired or revoked."""
+
+
+def _headers() -> dict[str, str]:
+    """The owner session token lives only in this Streamlit session's server-side memory: never in
+    a cookie, the URL, the browser or a file."""
+    token = st.session_state.get("api_token")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _checked(response: httpx.Response) -> httpx.Response:
+    if response.status_code == 401:
+        st.session_state.pop("api_token", None)
+        raise LoginRequired()
     response.raise_for_status()
-    return response.json()
+    return response
+
+
+def get(path: str, params: dict | None = None):
+    return _checked(httpx.get(f"{API_BASE}{path}", params=params, headers=_headers(), timeout=TIMEOUT)).json()
+
+
+def get_bytes(path: str, params: dict | None = None) -> bytes:
+    return _checked(httpx.get(f"{API_BASE}{path}", params=params, headers=_headers(), timeout=TIMEOUT)).content
 
 
 def post(path: str, body: dict | None = None, params: dict | None = None, timeout: float = TIMEOUT):
-    response = httpx.post(f"{API_BASE}{path}", json=body, params=params, timeout=timeout)
-    response.raise_for_status()
-    return response.json()
+    return _checked(
+        httpx.post(f"{API_BASE}{path}", json=body, params=params, headers=_headers(), timeout=timeout)
+    ).json()
 
 
 def upload_resume(uploaded_file) -> dict:
@@ -78,10 +99,44 @@ def upload_resume(uploaded_file) -> dict:
                 uploaded_file.type or "application/octet-stream",
             )
         },
+        headers=_headers(),
         timeout=TIMEOUT,
     )
-    response.raise_for_status()
-    return response.json()
+    return _checked(response).json()
+
+
+def offer_download(label: str, path: str, file_name: str, key: str, params: dict | None = None) -> None:
+    """Authenticated download: fetched server-side with the session token, then handed to the
+    browser as data (a plain link would carry no credential)."""
+    if st.button(label, key=f"fetch_{key}", use_container_width=True):
+        try:
+            st.session_state[f"download_{key}"] = get_bytes(path, params)
+        except LoginRequired:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Download failed: {error_detail(exc)}")
+    data = st.session_state.get(f"download_{key}")
+    if data is not None:
+        st.download_button(f"Save {file_name}", data=data, file_name=file_name, key=f"save_{key}",
+                           use_container_width=True)
+
+
+def login_form() -> None:
+    st.info("Sign in with the owner password (set it on the host with `python -m job_hunter.auth set-password`).")
+    with st.form("login"):
+        password = st.text_input("Owner password", type="password")
+        submitted = st.form_submit_button("Sign in")
+    if submitted and password:
+        try:
+            response = httpx.post(f"{API_BASE}/api/v1/auth/login", json={"password": password}, timeout=TIMEOUT)
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"The local API is unavailable at {API_BASE}. ({type(exc).__name__})")
+            st.stop()
+        if response.status_code == 200:
+            st.session_state["api_token"] = response.json()["token"]
+            st.rerun()
+        st.error(error_detail(httpx.HTTPStatusError("login", request=response.request, response=response)))
+    st.stop()
 
 
 def error_detail(exc: Exception) -> str:
@@ -100,10 +155,16 @@ st.caption(
     "LinkedIn/Indeed are excluded. Every external action needs its own switch and your approval."
 )
 
+if not st.session_state.get("api_token"):
+    login_form()
+
 try:
-    health = get("/api/v1/health")
+    health = get("/api/v1/system/status")
     stats = get("/api/v1/stats")
     safety = get("/api/v1/safety")
+except LoginRequired:
+    st.warning("Your session expired or was revoked; sign in again.")
+    login_form()
 except Exception as exc:  # noqa: BLE001
     st.error(f"The local API is unavailable at {API_BASE}. Start the API service first. ({type(exc).__name__})")
     st.stop()
@@ -131,6 +192,14 @@ if broken_sources:
     st.warning("Unreliable sources (<50% success recently): " + ", ".join(broken_sources))
 
 with st.sidebar:
+    if st.button("Sign out", key="sign_out"):
+        try:
+            post("/api/v1/auth/logout")
+        except Exception:  # noqa: BLE001 - the local token is discarded either way
+            pass
+        for key in [key for key in st.session_state if key == "api_token" or str(key).startswith("download_")]:
+            st.session_state.pop(key, None)
+        st.rerun()
     st.header("Controls")
     stop = st.toggle(
         "Emergency stop",
@@ -185,7 +254,7 @@ with st.sidebar:
             st.rerun()
         except Exception as exc:  # noqa: BLE001
             st.error(f"Re-evaluation failed: {error_detail(exc)}")
-    st.link_button("Download Excel workbook", f"{BROWSER_API_BASE}/api/v1/workbook", use_container_width=True)
+    offer_download("Download Excel workbook", "/api/v1/workbook", "Yuvraj_AI_Job_Hunter.xlsx", "workbook")
     st.caption(
         f"Schedule: {scheduler.get('schedule', '')}. Last run: {scheduler.get('last_scan_at') or 'never'}. "
         f"Next: {scheduler.get('next_run', '')}."
@@ -388,7 +457,12 @@ with tab_applications:
     if gmail_status.get("connected"):
         st.success("Gmail connected (drafts). " + str(gmail_status.get("capability", "")))
     elif gmail_status.get("configured"):
-        st.link_button("Connect Gmail", f"{BROWSER_API_BASE}/api/v1/gmail/connect")
+        if st.button("Connect Gmail", key="gmail_connect_ticket"):
+            # A single-use, two-minute link: a browser navigation cannot carry the bearer token.
+            st.session_state["gmail_connect_path"] = post("/api/v1/gmail/connect-ticket")["path"]
+        if st.session_state.get("gmail_connect_path"):
+            st.link_button("Open Google consent (link valid once, for 2 minutes)",
+                           f"{BROWSER_API_BASE}{st.session_state.pop('gmail_connect_path')}")
     else:
         st.caption("Gmail is optional. See docs/GMAIL_SETUP.md to add a Google OAuth client.")
     try:
@@ -458,7 +532,9 @@ with tab_applications:
             )
             cols = st.columns(3)
             for column, fmt in zip(cols, ("pdf", "docx", "md"), strict=True):
-                column.link_button(f"Download {fmt.upper()}", f"{BROWSER_API_BASE}/api/v1/applications/{packet['id']}/cv?format={fmt}")
+                with column:
+                    offer_download(f"Download {fmt.upper()}", f"/api/v1/applications/{packet['id']}/cv",
+                                   f"tailored_cv_{packet['id']}.{fmt}", f"cv_{packet['id']}_{fmt}", {"format": fmt})
             with st.expander("What changed vs. the original CV"):
                 st.json(tailored.get("changes", {}))
         buttons = st.columns(4)

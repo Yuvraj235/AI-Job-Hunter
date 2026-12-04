@@ -47,6 +47,8 @@ services:
     environment:
       DATABASE_URL: sqlite:////app/data/db/job_hunter.sqlite3
       PRIVATE_DATA_DIR: /app/data/private
+      # Never migrate implicitly. Set to 1 for one deployment only (backup first; docs/DEPLOYMENT.md).
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-0}
     ports:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     volumes:

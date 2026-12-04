@@ -35,13 +35,69 @@ engine = build_engine()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
 
 
+#: The Alembic revision this code needs (tests assert it equals the migrations' head).
+SCHEMA_HEAD = "20261205_05"
+
+
+class SchemaMismatch(RuntimeError):
+    """The database is managed by Alembic but not at the revision this code needs."""
+
+
+def schema_revision(bind: Engine | None = None) -> tuple[bool, str | None, bool]:
+    """``(managed, current_revision, empty)`` for the database."""
+    from sqlalchemy import inspect, text
+
+    bind = bind or engine
+    inspector = inspect(bind)
+    tables = set(inspector.get_table_names())
+    if "alembic_version" not in tables:
+        return False, None, not tables
+    with bind.connect() as connection:
+        rows = [row[0] for row in connection.execute(text("SELECT version_num FROM alembic_version"))]
+    return True, (rows[0] if len(rows) == 1 else ",".join(rows) or None), False
+
+
+def require_current_schema(bind: Engine | None = None) -> None:
+    """Refuse to run against an Alembic-managed database at another revision.
+
+    The API no longer migrates or creates tables behind Alembic's back: deploying new code on
+    an old schema stops with this message instead of half-working (see docs/DEPLOYMENT.md).
+    """
+    managed, current, _empty = schema_revision(bind)
+    if managed and current != SCHEMA_HEAD:
+        raise SchemaMismatch(
+            f"The database schema is at revision {current or 'none'} but this code needs {SCHEMA_HEAD}. "
+            "Back up the database, then run `alembic upgrade head` (docs/DEPLOYMENT.md). Nothing was changed."
+        )
+
+
 def init_db() -> None:
+    """Prepare the database without ever migrating it implicitly.
+
+    * Alembic-managed database: must already be at :data:`SCHEMA_HEAD`, else
+      :class:`SchemaMismatch` (fail closed; nothing is created or altered).
+    * Empty database (first run): the current schema is created and stamped at the head.
+    * Legacy unmanaged database (created before migrations existed): missing tables are created
+      as before; run ``alembic stamp`` once it is backed up (docs/DEPLOYMENT.md).
+    """
+    from sqlalchemy import text
+
     from job_hunter import models  # noqa: F401
 
     settings = get_settings()
     if engine.url.database and engine.url.database != ":memory:":
         Path(engine.url.database).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    Base.metadata.create_all(bind=engine)
+    managed, _current, empty = schema_revision()
+    if managed:
+        require_current_schema()
+    else:
+        Base.metadata.create_all(bind=engine)
+        if empty:
+            with engine.begin() as connection:
+                connection.execute(text("CREATE TABLE IF NOT EXISTS alembic_version "
+                                        "(version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
+                connection.execute(text("INSERT INTO alembic_version (version_num) VALUES (:head)"),
+                                   {"head": SCHEMA_HEAD})
     if engine.url.database and engine.url.database != ":memory:":
         try:
             Path(engine.url.database).chmod(0o600)

@@ -6,6 +6,13 @@ Examples (run from the project root on the Mac, not inside Docker):
     .venv/bin/python scripts/form_assist.py --application-id 12 --cv data/private/tailored_cvs/job_12/cv.pdf
     .venv/bin/python scripts/form_assist.py --url https://careers.example.com/contact --kind contact_form
 
+The API requires a credential. Create a scoped service token once on the host (it is printed
+once) and keep it in an owner-only file or the environment, never in the repository:
+
+    .venv/bin/python -m job_hunter.auth create-token --name form-assistant --scopes read_private,form_assist
+    # store it in data/private/form_assist.token (chmod 600) and pass --token-file, or export
+    # JOB_HUNTER_API_TOKEN for this shell only.
+
 The browser opens headed by default so you can watch, review and finish the form yourself.
 Nothing is submitted unless --submit is given AND the central permission guard allows it
 (emergency stop off, DRY_RUN=false, the per-action switch on, a current human approval for
@@ -18,6 +25,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -36,14 +45,51 @@ from job_hunter.permissions import (  # noqa: E402
 )
 
 DEFAULT_API = "http://127.0.0.1:8000"
+TOKEN_ENV = "JOB_HUNTER_API_TOKEN"
+_TOKEN = {"value": ""}
+
+
+def load_api_token(token_file: str | None, environ: dict[str, str] | None = None) -> str:
+    """The service token from ``--token-file`` (must be readable by the owner only) or the
+    ``JOB_HUNTER_API_TOKEN`` environment variable. Never printed or logged."""
+    environ = os.environ if environ is None else environ
+    if token_file:
+        path = Path(token_file).expanduser()
+        try:
+            mode = path.stat().st_mode
+        except OSError as exc:
+            raise SystemExit(f"Cannot read the token file ({type(exc).__name__}).") from exc
+        if stat.S_IMODE(mode) & 0o077:
+            raise SystemExit("The token file must be readable by you only: chmod 600 it.")
+        token = path.read_text(encoding="utf-8").strip()
+    else:
+        token = str(environ.get(TOKEN_ENV) or "").strip()
+    if not token:
+        raise SystemExit(
+            "No API credential. Create one with `python -m job_hunter.auth create-token --name form-assistant "
+            f"--scopes read_private,form_assist`, then pass --token-file or set {TOKEN_ENV}."
+        )
+    return token
+
+
+def _headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {_TOKEN['value']}"} if _TOKEN["value"] else {}
+
+
+def _refuse_auth(response: httpx.Response) -> None:
+    if response.status_code == 401:
+        raise SystemExit("The API rejected the credential (missing, expired or revoked token).")
+    if response.status_code == 403:
+        raise SystemExit("The API credential lacks a needed scope (read_private, form_assist).")
 
 
 def _api_get(api: str, path: str) -> dict | None:
     try:
-        response = httpx.get(f"{api}{path}", timeout=20)
+        response = httpx.get(f"{api}{path}", headers=_headers(), timeout=20)
     except httpx.HTTPError as exc:
         print(f"warning: local API unavailable for {path} ({type(exc).__name__})", file=sys.stderr)
         return None
+    _refuse_auth(response)
     if response.status_code == 404:
         print(f"warning: {path} returned 404", file=sys.stderr)
         return None
@@ -54,7 +100,7 @@ def _api_get(api: str, path: str) -> dict | None:
 def _post_result(api: str, application_id: int, payload: dict) -> None:
     try:
         response = httpx.post(
-            f"{api}/api/v1/applications/{application_id}/form-result", json=payload, timeout=20
+            f"{api}/api/v1/applications/{application_id}/form-result", json=payload, headers=_headers(), timeout=20
         )
     except httpx.HTTPError as exc:
         print(f"warning: could not record the result ({type(exc).__name__})", file=sys.stderr)
@@ -129,6 +175,7 @@ class RemotePermissionGuard:
             response = httpx.post(
                 f"{self.api}/api/v1/permissions/check",
                 json={"action": action.value, "application_id": self.application_id},
+                headers=_headers(),
                 timeout=15,
             )
             response.raise_for_status()
@@ -168,6 +215,7 @@ def main() -> None:
     parser.add_argument("--kind", choices=("application", "contact_form"), default="application")
     parser.add_argument("--cv", help="CV file to upload (must be under the private data folder).")
     parser.add_argument("--api", default=DEFAULT_API, help="Local API base URL.")
+    parser.add_argument("--token-file", help=f"File holding the API service token (chmod 600); else ${TOKEN_ENV}.")
     parser.add_argument("--headless", action="store_true", help="Run without a visible window.")
     parser.add_argument("--inspect-only", action="store_true", help="Only list fields; no filling.")
     parser.add_argument(
@@ -179,6 +227,7 @@ def main() -> None:
 
     settings = get_settings()
     api = args.api.rstrip("/")
+    _TOKEN["value"] = load_api_token(args.token_file)
     application = None
     if args.application_id is not None:
         application = _api_get(api, f"/api/v1/applications/{args.application_id}")

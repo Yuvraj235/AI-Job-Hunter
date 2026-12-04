@@ -1,43 +1,46 @@
-"""Serialized, durable email send lifecycle (P0 remediation after the second Codex review).
+"""Serialized, durable, content-bound email send lifecycle.
 
-The previous flow checked permission, then handed a permission *snapshot* to the Gmail client;
-a withdrawal committed in between was not seen. Now every send goes through a durable ledger
-(``email_dispatches``) and two compare-and-set transitions, each in a write-locked transaction
-(``BEGIN IMMEDIATE`` on SQLite, ``SELECT … FOR UPDATE`` elsewhere) with the authorization
-re-checked from the database inside the lock:
+Every send goes through a durable ledger (``email_dispatches``) and write-locked transactions
+(``BEGIN IMMEDIATE`` on SQLite, ``SELECT … FOR UPDATE`` elsewhere) that re-check authorization
+from the database, never from a snapshot:
 
-``reserve``  application ``APPROVED`` → ``SENDING``; dispatch row ``reserved``.
-``begin``    dispatch ``reserved`` → ``dispatching``, immediately before the provider request.
-             This is the point of no return; the Gmail client cannot send without it.
-``complete`` dispatch → ``dispatched``; application → ``SENT`` (Gmail confirmed the SENT label).
-``fail``     provider refused (nothing sent) → dispatch ``failed``; application back to
-             ``APPROVED`` (or ``DISMISSED`` if a withdrawal was requested meanwhile).
-             Outcome unknown (timeout, 5xx, crash) → dispatch ``uncertain``; application
-             ``SEND_UNCERTAIN``. Nothing is ever retried automatically from an unknown outcome.
+``reserve``  application ``APPROVED`` → ``SENDING``; dispatch ``reserved``.
+``begin``    dispatch ``reserved`` → ``dispatching``. The exact message is rendered from the
+             approved content (``job_hunter.outbound_email``) and its SHA-256 recorded.
+``handoff``  ONE write-locked transaction held *across the provider request*: the final
+             authorization check (withdrawal, emergency stop, approval of exactly this content,
+             switches, gates, verified recipient, message bytes unchanged since ``begin``), a
+             durable hand-off marker file, the provider request with exactly those bytes, and the
+             outcome (``dispatched`` + ``SENT`` / ``failed`` / ``uncertain``).
 
-Withdrawal is serialized against both transitions:
+Point of no return
+------------------
+The point of no return is inside ``handoff``: the moment its final check has passed and the
+hand-off marker has been written, while the transaction still holds the write lock. From there
+until the outcome commits, no withdrawal, revocation or emergency stop can commit (they wait for
+the lock), so none of them can be told it prevented a send that is already with Gmail. Anything
+that commits *before* that point — a withdrawal or stop after ``reserve`` or after ``begin`` —
+cancels the dispatch, and ``handoff`` then refuses without calling the provider. Nothing is
+retried after the request may have reached the provider.
 
-* before reservation (``APPROVED`` or earlier): the packet becomes ``DISMISSED``, approvals are
-  revoked, and a later reservation fails its compare-and-set: no provider call;
-* after reservation but before ``begin``: the reservation is ``cancelled`` (``begin`` then
-  fails): no provider call, and the withdrawal truthfully reports ``prevented=True``;
-* after ``begin`` (or ``SEND_UNCERTAIN``/``SENT``): the request is recorded and approvals are
-  revoked so nothing further is sent, but the withdrawal reports ``prevented=False``: a message
-  handed to the provider cannot be recalled.
+Crash safety: if the process dies during the request, the transaction rolls back but the marker
+file remains; a ``dispatching`` row *with* a marker is treated as possibly sent (``uncertain``,
+never retried, never reported as prevented), one *without* a marker never reached the provider
+(withdrawal and recovery may cancel it truthfully).
 
-At most one active dispatch per application is enforced by a partial unique index, so
-concurrent or repeated send attempts cannot dispatch the same email twice. Expired leases are
-recovered (``reserved`` → ``expired``, not sent; ``dispatching`` → ``uncertain``) and an
-uncertain outcome is resolved by reconciling with Gmail or by the local user's explicit
-resolution after checking the Sent folder. Every step is in the audit log.
+Uncertain outcomes are resolved by finding the message's unique ``Message-ID`` in Gmail's Sent
+mail (needs the optional read-only scope) or by the local user after checking the Sent folder.
+Every step is in the audit log.
 """
 
 from __future__ import annotations
 
+import os
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -46,7 +49,14 @@ from sqlalchemy.orm import Session
 
 from job_hunter.config import Settings, get_settings
 from job_hunter.employer_identity import identity_snapshot
-from job_hunter.models import ACTIVE_DISPATCH_STATES, Application, AuditEvent, EmailDispatch
+from job_hunter.models import (
+    ACTIVE_DISPATCH_STATES,
+    Application,
+    AppSetting,
+    AuditEvent,
+    EmailDispatch,
+)
+from job_hunter.outbound_email import MessageRejected, OutboundMessage
 from job_hunter.outreach_policy import contact_on_verified_employer
 from job_hunter.permissions import OutboundAction, PermissionGuard, revoke_approvals
 from job_hunter.statuses import ApplicationStatus, record_transition
@@ -59,11 +69,20 @@ DISPATCH_LEASE = timedelta(minutes=10)
 PRE_DISPATCH_STATUSES = frozenset(
     {"DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED", "FAILED", "prepared", "draft_only"}
 )
-ContentHashFn = Callable[[Application, Session], str]
+#: ``(application, session, message_id, date) -> (exact message, content hash of exactly that content)``
+MessageFn = Callable[[Application, Session, str, datetime], tuple[OutboundMessage, str]]
+#: Test barriers at the dispatch boundaries (see tests); production leaves this empty.
+CHECKPOINTS: dict[str, Callable[[], None]] = {}
+
+
+def _checkpoint(name: str) -> None:
+    hook = CHECKPOINTS.get(name)
+    if hook is not None:
+        hook()
 
 
 class DispatchRefused(RuntimeError):
-    """The state machine refused a transition; ``code`` says why."""
+    """The state machine refused a transition; ``code`` says why. Nothing was sent."""
 
     def __init__(self, code: str, reasons: list[str]):
         self.code = code
@@ -71,10 +90,14 @@ class DispatchRefused(RuntimeError):
         super().__init__(f"{code}: {'; '.join(reasons)}")
 
 
+class ProviderRefused(Exception):
+    """Raised by a transmit function when the provider definitively did not accept the message
+    (it was never sent). Any other exception from a transmit function means the outcome is unknown."""
+
+
 @dataclass
 class DispatchAuthorization:
-    """Proof of one durable reservation. The Gmail client calls :meth:`begin` immediately before
-    the provider request; ``begin`` re-checks everything in the database under a write lock."""
+    """Proof of one durable reservation; consumed by :func:`begin_dispatch` and :func:`handoff`."""
 
     session: Session
     dispatch_id: int
@@ -83,12 +106,25 @@ class DispatchAuthorization:
     draft_id: str
     content_sha256: str
     settings: Settings
-    content_hash_fn: ContentHashFn
-    draft_message_id: str = ""
+    message_fn: MessageFn
     begun: bool = field(default=False)
+    handed_off: bool = field(default=False)
+    message: OutboundMessage | None = None
 
-    def begin(self) -> None:
-        begin_dispatch(self)
+
+class HandoffTicket:
+    """Issued only inside :func:`handoff`, under the write lock, for exactly one message. The Gmail
+    client refuses to send without an active ticket whose digest matches the bytes."""
+
+    __slots__ = ("dispatch_id", "raw_sha256", "active")
+
+    def __init__(self, dispatch_id: int, raw_sha256: str):
+        self.dispatch_id = dispatch_id
+        self.raw_sha256 = raw_sha256
+        self.active = False
+
+
+Transmit = Callable[[bytes, HandoffTicket], dict[str, str]]
 
 
 def _now() -> datetime:
@@ -101,22 +137,40 @@ def _aware(value: datetime | None) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def run_locked(session: Session, work: Callable[[], Any]) -> Any:
-    """Run ``work`` in one write-locked transaction and commit it. Lock conflicts are retried
-    from scratch (a fresh snapshot), so a decision is never made on stale data."""
+def _is_lock_error(exc: OperationalError) -> bool:
+    text = str(exc).casefold()
+    return "locked" in text or "busy" in text
+
+
+def _acquire_write_lock(session: Session) -> None:
+    """Start a write-locked transaction on a fresh snapshot (lock conflicts retried)."""
     for attempt in range(6):
         try:
             session.commit()  # nothing from the caller leaks into (or out of) this transaction
             if session.get_bind().dialect.name == "sqlite":
                 session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             session.expire_all()
+            return
+        except OperationalError as exc:
+            session.rollback()
+            if attempt == 5 or not _is_lock_error(exc):
+                raise
+    raise RuntimeError("unreachable")
+
+
+def run_locked(session: Session, work: Callable[[], Any]) -> Any:
+    """Run ``work`` in one write-locked transaction and commit it. Lock conflicts are retried
+    from scratch (a fresh snapshot), so a decision is never made on stale data. ``work`` must
+    have no side effects outside the database (it may run more than once)."""
+    for attempt in range(6):
+        try:
+            _acquire_write_lock(session)
             result = work()
             session.commit()
             return result
         except OperationalError as exc:
             session.rollback()
-            text = str(exc).casefold()
-            if attempt == 5 or not ("locked" in text or "busy" in text):
+            if attempt == 5 or not _is_lock_error(exc):
                 raise
         except BaseException:
             session.rollback()
@@ -134,6 +188,10 @@ def locked_application(session: Session, application_id: int) -> Application | N
 
 def _application(session: Session, application_id: int) -> Application | None:
     return session.get(Application, application_id, with_for_update=True, populate_existing=True)
+
+
+def _dispatch(session: Session, dispatch_id: int) -> EmailDispatch | None:
+    return session.get(EmailDispatch, dispatch_id, with_for_update=True, populate_existing=True)
 
 
 def _audit(session: Session, event_type: str, application_id: int, **details: Any) -> None:
@@ -170,20 +228,58 @@ def _active_dispatch(session: Session, application_id: int) -> EmailDispatch | N
     )
 
 
+# ------------------------------------------------------------------- hand-off marker
+def handoff_marker(settings: Settings, token: str) -> Path:
+    return settings.private_data_dir / "dispatch_handoff" / f"{token}.handoff"
+
+
+def _marker_exists(settings: Settings, dispatch: EmailDispatch) -> bool:
+    return handoff_marker(settings, dispatch.reservation_token).exists()
+
+
+def _write_marker(settings: Settings, dispatch: EmailDispatch) -> None:
+    """Durably record that the provider may receive this message from now on (fsync'd)."""
+    path = handoff_marker(settings, dispatch.reservation_token)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(descriptor, f"{dispatch.id} {dispatch.rfc822_sha256}\n".encode("ascii"))
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _remove_marker(settings: Settings, dispatch_token: str) -> None:
+    try:
+        handoff_marker(settings, dispatch_token).unlink(missing_ok=True)
+    except OSError:
+        pass  # harmless: the row is no longer "dispatching"
+
+
+def _message_id(token: str) -> str:
+    return f"<jh-{token}@job-hunter.invalid>"
+
+
 # ------------------------------------------------------------------------------ reserve
 def reserve_email_dispatch(
     session: Session,
     application_id: int,
     *,
-    content_hash_fn: ContentHashFn,
+    message_fn: MessageFn,
     settings: Settings | None = None,
     actor: str = "local_user",
 ) -> DispatchAuthorization:
     """``APPROVED`` → ``SENDING`` with a durable reservation, or :class:`DispatchRefused`.
 
     The application row is locked first; the full permission check then runs against the
-    current database state (approval for the exact content, no revocation, not withdrawn, job
-    gates, switches, emergency stop, daily cap). A stale permission snapshot is never used.
+    current database state (approval for exactly the content that would be sent, no
+    revocation, not withdrawn, job gates, switches, emergency stop, daily cap, verified
+    recipient). A stale permission snapshot is never used.
     """
     settings = settings or get_settings()
 
@@ -213,7 +309,14 @@ def reserve_email_dispatch(
         draft_id = application.gmail_draft_id or str((application.result or {}).get("gmail_draft_id") or "")
         if refusal is None and not draft_id:
             refusal = DispatchRefused("no_draft", ["Create and review the Gmail draft first."])
-        content_hash = content_hash_fn(application, session) if refusal is None else ""
+        token = secrets.token_hex(16)
+        now = _now()
+        content_hash = ""
+        if refusal is None:
+            try:
+                message, content_hash = message_fn(application, session, _message_id(token), now)
+            except (MessageRejected, OSError) as exc:
+                refusal = DispatchRefused("invalid_message", [f"The approved content cannot be sent: {exc}"])
         if refusal is None:
             decision = PermissionGuard(settings, session).check(
                 OutboundAction.EMAIL_SEND, entity_type="application", entity_id=application.id,
@@ -230,11 +333,10 @@ def reserve_email_dispatch(
         attempt = int(session.scalar(
             select(func.max(EmailDispatch.attempt)).where(EmailDispatch.application_id == application_id)
         ) or 0) + 1
-        now = _now()
         dispatch = EmailDispatch(
-            application_id=application_id, attempt=attempt, state="reserved", reservation_token=secrets.token_hex(16),
-            content_sha256=content_hash, draft_id=draft_id, recipient=application.recipient or "", actor=actor,
-            reserved_at=now, lease_expires_at=now + RESERVED_LEASE,
+            application_id=application_id, attempt=attempt, state="reserved", reservation_token=token,
+            content_sha256=content_hash, draft_id=draft_id, recipient=message.recipient, actor=actor,
+            reserved_at=now, lease_expires_at=now + RESERVED_LEASE, rfc822_message_id=message.message_id,
         )
         session.add(dispatch)
         session.flush()
@@ -245,20 +347,21 @@ def reserve_email_dispatch(
         return DispatchAuthorization(
             session=session, dispatch_id=dispatch.id, application_id=application_id,
             token=dispatch.reservation_token, draft_id=draft_id, content_sha256=content_hash,
-            settings=settings, content_hash_fn=content_hash_fn,
+            settings=settings, message_fn=message_fn,
         )
 
     result = _locked(session, work)
     if isinstance(result, DispatchRefused):
         raise result
+    _checkpoint("after_reserve")
     return result
 
 
 def recipient_reasons(session: Session, application: Application) -> list[str]:
     """The recipient must be published by the *currently* verified employer identity.
 
-    Read from the database each time, so an email approved before identity was revoked (or
-    approved under the old rule that trusted a job source's company URL) cannot be sent.
+    Read from the database each time (expired, unflagged-registry and revoked links excluded),
+    so an email approved before identity was lost cannot be sent.
     """
     job = application.job
     if job is None:
@@ -278,22 +381,33 @@ def recipient_reasons(session: Session, application: Application) -> list[str]:
     return []
 
 
-# -------------------------------------------------------------------------------- begin
-def _boundary_reasons(
-    session: Session, auth: DispatchAuthorization, dispatch: EmailDispatch, application: Application
-) -> list[str]:
-    """Durable authorization at the dispatch boundary (never a stale snapshot)."""
+# --------------------------------------------------------------- authorization checks
+def _authorization_reasons(
+    session: Session, auth: DispatchAuthorization, dispatch: EmailDispatch, application: Application,
+) -> tuple[list[str], OutboundMessage | None]:
+    """Durable authorization of exactly the bytes that would be sent (never a stale snapshot)."""
     reasons: list[str] = []
     lease = _aware(dispatch.lease_expires_at)
     if lease is None or lease < _now():
         reasons.append("The reservation expired before dispatch.")
     if application.status != A.SENDING.value:
         reasons.append(f"The packet is {application.status}, not SENDING.")
-    current_draft = application.gmail_draft_id or str((application.result or {}).get("gmail_draft_id") or "")
-    if dispatch.draft_id != auth.draft_id or current_draft != dispatch.draft_id:
-        reasons.append("The Gmail draft changed after the reservation.")
-    if auth.content_hash_fn(application, session) != dispatch.content_sha256:
-        reasons.append("The email content changed after it was reserved.")
+    if dispatch.withdrawal_requested_at is not None or (application.result or {}).get("withdrawn_by_system"):
+        reasons.append("The packet was withdrawn.")
+    message: OutboundMessage | None = None
+    try:
+        message, content_hash = auth.message_fn(application, session, dispatch.rfc822_message_id,
+                                                _aware(dispatch.reserved_at) or _now())
+    except (MessageRejected, OSError) as exc:
+        reasons.append(f"The approved content cannot be rendered: {exc}")
+        content_hash = ""
+    if message is not None:
+        if content_hash != dispatch.content_sha256:
+            reasons.append("The email content changed after it was reserved.")
+        if dispatch.rfc822_sha256 and message.raw_sha256 != dispatch.rfc822_sha256:
+            reasons.append("The message bytes differ from the ones fixed when dispatch began.")
+        if message.recipient.casefold() != (dispatch.recipient or "").casefold():
+            reasons.append("The recipient changed after the reservation.")
     guard = PermissionGuard(auth.settings, session)
     if guard.emergency_stop_active():
         reasons.append("Emergency stop is active.")
@@ -306,25 +420,40 @@ def _boundary_reasons(
         OutboundAction.EMAIL_SEND, "application", str(application.id), dispatch.content_sha256
     ):
         reasons.append("No current human approval for this exact email (revoked, changed or expired).")
-    if (application.result or {}).get("withdrawn_by_system"):
-        reasons.append("The packet was withdrawn.")
     job = application.job
     if job is not None and ((job.metadata_json or {}).get("application_gates") or {}).get("decision") == "reject":
         reasons.append("The job now fails a hard application gate.")
     reasons.extend(recipient_reasons(session, application))
-    return reasons
+    return reasons, message
 
 
-def begin_dispatch(auth: DispatchAuthorization) -> None:
-    """``reserved`` → ``dispatching`` (compare-and-set), re-checking authorization in the lock.
+def _abort(session: Session, dispatch: EmailDispatch, application: Application, reasons: list[str], *,
+           stage: str) -> DispatchRefused:
+    """End a dispatch the provider never saw (``aborted``) and return the packet to the right state."""
+    dispatch.state, dispatch.completed_at, dispatch.error = "aborted", _now(), "; ".join(reasons)[:2000]
+    if dispatch.withdrawal_requested_at is not None or (application.result or {}).get("withdrawn_by_system"):
+        target = A.DISMISSED.value
+    elif any(reason.startswith("No current human approval") for reason in reasons):
+        target = A.AWAITING_APPROVAL.value  # the approval is gone: a fresh one is required
+    else:
+        target = A.APPROVED.value
+    if application.status == A.SENDING.value:
+        _move(session, application, target, reason="Dispatch aborted before the provider was called: "
+              + "; ".join(reasons), actor="email_dispatch")
+    _note(application, dispatch, aborted_reasons=reasons)
+    _audit(session, "email_dispatch_aborted", application.id, dispatch_id=dispatch.id, stage=stage,
+           reasons=reasons, provider_called=False)
+    return DispatchRefused("denied", reasons)
 
-    Raises :class:`DispatchRefused` when the reservation was cancelled (withdrawal), already
-    used, expired, or is no longer authorized; in that case the provider must not be called.
-    """
+
+# -------------------------------------------------------------------------------- begin
+def begin_dispatch(auth: DispatchAuthorization) -> OutboundMessage:
+    """``reserved`` → ``dispatching``: render and fix the exact message, re-checking everything
+    under the lock. Raises :class:`DispatchRefused` (nothing sent) when not allowed."""
     session = auth.session
 
-    def work() -> DispatchRefused | None:
-        dispatch = session.get(EmailDispatch, auth.dispatch_id, with_for_update=True, populate_existing=True)
+    def work() -> OutboundMessage | DispatchRefused:
+        dispatch = _dispatch(session, auth.dispatch_id)
         application = _application(session, auth.application_id)
         if dispatch is None or application is None or dispatch.reservation_token != auth.token:
             return DispatchRefused("unknown_reservation", ["No such dispatch reservation."])
@@ -332,137 +461,181 @@ def begin_dispatch(auth: DispatchAuthorization) -> None:
             _audit(session, "email_dispatch_refused", auth.application_id, stage="begin", dispatch_id=dispatch.id,
                    code="not_reserved", state=dispatch.state)
             return DispatchRefused("not_reserved", [f"The reservation is {dispatch.state}; dispatch may not begin."])
-        reasons = _boundary_reasons(session, auth, dispatch, application)
+        reasons, message = _authorization_reasons(session, auth, dispatch, application)
+        if reasons or message is None:
+            return _abort(session, dispatch, application, reasons or ["No message."], stage="begin")
         now = _now()
-        if reasons:
-            dispatch.state, dispatch.completed_at, dispatch.error = "aborted", now, "; ".join(reasons)[:2000]
-            if (application.result or {}).get("withdrawn_by_system"):
-                target = A.DISMISSED.value
-            elif any(reason.startswith("No current human approval") for reason in reasons):
-                target = A.AWAITING_APPROVAL.value  # the approval is gone: a fresh one is required
-            else:
-                target = A.APPROVED.value
-            if application.status == A.SENDING.value:
-                _move(session, application, target, reason="Dispatch aborted before the provider was called: "
-                      + "; ".join(reasons), actor="email_dispatch")
-            _note(application, dispatch, aborted_reasons=reasons)
-            _audit(session, "email_dispatch_aborted", auth.application_id, dispatch_id=dispatch.id,
-                   reasons=reasons, provider_called=False)
-            return DispatchRefused("denied", reasons)
         dispatch.state, dispatch.dispatch_started_at = "dispatching", now
         dispatch.lease_expires_at = now + DISPATCH_LEASE
-        dispatch.draft_message_id = auth.draft_message_id[:200]
-        _note(application, dispatch, dispatch_started_at=now.isoformat())
+        dispatch.rfc822_sha256 = message.raw_sha256
+        _note(application, dispatch, dispatch_started_at=now.isoformat(), rfc822_sha256=message.raw_sha256)
         _audit(session, "email_dispatch_started", auth.application_id, dispatch_id=dispatch.id,
-               note="Point of no return: the provider may receive this message from now on.")
-        return None
+               rfc822_sha256=message.raw_sha256,
+               note="Message fixed; it is handed to the provider only by the locked hand-off.")
+        return message
 
-    refusal = _locked(session, work)
-    if refusal is not None:
-        raise refusal
-    auth.begun = True
+    outcome = _locked(session, work)
+    if isinstance(outcome, DispatchRefused):
+        raise outcome
+    auth.begun, auth.message = True, outcome
+    _checkpoint("after_begin")
+    return outcome
 
 
-def release_reservation(auth: DispatchAuthorization, reason: str) -> None:
-    """Abort a reservation that never reached ``begin`` (nothing was handed to the provider)."""
+# ------------------------------------------------------------------------------ handoff
+def handoff(auth: DispatchAuthorization, transmit: Transmit) -> dict[str, Any]:
+    """The final check and the provider request in ONE write-locked transaction.
+
+    Returns ``{"outcome": "sent", "message_id", "thread_id"}``, ``{"outcome": "refused", "error"}``
+    (provider definitively refused: nothing sent) or ``{"outcome": "uncertain", "error"}``. Raises
+    :class:`DispatchRefused` when the final check fails: the provider was never called.
+    The request is never retried.
+    """
     session = auth.session
-
-    def work() -> None:
-        dispatch = session.get(EmailDispatch, auth.dispatch_id, with_for_update=True, populate_existing=True)
+    settings = auth.settings
+    if not auth.begun or auth.handed_off:
+        raise DispatchRefused("not_begun", ["Dispatch must begin exactly once before the hand-off."])
+    auth.handed_off = True
+    _acquire_write_lock(session)
+    transmitted = False
+    try:
+        dispatch = _dispatch(session, auth.dispatch_id)
         application = _application(session, auth.application_id)
         if dispatch is None or application is None or dispatch.reservation_token != auth.token:
-            return
-        if dispatch.state != "reserved":
-            return
+            session.rollback()
+            raise DispatchRefused("unknown_reservation", ["No such dispatch reservation."])
+        if dispatch.state != "dispatching":
+            _audit(session, "email_dispatch_refused", auth.application_id, stage="handoff", dispatch_id=dispatch.id,
+                   code="not_dispatching", state=dispatch.state)
+            session.commit()
+            raise DispatchRefused("not_dispatching", [
+                f"The dispatch is {dispatch.state} (withdrawn, stopped or recovered before the hand-off); "
+                "nothing was sent."
+            ])
+        reasons, message = _authorization_reasons(session, auth, dispatch, application)
+        if not reasons and (message is None or message.raw_sha256 != dispatch.rfc822_sha256):
+            reasons = ["The message bytes differ from the ones fixed when dispatch began."]
+        if reasons or message is None:
+            refusal = _abort(session, dispatch, application, reasons, stage="handoff")
+            session.commit()
+            raise refusal
+        try:
+            _write_marker(settings, dispatch)
+        except OSError as exc:
+            refusal = _abort(session, dispatch, application, [f"The hand-off marker could not be written ({exc})."],
+                             stage="handoff")
+            session.commit()
+            raise refusal from exc
+        # ---- point of no return: the lock is held until the outcome below is committed ----
+        _checkpoint("before_provider_request")
+        ticket = HandoffTicket(dispatch.id, message.raw_sha256)
+        ticket.active = True
+        transmitted = True
+        try:
+            sent = transmit(message.raw, ticket)
+            outcome: dict[str, Any] = {"outcome": "sent", "message_id": str(sent.get("message_id") or ""),
+                                       "thread_id": str(sent.get("thread_id") or "")}
+            if not outcome["message_id"]:
+                outcome = {"outcome": "uncertain", "error": "The provider returned no message ID."}
+        except ProviderRefused as exc:
+            outcome = {"outcome": "refused", "error": str(exc)[:500]}
+        except Exception as exc:  # noqa: BLE001 - every other failure leaves the outcome unknown
+            outcome = {"outcome": "uncertain", "error": f"{type(exc).__name__}: {exc}"[:500]}
+        finally:
+            ticket.active = False
+        _checkpoint("after_provider_response")
+        _record_outcome(session, dispatch, application, outcome)
+        session.commit()
+    except BaseException:
+        if session.in_transaction():
+            session.rollback()
+        raise
+    if transmitted:
+        _remove_marker(settings, auth.token)
+    return outcome
+
+
+def _record_outcome(session: Session, dispatch: EmailDispatch, application: Application, outcome: dict[str, Any]) -> None:
+    now = _now()
+    late = dispatch.withdrawal_requested_at is not None
+    if outcome["outcome"] == "sent":
+        dispatch.state, dispatch.completed_at = "dispatched", now
+        dispatch.provider_message_id = outcome["message_id"][:200]
+        dispatch.provider_thread_id = outcome["thread_id"][:200]
+        application.gmail_message_id, application.gmail_thread_id = outcome["message_id"], outcome["thread_id"]
+        application.sent_at = now
+        _move(session, application, A.SENT.value, reason="Gmail confirmed SENT.", actor="gmail")
+        _note(application, dispatch, completed_at=now.isoformat(), rfc822_sha256=dispatch.rfc822_sha256)
+        _audit(session, "email_sent", application.id, dispatch_id=dispatch.id, gmail_message_id=outcome["message_id"],
+               confirmed_by="gmail_api", rfc822_sha256=dispatch.rfc822_sha256, withdrawal_requested_too_late=late or None)
+        return
+    dispatch.error = outcome["error"][:2000]
+    application.result = {**(application.result or {}), "last_send_error": outcome["error"][:500]}
+    if outcome["outcome"] == "refused":
+        dispatch.state, dispatch.completed_at = "failed", now
+        withdrawn = late or bool((application.result or {}).get("withdrawn_by_system"))
+        _move(session, application, A.DISMISSED.value if withdrawn else A.APPROVED.value,
+              reason=f"Not sent (provider refused): {outcome['error']}", actor="email_dispatch")
+        _note(application, dispatch, error=outcome["error"][:300], sent=False)
+        _audit(session, "email_dispatch_failed_not_sent", application.id, dispatch_id=dispatch.id,
+               error=outcome["error"][:500], withdrawn=withdrawn or None)
+        return
+    dispatch.state = "uncertain"
+    _move(session, application, A.SEND_UNCERTAIN.value,
+          reason=f"Send outcome unknown: {outcome['error']}. Not retried; reconcile with Gmail.", actor="email_dispatch")
+    _note(application, dispatch, error=outcome["error"][:300], sent="unknown")
+    _audit(session, "email_dispatch_outcome_uncertain", application.id, dispatch_id=dispatch.id,
+           error=outcome["error"][:500])
+
+
+def release_reservation(auth: DispatchAuthorization, reason: str) -> bool:
+    """Abort a dispatch that never reached the hand-off (nothing was handed to the provider).
+    Returns False (and changes nothing) when it may already have been handed over."""
+    session = auth.session
+
+    def work() -> bool:
+        dispatch = _dispatch(session, auth.dispatch_id)
+        application = _application(session, auth.application_id)
+        if dispatch is None or application is None or dispatch.reservation_token != auth.token:
+            return False
+        if dispatch.state not in {"reserved", "dispatching"} or _marker_exists(auth.settings, dispatch):
+            return False
         dispatch.state, dispatch.completed_at, dispatch.error = "aborted", _now(), reason[:2000]
         if application.status == A.SENDING.value:
-            _move(session, application, A.APPROVED.value, reason=f"Reservation released: {reason}",
-                  actor="email_dispatch")
+            withdrawn = bool((application.result or {}).get("withdrawn_by_system"))
+            _move(session, application, A.DISMISSED.value if withdrawn else A.APPROVED.value,
+                  reason=f"Dispatch released before the hand-off: {reason}", actor="email_dispatch")
         _note(application, dispatch, released=reason[:300])
         _audit(session, "email_dispatch_aborted", auth.application_id, dispatch_id=dispatch.id, reasons=[reason],
                provider_called=False)
+        return True
+
+    return bool(_locked(session, work))
+
+
+def record_draft_cleanup(session: Session, dispatch_id: int, result: str) -> None:
+    """Record what happened to the Gmail preview draft after a send (it is never sent)."""
+
+    def work() -> None:
+        dispatch = _dispatch(session, dispatch_id)
+        if dispatch is not None:
+            dispatch.draft_cleanup = result[:40]
+            _audit(session, "gmail_preview_draft_" + result[:40], dispatch.application_id, dispatch_id=dispatch_id)
 
     _locked(session, work)
 
 
-# ----------------------------------------------------------------------------- finalize
-def complete_dispatch(auth: DispatchAuthorization, *, message_id: str, thread_id: str) -> None:
-    """The provider confirmed the message as SENT."""
-    session = auth.session
-
-    def work() -> DispatchRefused | None:
-        dispatch = session.get(EmailDispatch, auth.dispatch_id, with_for_update=True, populate_existing=True)
-        application = _application(session, auth.application_id)
-        if dispatch is None or application is None or dispatch.reservation_token != auth.token:
-            return DispatchRefused("unknown_reservation", ["No such dispatch reservation."])
-        if dispatch.state not in {"dispatching", "uncertain"}:
-            # A "success" for a dispatch that never began means something bypassed the state
-            # machine: record it as uncertain for a human, never as a clean send.
-            dispatch.state, dispatch.error = "uncertain", f"Provider reported success while {dispatch.state}."
-            _move(session, application, A.SEND_UNCERTAIN.value, reason=dispatch.error, actor="email_dispatch")
-            _audit(session, "email_dispatch_protocol_violation", auth.application_id, dispatch_id=dispatch.id)
-            return DispatchRefused("protocol_violation", [dispatch.error])
-        now = _now()
-        dispatch.state, dispatch.completed_at = "dispatched", now
-        dispatch.provider_message_id, dispatch.provider_thread_id = message_id[:200], thread_id[:200]
-        late = dispatch.withdrawal_requested_at is not None
-        if late:
-            dispatch.outcome_note = "A withdrawal was requested after dispatch began; it could not be prevented."
-        application.gmail_message_id, application.gmail_thread_id, application.sent_at = message_id, thread_id, now
-        _move(session, application, A.SENT.value, reason="Gmail confirmed SENT.", actor="gmail")
-        _note(application, dispatch, completed_at=now.isoformat(), withdrawal_too_late=late or None)
-        _audit(session, "email_sent", auth.application_id, dispatch_id=dispatch.id, gmail_message_id=message_id,
-               confirmed_by="gmail_api", withdrawal_requested_too_late=late or None)
-        return None
-
-    refusal = _locked(session, work)
-    if refusal is not None:
-        raise refusal
-
-
-def fail_dispatch(auth: DispatchAuthorization, error: str, *, definitive: bool) -> str:
-    """Record a failed provider call. ``definitive`` means the provider refused and nothing was
-    sent; otherwise the outcome is unknown and the email becomes ``SEND_UNCERTAIN``."""
-    session = auth.session
-
-    def work() -> str:
-        dispatch = session.get(EmailDispatch, auth.dispatch_id, with_for_update=True, populate_existing=True)
-        application = _application(session, auth.application_id)
-        if dispatch is None or application is None or dispatch.reservation_token != auth.token:
-            return "unknown_reservation"
-        if dispatch.state == "reserved":
-            definitive_now = True  # the provider was never called
-        elif dispatch.state in {"dispatching", "uncertain"}:
-            definitive_now = definitive
-        else:
-            return dispatch.state
-        now = _now()
-        dispatch.error = error[:2000]
-        if definitive_now:
-            dispatch.state, dispatch.completed_at = "failed", now
-            withdrawn = dispatch.withdrawal_requested_at is not None or bool(
-                (application.result or {}).get("withdrawn_by_system")
-            )
-            target = A.DISMISSED.value if withdrawn else A.APPROVED.value
-            _move(session, application, target, reason=f"Not sent (provider refused): {error}", actor="email_dispatch")
-            application.result = {**(application.result or {}), "last_send_error": error[:500]}
-            _note(application, dispatch, error=error[:300], sent=False)
-            _audit(session, "email_dispatch_failed_not_sent", auth.application_id, dispatch_id=dispatch.id,
-                   error=error[:500], withdrawn=withdrawn or None)
-            return "failed"
-        dispatch.state = "uncertain"
-        _move(session, application, A.SEND_UNCERTAIN.value,
-              reason=f"Send outcome unknown: {error}. Not retried; reconcile with Gmail.", actor="email_dispatch")
-        application.result = {**(application.result or {}), "last_send_error": error[:500]}
-        _note(application, dispatch, error=error[:300], sent="unknown")
-        _audit(session, "email_dispatch_outcome_uncertain", auth.application_id, dispatch_id=dispatch.id,
-               error=error[:500])
-        return "uncertain"
-
-    return _locked(session, work)
-
-
 # ---------------------------------------------------------------------------- withdraw
+def _cancel_pre_handoff(
+    session: Session, settings: Settings, dispatch: EmailDispatch | None
+) -> bool:
+    """Whether ``dispatch`` can still be cancelled truthfully: reserved, or dispatching without a
+    hand-off marker. Must be called under the write lock (the hand-off holds it while sending)."""
+    return dispatch is not None and (
+        dispatch.state == "reserved" or (dispatch.state == "dispatching" and not _marker_exists(settings, dispatch))
+    )
+
+
 def withdraw_application(
     session: Session,
     application_id: int,
@@ -471,14 +644,16 @@ def withdraw_application(
     actor: str = "orchestrator",
     only_if_status: set[str] | frozenset[str] | None = None,
     result_update: dict[str, Any] | None = None,
+    settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Withdraw a packet, serialized against reservation and dispatch.
+    """Withdraw a packet, serialized against reservation, begin and the hand-off.
 
     Returns ``{"prevented": bool, "state": str, "detail": str}``. ``prevented`` is True only when
-    nothing was or can be handed to a provider; it is never claimed for a dispatch that began.
-    ``only_if_status`` refuses (``refused: True``, nothing changed) unless the packet is, under
-    the lock, in one of those states; ``result_update`` is merged into ``result`` in the lock.
+    nothing was or can be handed to a provider; it is never claimed for a dispatch whose hand-off
+    began. ``only_if_status`` refuses (``refused: True``, nothing changed) unless the packet is,
+    under the lock, in one of those states; ``result_update`` is merged into ``result`` in the lock.
     """
+    settings = settings or get_settings()
 
     def revoke(application: Application) -> None:
         revoke_approvals(session, entity_type="application", entity_id=application.id, reason=reason, actor=actor)
@@ -510,21 +685,22 @@ def withdraw_application(
             return {"prevented": True, "state": A.DISMISSED.value,
                     "detail": "Withdrawn before any dispatch; nothing was or can be sent."}
         dispatch = _active_dispatch(session, application_id)
-        if status == A.SENDING.value and dispatch is not None and dispatch.state == "reserved":
+        if status == A.SENDING.value and _cancel_pre_handoff(session, settings, dispatch):
+            stage = dispatch.state
             dispatch.state, dispatch.completed_at, dispatch.withdrawal_requested_at = "cancelled", now, now
-            dispatch.error = f"Cancelled by withdrawal: {reason}"[:2000]
+            dispatch.error = f"Cancelled by withdrawal ({stage}, before the hand-off): {reason}"[:2000]
             application.result = {**(application.result or {}), "withdrawn_by_system": True,
                                   "approvals_revoked_at": now.isoformat(), "send_blocked": True}
             application.authorized_at = None
             _move(session, application, A.DISMISSED.value,
-                  reason=f"Withdrawn; the reserved dispatch was cancelled before the provider was called: {reason}",
+                  reason=f"Withdrawn; the {stage} dispatch was cancelled before the provider was called: {reason}",
                   actor=actor)
             _note(application, dispatch, cancelled=True)
             revoke(application)
             _audit(session, "email_dispatch_cancelled", application_id, dispatch_id=dispatch.id, prevented=True,
-                   provider_called=False, actor=actor, reason=reason[:500])
+                   stage=stage, provider_called=False, actor=actor, reason=reason[:500])
             return {"prevented": True, "state": A.DISMISSED.value,
-                    "detail": "The reserved dispatch was cancelled before the provider was called."}
+                    "detail": f"The {stage} dispatch was cancelled before it was handed to Gmail; nothing was sent."}
         if dispatch is not None and dispatch.state in {"dispatching", "uncertain"}:
             dispatch.withdrawal_requested_at = dispatch.withdrawal_requested_at or now
         revoke(application)
@@ -534,8 +710,8 @@ def withdraw_application(
         if sent:
             detail = "Already sent; a sent email cannot be recalled. Approvals were revoked so nothing further is sent."
         elif status == A.SENDING.value:
-            detail = ("Dispatch had already begun; the message may already be with Gmail and cannot be recalled. "
-                      "If Gmail refuses it, the packet will be dismissed; it will never be retried.")
+            detail = ("The message was already handed to Gmail (the process may have stopped during the request); "
+                      "it may have been sent and cannot be recalled. It will never be retried.")
         elif status == A.SEND_UNCERTAIN.value:
             detail = ("The send outcome is unknown; if it was delivered it cannot be recalled. "
                       "It will never be retried.")
@@ -552,11 +728,70 @@ def withdraw_application(
     return _locked(session, work)
 
 
+# ----------------------------------------------------------------------- emergency stop
+def set_emergency_stop(
+    session: Session, enabled: bool, *, actor: str, settings: Settings | None = None
+) -> dict[str, Any]:
+    """Set the emergency stop under the dispatch write lock.
+
+    Turning it on cancels every dispatch not yet handed to Gmail (``reserved``, or
+    ``dispatching`` without a hand-off marker; the packets return to ``APPROVED``) and reports
+    truthfully what could not be stopped. A hand-off in progress holds the lock, so the stop is
+    applied right after it ends and that message is reported as already handed over.
+    """
+    settings = settings or get_settings()
+
+    def work() -> dict[str, Any]:
+        setting = session.get(AppSetting, "emergency_stop", with_for_update=True, populate_existing=True)
+        if setting is None:
+            session.add(AppSetting(key="emergency_stop", value={"enabled": enabled}))
+        else:
+            setting.value = {"enabled": enabled}
+        report: dict[str, Any] = {"emergency_stop": enabled, "prevented": [], "not_prevented": []}
+        if enabled:
+            now = _now()
+            for dispatch in session.scalars(
+                select(EmailDispatch).where(EmailDispatch.state.in_(("reserved", "dispatching")))
+            ).all():
+                application = _application(session, dispatch.application_id)
+                if application is None:
+                    continue
+                if _cancel_pre_handoff(session, settings, dispatch):
+                    stage = dispatch.state
+                    dispatch.state, dispatch.completed_at = "aborted", now
+                    dispatch.error = f"Emergency stop before the hand-off ({stage}); the provider was never called."
+                    if application.status == A.SENDING.value:
+                        _move(session, application, A.APPROVED.value, reason=dispatch.error, actor=actor)
+                    _note(application, dispatch, aborted_reasons=[dispatch.error])
+                    _audit(session, "email_dispatch_aborted", application.id, dispatch_id=dispatch.id,
+                           stage=stage, reasons=[dispatch.error], provider_called=False, actor=actor)
+                    report["prevented"].append(application.id)
+                else:
+                    report["not_prevented"].append(application.id)
+            for dispatch in session.scalars(select(EmailDispatch).where(EmailDispatch.state == "uncertain")).all():
+                report["not_prevented"].append(dispatch.application_id)
+        session.add(AuditEvent(event_type="emergency_stop_changed", entity_type="setting", entity_id="emergency_stop",
+                               details={"enabled": enabled, "actor": actor, "prevented": report["prevented"],
+                                        "not_prevented": report["not_prevented"]}))
+        return report
+
+    report = _locked(session, work)
+    report["detail"] = (
+        "Emergency stop is on. Dispatches not yet handed to Gmail were cancelled; anything listed under "
+        "not_prevented was already handed over (or has an unknown outcome) and cannot be recalled."
+        if enabled else "Emergency stop is off."
+    )
+    return report
+
+
 # ---------------------------------------------------------------------------- recovery
-def recover_stale_dispatches(session: Session, *, now: datetime | None = None) -> dict[str, int]:
-    """Recover dispatches whose process stopped: never-begun reservations are released (not
-    sent); begun ones become ``uncertain`` (never retried until reconciled)."""
+def recover_stale_dispatches(
+    session: Session, *, now: datetime | None = None, settings: Settings | None = None
+) -> dict[str, int]:
+    """Recover dispatches whose process stopped: those never handed over are released (not
+    sent); those whose hand-off marker exists become ``uncertain`` (never retried)."""
     current = _aware(now) or _now()
+    settings = settings or get_settings()
 
     def work() -> dict[str, int]:
         counts = {"expired_not_sent": 0, "uncertain": 0}
@@ -570,20 +805,21 @@ def recover_stale_dispatches(session: Session, *, now: datetime | None = None) -
             application = _application(session, dispatch.application_id)
             if application is None:
                 continue
-            if dispatch.state == "reserved":
+            if not _marker_exists(settings, dispatch):
+                stage = dispatch.state
                 dispatch.state, dispatch.completed_at = "expired", current
-                dispatch.error = "Lease expired before dispatch began; the provider was never called."
+                dispatch.error = f"Lease expired while {stage}, before any hand-off; the provider was never called."
                 withdrawn = bool((application.result or {}).get("withdrawn_by_system"))
                 if application.status == A.SENDING.value:
                     _move(session, application, A.DISMISSED.value if withdrawn else A.APPROVED.value,
                           reason=dispatch.error, actor="recovery")
                 _note(application, dispatch, recovered="expired_not_sent")
                 _audit(session, "email_dispatch_expired_not_sent", application.id, dispatch_id=dispatch.id,
-                       provider_called=False)
+                       provider_called=False, stage=stage)
                 counts["expired_not_sent"] += 1
             else:
                 dispatch.state = "uncertain"
-                dispatch.error = "The process stopped during dispatch; the provider may have received the message."
+                dispatch.error = "The process stopped during the hand-off; the provider may have received the message."
                 if application.status == A.SENDING.value:
                     _move(session, application, A.SEND_UNCERTAIN.value, reason=dispatch.error, actor="recovery")
                 _note(application, dispatch, recovered="uncertain")
@@ -609,7 +845,7 @@ def _settle_uncertain(
     message_id: str = "", thread_id: str = "",
 ) -> dict[str, Any]:
     def work() -> dict[str, Any]:
-        dispatch = session.get(EmailDispatch, dispatch_id, with_for_update=True, populate_existing=True)
+        dispatch = _dispatch(session, dispatch_id)
         application = _application(session, application_id)
         if dispatch is None or application is None or dispatch.state != "uncertain":
             return {"resolved": False, "state": dispatch.state if dispatch else "missing"}
@@ -630,13 +866,11 @@ def _settle_uncertain(
             )
             if withdrawn:
                 target = A.DISMISSED.value
-            elif actor == "local_user":
-                # A human's "not sent" needs a fresh approval before anything is sent again.
+            else:
+                # "Not sent" needs a fresh approval before anything is sent again.
                 target = A.AWAITING_APPROVAL.value
                 revoke_approvals(session, entity_type="application", entity_id=application_id,
                                  reason="Uncertain send resolved as not sent; re-approve to retry.", actor=actor)
-            else:
-                target = A.APPROVED.value
             _move(session, application, target, reason=f"Not sent: {note}", actor=actor)
             _audit(session, "email_dispatch_failed_not_sent", application_id, dispatch_id=dispatch.id,
                    confirmed_by=actor, note=note[:300])
@@ -647,24 +881,23 @@ def _settle_uncertain(
 
 
 def reconcile_uncertain_dispatch(session: Session, application_id: int, client: Any) -> dict[str, Any]:
-    """Resolve ``SEND_UNCERTAIN`` from Gmail itself: a draft that still exists was never sent;
-    a message carrying the SENT label was. Anything else stays uncertain for the user."""
+    """Resolve ``SEND_UNCERTAIN`` from Gmail itself (read-only): a message in Sent mail carrying
+    this dispatch's unique ``Message-ID`` proves it was sent. Absence never proves anything (the
+    search index lags), so anything else stays uncertain for the user to resolve."""
     dispatch = _uncertain_dispatch(session, application_id)
     if dispatch is None:
         return {"resolved": False, "state": "no_uncertain_dispatch"}
-    if client.draft_exists(dispatch.draft_id):
-        return _settle_uncertain(session, application_id, dispatch.id, "not_sent", actor="gmail_reconcile",
-                                 note="The Gmail draft still exists, so it was never sent.")
-    labels = client.message_labels(dispatch.draft_message_id) if dispatch.draft_message_id else None
-    if labels is not None and "SENT" in labels:
+    found = client.find_sent_message(dispatch.rfc822_message_id) if dispatch.rfc822_message_id else None
+    if found and "SENT" in (found.get("label_ids") or []):
         return _settle_uncertain(session, application_id, dispatch.id, "sent", actor="gmail_reconcile",
-                                 note="Gmail shows the message with the SENT label.",
-                                 message_id=dispatch.draft_message_id)
+                                 note="Gmail's Sent mail holds the message with this dispatch's Message-ID.",
+                                 message_id=str(found.get("message_id") or ""),
+                                 thread_id=str(found.get("thread_id") or ""))
     session.add(AuditEvent(event_type="email_dispatch_reconcile_inconclusive", entity_type="application",
-                           entity_id=str(application_id), details={"dispatch_id": dispatch.id, "labels": labels}))
+                           entity_id=str(application_id), details={"dispatch_id": dispatch.id}))
     session.commit()
     return {"resolved": False, "state": A.SEND_UNCERTAIN.value,
-            "detail": "Gmail could not confirm either way; check the Sent folder and resolve it yourself."}
+            "detail": "Gmail could not confirm it was sent; check the Sent folder and resolve it yourself."}
 
 
 def resolve_uncertain_dispatch(

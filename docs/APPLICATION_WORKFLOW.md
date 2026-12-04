@@ -43,7 +43,54 @@ The employer's identity (its own domains and ATS boards) is established only by:
 | `trusted_configuration` | An entry in your own board registry (`SOURCE_BOARDS_JSON` or `data/private/source_boards.json`) marked `"identity_verified": true`; its `company_url` is verified with it. Unmarked entries and boards discovered at runtime are sources only. |
 | `linked_from_verified_domain` | An ATS board linked from a page on a domain that is already verified by one of the two bases above. |
 
-Verified links are stored per company in `employer_identity_links` with the basis, evidence URL, who verified it and when; every change is an audit event. `GET /api/v1/employers/identity?company=…` shows them. `POST /api/v1/employers/identity/revoke` (`{"company", "kind": "domain"|"ats_board", "value", "reason"}`) revokes a link and every board derived from a revoked domain; a revoked link can be re-verified only by your explicit confirmation. Shared hosts (ATS, GitHub Pages, aggregators, social sites) can never be confirmed as an employer domain.
+Verified links are stored per company in `employer_identity_links` with the basis, evidence URL, who verified it and when; every change is an audit event. `GET /api/v1/employers/identity?company=…` shows them. `POST /api/v1/employers/identity/revoke` (`{"company", "kind": "domain"|"ats_board", "value", "reason"}`) revokes a link and every board derived from a revoked domain; a link you revoked can be re-verified only by your explicit confirmation. Confirming and revoking need the owner-only `identity` scope (an owner session).
+
+**Which company and which domain (third Codex review).**
+
+* The company key keeps word boundaries and punctuation: `"A B"`, `"AB"` and `"A.B"` are three
+  employers. Only case, Unicode width/compatibility forms and runs of whitespace are treated as
+  equal. Confirm each spelling you use.
+* A domain is reduced to its registrable domain with the maintained Public Suffix List,
+  **including its private section**: `tenant.appspot.com` is the tenant, never `appspot.com`.
+* These are refused as an employer's domain:
+  * IP literals (every IPv4 spelling, IPv6);
+  * `localhost`;
+  * private, special-use and reserved names (`.local`, `.internal`, `.corp`, `.home.arpa`,
+    `.test`, `.onion` …);
+  * single-label names and unknown suffixes;
+  * public suffixes themselves;
+  * hosting-platform tenants, ATS, aggregator, social and webmail domains.
+* The same rule applies to confirmation, the registry, evidence and contacts, ATS relationships
+  and vacancy verification. Subdomains of a verified domain (for example `careers.acme.ai`,
+  `hr@mail.acme.ai`) still count.
+
+**Trust expires and never outlives its basis.**
+
+| Basis | Valid for | Renewed by | After revocation or expiry, re-verified by |
+|---|---|---|---|
+| `user_confirmed` | 365 days (`IDENTITY_CONFIRMATION_TTL_DAYS`) | confirming again | you only |
+| `trusted_configuration` | 365 days (`IDENTITY_REGISTRY_TTL_DAYS`) | every scan while the registry entry stays marked | the registry, unless you revoked it |
+| `linked_from_verified_domain` | 90 days (`IDENTITY_LINKED_BOARD_TTL_DAYS`) | being found again on the verified domain | being linked again from a verified domain |
+
+* Reads apply these rules at once, before any sweep records them. An expired link is ignored.
+  So is a registry link whose entry was removed or is no longer marked
+  `"identity_verified": true` (or whose company changed), and so is a board whose parent domain
+  is no longer valid. Each one is listed under `stale` with the reason.
+* Every scan synchronizes the registry and sweeps expired links.
+* Automation never overrides you:
+  * A registry entry never replaces or renews your own confirmation.
+  * A registry entry never revives a link you revoked.
+* `{"replace": true}` on confirm makes the new domain the only one. Every other verified domain
+  of that company, and every board derived from them, is revoked.
+
+Losing trust in any way propagates to everything that relied on it:
+
+* registry removal, flag change, expiry, revocation or replacement;
+* derived boards are revoked (`cascade`);
+* the company's stored application gates that had passed become `review` and are flagged
+  `identity_revalidation_required`;
+* every packet not yet handed to Gmail is withdrawn and its approvals revoked;
+* an email already handed to Gmail is recorded, never reported as prevented.
 
 Without a verified identity nothing is promoted: the vacancy check stays `review` ("The employer's identity is not independently verified…"), an India exclusion cannot be overridden, evidence from a claimed domain is not employer-owned, the job is not marked `COMPANY_VERIFIED`, no outreach is drafted and no email is sent. Legitimate ATS boards with unrelated slugs work once the relationship is established (you confirm the board, mark it in your registry, or the verified employer site links to it).
 
@@ -56,7 +103,9 @@ Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fai
 A city, LinkedIn, GitHub, website or portfolio link that your CV does not state is left out of every CV, letter, email and form until you confirm it yourself:
 
 ```bash
+# needs an owner session (the `review` scope): sign in with POST /api/v1/auth/login and use its token
 curl -s -X POST http://localhost:8000/api/v1/profile/confirmed-facts \
+  -H "Authorization: Bearer $OWNER_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"location": "<your city>, India", "links": {"github": "https://github.com/<you>"}}'
 ```

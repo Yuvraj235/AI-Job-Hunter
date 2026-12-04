@@ -1,5 +1,5 @@
-"""Regression tests for the second Codex review (P0): employer identity trust and the
-serialized email send / withdrawal state machine.
+"""Regression tests for the second Codex review (P0): employer identity trust. The serialized,
+content-bound email send / withdrawal state machine is tested in ``test_content_bound_dispatch``.
 
 Everything runs locally: temporary SQLite databases (a real file for the concurrency tests, so
 two sessions contend for the same write lock), mocked Gmail transport, and threading events or
@@ -9,70 +9,45 @@ test from hanging.
 
 from __future__ import annotations
 
-import dataclasses
-import json
-import queue
-import sqlite3
-import threading
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from types import SimpleNamespace
+from datetime import UTC, datetime
 from typing import Any
 
-import httpx
 import pytest
-from alembic import command
 from fastapi import HTTPException
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
 
 from job_hunter import api, orchestrator
 from job_hunter.agents import AGENT_SERVICES, global_research
 from job_hunter.agents.outreach import contact_on_verified_employer
-from job_hunter.config import Settings
-from job_hunter.database import Base, build_engine
-from job_hunter.email_dispatch import (
-    DispatchAuthorization,
-    DispatchRefused,
-    recover_stale_dispatches,
-    reserve_email_dispatch,
-    withdraw_application,
-)
 from job_hunter.employer_identity import (
     IdentityError,
     confirm_employer_domain,
     identity_snapshot,
     record_linked_boards,
     record_trusted_configuration,
+    registry_links,
     revoke_employer_link,
 )
-from job_hunter.gmail import GMAIL_COMPOSE_SCOPE, GmailDraftClient, GmailIntegrationError
 from job_hunter.models import (
     Application,
     AtsBoard,
     AuditEvent,
-    EmailDispatch,
     EmployerIdentityLink,
     Job,
     StatusTransition,
 )
 from job_hunter.outreach_policy import outreach_block_reasons
-from job_hunter.permissions import OutboundAction, PermissionGuard, revoke_approvals
 from job_hunter.policy import application_gate_report, classify_india_eligibility
 from job_hunter.provenance import now_iso
 from job_hunter.schemas import (
     AgentOutcome,
     AgentTaskMessage,
-    ApprovalRequest,
     EligibilityStatus,
     JobInput,
-    PipelineStatusUpdate,
     ScanRequest,
     TaskStatus,
 )
 from job_hunter.sources.base import SourceFetchResult
-from job_hunter.statuses import ApplicationStatus, InvalidTransition, transition_application
 from job_hunter.vacancy import (
     ats_board_identity,
     employer_identity_verified,
@@ -81,7 +56,6 @@ from job_hunter.vacancy import (
     url_origin,
 )
 from tests.p0_fixtures import POSTING_URL, UNVERIFIED_IDENTITY, ready_job
-from tests.test_migrations_and_research import _alembic
 from tests.test_orchestrator_pipeline import env  # noqa: F401 - pytest fixture
 
 E = EligibilityStatus
@@ -236,7 +210,7 @@ def test_independently_verified_identity_supports_legitimate_ats_and_india_cases
     # A board with an unrelated-looking slug, linked from the verified employer domain.
     assert record_linked_boards(session, "Example AI", [
         {"provider": "greenhouse", "slug": "exa-careers", "evidence_url": "https://example.ai/careers"}
-    ]) == ["greenhouse:exacareers"]
+    ]) == ["greenhouse:exa-careers"]
     session.commit()
     snapshot = identity_snapshot(session, "Example AI")
     job = ready_job(application_url=OTHER_SLUG_BOARD, official_vacancy_url=OTHER_SLUG_BOARD,
@@ -249,14 +223,16 @@ def test_independently_verified_identity_supports_legitimate_ats_and_india_cases
     excluded = _excluded_job(employer_identity=snapshot)
     result = classify_india_eligibility(excluded, [_india_override("https://example.ai/careers/junior-ai-engineer")])
     assert result["status"] == E.ELIGIBLE_CONFIRMED.value
-    # Trusted configuration: the user's own registry entry marked identity_verified.
-    assert record_trusted_configuration(session, {"lever": [
-        {"slug": "registry-co", "company": "Registry Co", "company_url": "https://registry.co",
-         "identity_verified": True}]}) == 2
-    registry = identity_snapshot(session, "Registry Co")
+    # Trusted configuration: the user's own registry entry marked identity_verified. It counts
+    # only while the *current* registry still holds the entry with the flag.
+    entries = {"lever": [{"slug": "registry-co", "company": "Registry Co", "company_url": "https://registry.co",
+                          "identity_verified": True}]}
+    assert record_trusted_configuration(session, entries) == 2
+    registry = identity_snapshot(session, "Registry Co", registry=set(registry_links(entries)))
     assert {(d["domain"], d["basis"]) for d in registry["domains"]} == {("registry.co", "trusted_configuration")}
     assert {(b["provider"], b["slug"], b["basis"]) for b in registry["boards"]} == {
-        ("lever", "registryco", "trusted_configuration")}
+        ("lever", "registry-co", "trusted_configuration")}
+    assert identity_snapshot(session, "Registry Co", registry=set())["status"] == "unverified"
     # Revoking the domain revokes the boards derived from it.
     assert revoke_employer_link(session, "Example AI", "domain", "example.ai", reason="test") == 2
     session.commit()
@@ -288,9 +264,10 @@ def test_explicit_user_confirmation_through_the_api(env):  # noqa: F811
     board = api.confirm_employer_identity(
         session, {"company": "Mirror Co", "url": "https://jobs.lever.co/mirrorco-careers/123", "confirmed": True}
     )
-    assert board["recorded"] == "ats_board:lever:mirrorcocareers"
-    events = session.scalars(select(AuditEvent).where(AuditEvent.event_type == "employer_identity_verified",
-                                                      AuditEvent.entity_id == "mirrorco")).all()
+    assert board["recorded"] == "ats_board:lever:mirrorco-careers"
+    events = [event for event in session.scalars(select(AuditEvent).where(
+        AuditEvent.event_type == "employer_identity_verified")).all()
+        if event.details.get("company_key") == "mirror co"]
     assert len(events) == 2
     revoked = api.revoke_employer_identity(session, {"company": "Mirror Co", "kind": "domain",
                                                      "value": "mirrorco.ai", "reason": "wrong company"})
@@ -417,577 +394,3 @@ async def test_official_url_endpoint_confirms_identity_only_explicitly(env, monk
         "url": MIRROR_BOARD, "confirmed_open": True, "confirmed_employer_identity": True})
     assert result["identity_recorded"] == "ats_board:greenhouse:mirrorjobs"
     assert result["employer_identity"]["boards"][0]["basis"] == "user_confirmed"
-
-
-# ======================================================================================
-# Serialized email send / withdrawal
-# ======================================================================================
-MATCHING_DRAFT = {
-    "message_id": "message-1", "recipients": ["careers@example.ai"], "cc": [], "bcc": [],
-    "to_header": ["careers@example.ai"], "cc_headers": [], "bcc_headers": [], "subject": "Hello",
-    "body": "Body\n", "attachments": [], "unexpected_mime_parts": [],
-}
-
-
-class FakeGmail:
-    """The mocked Gmail API behind the real ``GmailDraftClient.send_draft``."""
-
-    def __init__(self, settings: Settings):
-        self.settings = settings
-        self.sends: list[str] = []
-        self.entered = threading.Event()  # set when a send request reaches the provider
-        self.release = threading.Event()  # the provider answers only once this is set
-        self.release.set()
-        self.respond = lambda request: httpx.Response(
-            200, json={"id": "m-1", "threadId": "t-1", "labelIds": ["SENT"]})
-        self.draft_still_exists = False
-        self.labels: list[str] | None = None
-        self.before_send = None  # optional hook in get_draft_message
-        self._lock = threading.Lock()
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/drafts/send"):
-            with self._lock:
-                self.sends.append(json.loads(request.content)["id"])
-            self.entered.set()
-            assert self.release.wait(WAIT), "provider was never released"
-            return self.respond(request)
-        return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
-
-    def client(self) -> GmailDraftClient:
-        gmail = self
-
-        class Client(GmailDraftClient):
-            def get_draft_message(self, draft_id: str) -> dict:
-                if gmail.before_send is not None:
-                    gmail.before_send()
-                return dict(MATCHING_DRAFT)
-
-            def draft_exists(self, draft_id: str) -> bool:
-                return gmail.draft_still_exists
-
-            def message_labels(self, message_id: str):
-                return gmail.labels
-
-        return Client(self.settings, client=httpx.Client(transport=httpx.MockTransport(self.handler)))
-
-
-@pytest.fixture()
-def mail(tmp_path: Path, monkeypatch):
-    """A file-backed SQLite database (so separate sessions really contend for the write lock)
-    with one approved outreach email. Outbound switches are opened only inside this test
-    process, against the mocked Gmail transport."""
-    engine = build_engine(f"sqlite:///{tmp_path / 'dispatch.sqlite3'}")
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
-    settings = Settings(_env_file=None, private_data_dir=tmp_path, dry_run=False, email_send_enabled=True,
-                        google_oauth_client_id="c", google_oauth_client_secret="s")
-    monkeypatch.setattr(api, "get_settings", lambda: settings)
-    GmailDraftClient(settings)._save_token({"refresh_token": "r", "scope": GMAIL_COMPOSE_SCOPE, "access_token": "a",
-                                            "expires_at": 9999999999})
-    with factory() as session:
-        job = Job(fingerprint="dispatch", source="greenhouse", title="AI Engineer", company="Example AI",
-                  eligibility_status="ELIGIBLE_CONFIRMED", score=88, pipeline_status="AWAITING_APPROVAL",
-                  application_url=POSTING_URL)
-        session.add(job)
-        session.flush()
-        email = Application(job_id=job.id, channel="local_email_draft", status="AWAITING_APPROVAL",
-                            subject="Hello", body="Body", recipient="careers@example.ai", gmail_draft_id="draft-1",
-                            result={"recipient": "careers@example.ai", "evidence_url": "https://example.ai/careers",
-                                    "gmail_draft_id": "draft-1"})
-        session.add(email)
-        confirm_employer_domain(session, "Example AI", "https://example.ai")  # the user's confirmation
-        session.commit()
-        api.approve_application(email.id, ApprovalRequest(action="email_send"), session)
-        app_id, job_id = email.id, job.id
-    gmail = FakeGmail(settings)
-    monkeypatch.setattr(api, "GmailDraftClient", lambda _settings: gmail.client())
-    yield SimpleNamespace(factory=factory, settings=settings, app_id=app_id, job_id=job_id, gmail=gmail)
-    engine.dispose()
-
-
-def _send(mail) -> dict:
-    with mail.factory() as session:
-        return api.send_application_email(mail.app_id, session)
-
-
-def _in_thread(fn, *args, done: queue.Queue | None = None):
-    outcome: dict[str, Any] = {}
-
-    def run():
-        try:
-            outcome["value"] = fn(*args)
-        except BaseException as exc:  # noqa: BLE001 - surfaced to the test
-            outcome["error"] = exc
-        if done is not None:
-            done.put(outcome)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    return thread, outcome
-
-
-def _state(mail) -> SimpleNamespace:
-    with mail.factory() as session:
-        application = session.get(Application, mail.app_id)
-        dispatches = session.scalars(select(EmailDispatch).where(EmailDispatch.application_id == mail.app_id)
-                                     .order_by(EmailDispatch.id)).all()
-        events = session.scalars(select(AuditEvent).where(AuditEvent.entity_type == "application",
-                                                          AuditEvent.entity_id == str(mail.app_id))
-                                      .order_by(AuditEvent.id)).all()
-        approved = PermissionGuard(mail.settings, session).has_valid_approval(
-            OutboundAction.EMAIL_SEND, "application", str(mail.app_id),
-            api._application_content_hash(application, session))
-        return SimpleNamespace(status=application.status, sent_at=application.sent_at,
-                               dispatches=[(d.attempt, d.state) for d in dispatches], rows=dispatches,
-                               events=[(e.event_type, e.details) for e in events], approved=approved)
-
-
-def _reserve(mail, session) -> DispatchAuthorization:
-    return reserve_email_dispatch(session, mail.app_id, content_hash_fn=api._application_content_hash,
-                                  settings=mail.settings)
-
-
-def test_happy_path_records_a_full_audit_trail(mail):
-    assert _send(mail) == {"id": mail.app_id, "sent": True, "gmail_message_id": "m-1"}
-    state = _state(mail)
-    assert state.status == "SENT" and state.sent_at is not None
-    assert state.dispatches == [(1, "dispatched")]
-    kinds = [kind for kind, _ in state.events]
-    for expected in ("approval_recorded", "email_dispatch_reserved", "email_dispatch_started", "email_sent"):
-        assert expected in kinds
-    assert kinds.index("email_dispatch_reserved") < kinds.index("email_dispatch_started") < kinds.index("email_sent")
-    assert mail.gmail.sends == ["draft-1"]
-
-
-# 1. Withdrawal wins before reservation: no provider call ----------------------------------
-def test_withdrawal_before_reservation_prevents_any_provider_call(mail, monkeypatch):
-    at_reserve, go = threading.Event(), threading.Event()
-    real_reserve = api.reserve_email_dispatch
-
-    def reserve_after_withdrawal(*args, **kwargs):
-        at_reserve.set()  # the send request has already read the packet as APPROVED (stale)
-        assert go.wait(WAIT)
-        return real_reserve(*args, **kwargs)
-
-    monkeypatch.setattr(api, "reserve_email_dispatch", reserve_after_withdrawal)
-    thread, outcome = _in_thread(_send, mail)
-    assert at_reserve.wait(WAIT)
-    with mail.factory() as session:
-        withdrawal = api.withdraw_application_packet(mail.app_id, session, {"reason": "Changed my mind."})
-    assert withdrawal["prevented"] is True and withdrawal["state"] == "DISMISSED"
-    go.set()
-    thread.join(WAIT)
-    assert isinstance(outcome.get("error"), HTTPException) and outcome["error"].status_code == 409
-    assert mail.gmail.sends == []
-    state = _state(mail)
-    assert state.status == "DISMISSED" and state.sent_at is None and state.dispatches == []
-    assert state.approved is False
-    assert any(kind == "application_withdrawn" and details["prevented"] is True for kind, details in state.events)
-    assert any(kind == "email_dispatch_refused" and details["stage"] == "reserve" for kind, details in state.events)
-
-
-# 2. Reservation wins first: withdrawal never falsely claims prevention ---------------------
-def test_withdrawal_after_reservation_but_before_handoff_cancels_truthfully(mail, monkeypatch):
-    reserved, go = threading.Event(), threading.Event()
-    real_reserve = api.reserve_email_dispatch
-
-    def reserve_then_pause(*args, **kwargs):
-        authorization = real_reserve(*args, **kwargs)
-        reserved.set()
-        assert go.wait(WAIT)
-        return authorization
-
-    monkeypatch.setattr(api, "reserve_email_dispatch", reserve_then_pause)
-    thread, outcome = _in_thread(_send, mail)
-    assert reserved.wait(WAIT)
-    with mail.factory() as session:
-        withdrawal = api.withdraw_application_packet(mail.app_id, session, {"reason": "Wrong recipient."})
-    # Nothing has reached Gmail yet, so prevention is true and must hold.
-    assert withdrawal["prevented"] is True and "before the provider was called" in withdrawal["detail"]
-    go.set()
-    thread.join(WAIT)
-    assert isinstance(outcome.get("error"), HTTPException) and outcome["error"].status_code == 409
-    assert mail.gmail.sends == []
-    state = _state(mail)
-    assert state.status == "DISMISSED" and state.dispatches == [(1, "cancelled")]
-    assert any(kind == "email_dispatch_cancelled" and details["provider_called"] is False
-               for kind, details in state.events)
-
-
-def test_withdrawal_after_handoff_reports_it_cannot_be_recalled(mail):
-    mail.gmail.release.clear()
-    thread, outcome = _in_thread(_send, mail)
-    assert mail.gmail.entered.wait(WAIT)  # the request is now with the provider
-    with mail.factory() as session:
-        withdrawal = api.withdraw_application_packet(mail.app_id, session, {"reason": "Too late?"})
-    assert withdrawal["prevented"] is False and withdrawal["state"] == "SENDING"
-    assert "cannot be recalled" in withdrawal["detail"]
-    mail.gmail.release.set()
-    thread.join(WAIT)
-    assert outcome["value"]["sent"] is True
-    state = _state(mail)
-    assert state.status == "SENT" and state.dispatches == [(1, "dispatched")]
-    assert state.rows[0].withdrawal_requested_at is not None
-    assert "could not be prevented" in state.rows[0].outcome_note
-    assert any(kind == "withdrawal_after_dispatch" and details["prevented"] is False for kind, details in state.events)
-    assert not any(kind == "application_withdrawn" and details.get("prevented") for kind, details in state.events)
-    assert state.approved is False  # approvals revoked so nothing further is sent
-
-
-def test_withdrawal_during_handoff_then_provider_refusal_dismisses(mail):
-    mail.gmail.release.clear()
-    mail.gmail.respond = lambda request: httpx.Response(429, json={})
-    thread, outcome = _in_thread(_send, mail)
-    assert mail.gmail.entered.wait(WAIT)
-    with mail.factory() as session:
-        assert api.withdraw_application_packet(mail.app_id, session, {})["prevented"] is False
-    mail.gmail.release.set()
-    thread.join(WAIT)
-    assert outcome["error"].status_code == 502 and outcome["error"].detail["sent"] is False
-    state = _state(mail)
-    assert state.status == "DISMISSED" and state.dispatches == [(1, "failed")]
-
-
-# 3. Concurrent sends cannot dispatch twice ------------------------------------------------
-def test_concurrent_sends_dispatch_exactly_once(mail, monkeypatch):
-    barrier = threading.Barrier(2)
-    real_reserve = api.reserve_email_dispatch
-
-    def reserve_together(*args, **kwargs):
-        barrier.wait(WAIT)  # both requests have read APPROVED before either reserves
-        return real_reserve(*args, **kwargs)
-
-    monkeypatch.setattr(api, "reserve_email_dispatch", reserve_together)
-    mail.gmail.release.clear()  # the winner stays inside the provider until the loser is done
-    done: queue.Queue = queue.Queue()
-    threads = [_in_thread(_send, mail, done=done)[0] for _ in range(2)]
-    loser = done.get(timeout=WAIT)
-    assert isinstance(loser.get("error"), HTTPException) and loser["error"].status_code == 409
-    mail.gmail.release.set()
-    winner = done.get(timeout=WAIT)
-    for thread in threads:
-        thread.join(WAIT)
-    assert winner["value"]["sent"] is True
-    assert mail.gmail.sends == ["draft-1"]
-    state = _state(mail)
-    assert state.status == "SENT" and state.dispatches == [(1, "dispatched")]
-    assert sum(kind == "email_dispatch_refused" and details["code"] == "in_progress"
-               for kind, details in state.events) == 1
-
-
-def test_database_allows_only_one_active_dispatch_per_email(mail):
-    with mail.factory() as session:
-        _reserve(mail, session)
-        now = datetime.now(UTC)
-        session.add(EmailDispatch(application_id=mail.app_id, attempt=2, state="reserved", reservation_token="x" * 32,
-                                  reserved_at=now, lease_expires_at=now + timedelta(minutes=5)))
-        with pytest.raises(IntegrityError):
-            session.commit()
-
-
-# 4. Exceptions leave a recoverable, auditable state ---------------------------------------
-def test_unknown_provider_outcome_becomes_uncertain_and_is_reconciled_not_retried(mail):
-    def timeout(request):
-        raise httpx.ReadTimeout("timed out", request=request)
-
-    mail.gmail.respond = timeout
-    with pytest.raises(HTTPException) as error:
-        _send(mail)
-    assert error.value.status_code == 502 and error.value.detail["sent"] == "unknown"
-    state = _state(mail)
-    assert state.status == "SEND_UNCERTAIN" and state.dispatches == [(1, "uncertain")]
-    assert any(kind == "email_dispatch_outcome_uncertain" for kind, _ in state.events)
-    # Never retried blindly, even after a restart.
-    with pytest.raises(HTTPException) as error:
-        _send(mail)
-    assert error.value.status_code == 409 and mail.gmail.sends == ["draft-1"]
-    # Gmail shows the message as sent: reconcile records it (read-only lookups).
-    mail.gmail.labels = ["SENT"]
-    with mail.factory() as session:
-        result = api.reconcile_application_send(mail.app_id, session)
-    assert result["resolved"] is True and result["outcome"] == "sent"
-    state = _state(mail)
-    assert state.status == "SENT" and state.dispatches == [(1, "dispatched")] and mail.gmail.sends == ["draft-1"]
-
-
-def test_definitive_provider_refusal_returns_to_approved_and_retries_once(mail):
-    mail.gmail.respond = lambda request: httpx.Response(403, json={})
-    with pytest.raises(HTTPException) as error:
-        _send(mail)
-    assert error.value.detail["sent"] is False
-    state = _state(mail)
-    assert state.status == "APPROVED" and state.dispatches == [(1, "failed")]
-    assert any(kind == "email_dispatch_failed_not_sent" for kind, _ in state.events)
-    mail.gmail.respond = lambda request: httpx.Response(200, json={"id": "m-2", "threadId": "t", "labelIds": ["SENT"]})
-    assert _send(mail)["sent"] is True
-    assert _state(mail).dispatches == [(1, "failed"), (2, "dispatched")]
-
-
-def test_exception_before_handoff_releases_the_reservation(mail):
-    def crash():
-        raise RuntimeError("worker crashed before dispatch")
-
-    mail.gmail.before_send = crash
-    with pytest.raises(RuntimeError):
-        _send(mail)
-    state = _state(mail)
-    assert state.status == "APPROVED" and state.dispatches == [(1, "aborted")] and mail.gmail.sends == []
-    assert any(kind == "email_dispatch_aborted" and details["provider_called"] is False
-               for kind, details in state.events)
-    mail.gmail.before_send = None
-    assert _send(mail)["sent"] is True
-
-
-def test_process_crash_after_reservation_is_recovered_as_not_sent(mail):
-    with mail.factory() as session:
-        stale = _reserve(mail, session)  # ...and the process dies here
-    with pytest.raises(HTTPException) as error:
-        _send(mail)  # the lease is still live: no second reservation
-    assert error.value.status_code == 409
-    with mail.factory() as session:
-        counts = recover_stale_dispatches(session, now=datetime.now(UTC) + timedelta(minutes=6))
-    assert counts == {"expired_not_sent": 1, "uncertain": 0}
-    assert _state(mail).status == "APPROVED"
-    with mail.factory() as session:  # the dead worker's reservation can never begin now
-        with pytest.raises(DispatchRefused):
-            dataclasses.replace(stale, session=session).begin()
-    assert _send(mail)["sent"] is True
-    assert _state(mail).dispatches == [(1, "expired"), (2, "dispatched")] and mail.gmail.sends == ["draft-1"]
-
-
-def test_process_crash_after_handoff_becomes_uncertain_and_needs_a_human(mail):
-    with mail.factory() as session:
-        authorization = _reserve(mail, session)
-        authorization.begin()  # dispatching; the process dies before recording the outcome
-    with mail.factory() as session:
-        counts = recover_stale_dispatches(session, now=datetime.now(UTC) + timedelta(minutes=11))
-    assert counts == {"expired_not_sent": 0, "uncertain": 1}
-    assert _state(mail).status == "SEND_UNCERTAIN"
-    with pytest.raises(HTTPException):
-        _send(mail)
-    assert mail.gmail.sends == []
-    with mail.factory() as session:
-        resolved = api.resolve_application_send(mail.app_id, session, {"outcome": "not_sent", "note": "Not in Sent."})
-    assert resolved["state"] == "AWAITING_APPROVAL"
-    state = _state(mail)
-    assert state.approved is False  # a fresh approval is required before any retry
-    with pytest.raises(HTTPException) as error:
-        _send(mail)
-    assert error.value.status_code == 409
-    with mail.factory() as session:
-        api.approve_application(mail.app_id, ApprovalRequest(action="email_send"), session)
-    assert _send(mail)["sent"] is True
-
-
-# 5. Restart / retry does not duplicate ----------------------------------------------------
-def test_retries_after_success_never_dispatch_again(mail):
-    assert _send(mail)["sent"] is True
-    for _ in range(2):  # each call uses a new session, as after a restart
-        assert _send(mail) == {"id": mail.app_id, "sent": True, "already_sent": True}
-    with mail.factory() as session:
-        with pytest.raises(DispatchRefused) as refused:
-            _reserve(mail, session)
-        assert refused.value.code == "already_sent"
-        # Even if something forced the status back, the dispatched row blocks a new reservation.
-        application = session.get(Application, mail.app_id)
-        application.status, application.sent_at = "APPROVED", None
-        session.commit()
-        with pytest.raises(DispatchRefused) as refused:
-            _reserve(mail, session)
-        assert refused.value.code in {"in_progress", "denied"}
-    assert mail.gmail.sends == ["draft-1"]
-
-
-def test_a_reservation_cannot_be_used_twice(mail):
-    with mail.factory() as session:
-        authorization = _reserve(mail, session)
-        client = mail.gmail.client()
-        client.send_draft("draft-1", authorization=authorization)
-        with pytest.raises(GmailIntegrationError):
-            client.send_draft("draft-1", authorization=authorization)
-        with pytest.raises(DispatchRefused):
-            dataclasses.replace(authorization, begun=False).begin()
-    assert mail.gmail.sends == ["draft-1"]
-
-
-# 6. Stale approval or permission snapshots cannot authorize --------------------------------
-def test_stale_permission_snapshot_cannot_authorize_a_send(mail):
-    with mail.factory() as session:
-        application = session.get(Application, mail.app_id)
-        snapshot = PermissionGuard(mail.settings, session).check(
-            OutboundAction.EMAIL_SEND, entity_type="application", entity_id=mail.app_id,
-            content_hash=api._application_content_hash(application, session))
-        assert snapshot.allowed is True  # allowed *at that moment*
-        withdraw_application(session, mail.app_id, reason="withdrawn", actor="local_user")
-        client = mail.gmail.client()
-        with pytest.raises(GmailIntegrationError):
-            client.send_draft("draft-1", authorization=snapshot)
-        with pytest.raises(DispatchRefused):
-            _reserve(mail, session)
-    assert mail.gmail.sends == []
-
-
-@pytest.mark.parametrize("change", ["revoke", "edit", "emergency_stop", "expire", "new_draft"])
-def test_authorization_is_rechecked_at_the_dispatch_boundary(mail, change):
-    with mail.factory() as session:
-        authorization = _reserve(mail, session)
-    with mail.factory() as other:  # a different session changes durable state after the reservation
-        application = other.get(Application, mail.app_id)
-        if change == "revoke":
-            revoke_approvals(other, entity_type="application", entity_id=mail.app_id, reason="revoked", actor="user")
-        elif change == "edit":
-            application.body = "Edited after approval"
-        elif change == "emergency_stop":
-            api.set_emergency_stop(True, other)
-        elif change == "expire":
-            row = other.scalar(select(EmailDispatch).where(EmailDispatch.application_id == mail.app_id))
-            row.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
-        elif change == "new_draft":
-            application.gmail_draft_id = "draft-2"
-        other.commit()
-    with mail.factory() as session:
-        client = mail.gmail.client()
-        with pytest.raises(DispatchRefused) as refused:
-            client.send_draft("draft-1", authorization=dataclasses.replace(authorization, session=session))
-    assert refused.value.code == "denied"
-    assert mail.gmail.sends == []
-    state = _state(mail)
-    assert state.dispatches == [(1, "aborted")] and state.status in {"APPROVED", "AWAITING_APPROVAL"}
-    assert any(kind == "email_dispatch_aborted" for kind, _ in state.events)
-
-
-def test_email_to_an_unverified_employer_is_never_sent(mail):
-    """An email approved under the old rule (recipient from research of a claimed company URL)
-    is refused at reservation once identity is required: nothing reaches Gmail."""
-    with mail.factory() as session:
-        revoke_employer_link(session, "Example AI", "domain", "example.ai", reason="not the employer")
-        session.commit()
-    with pytest.raises(HTTPException) as error:
-        _send(mail)
-    assert error.value.status_code == 403
-    assert any("identity is not independently verified" in reason for reason in error.value.detail["blocked"])
-    assert mail.gmail.sends == [] and _state(mail).dispatches == []
-
-
-def test_recipient_must_be_published_by_the_verified_employer(mail):
-    with mail.factory() as session:
-        application = session.get(Application, mail.app_id)
-        # A source-written contact: the evidence URL claims the employer's site, the address does not.
-        application.recipient = "hr@jobs-mirror.example.net"
-        application.result = {**application.result, "recipient": "hr@jobs-mirror.example.net",
-                              "channel_type": "job_posting_contact"}
-        session.commit()
-        api.approve_application(mail.app_id, ApprovalRequest(action="email_send"), session)
-        with pytest.raises(DispatchRefused) as refused:
-            _reserve(mail, session)
-    assert "not published by the independently verified employer" in " ".join(refused.value.reasons)
-    assert mail.gmail.sends == []
-
-
-def test_identity_revoked_after_reservation_aborts_at_the_boundary(mail):
-    with mail.factory() as session:
-        authorization = _reserve(mail, session)
-    with mail.factory() as other:
-        revoke_employer_link(other, "Example AI", "domain", "example.ai", reason="revoked")
-        other.commit()
-    with mail.factory() as session:
-        with pytest.raises(DispatchRefused):
-            mail.gmail.client().send_draft("draft-1", authorization=dataclasses.replace(authorization, session=session))
-    assert mail.gmail.sends == [] and _state(mail).dispatches == [(1, "aborted")]
-
-
-# 7. The API, the Gmail client and the other writers enforce the same rules ----------------
-def test_gmail_client_refuses_forged_or_mismatched_authorizations(mail):
-    with mail.factory() as session:
-        real = _reserve(mail, session)
-        client = mail.gmail.client()
-        forged = dataclasses.replace(real, token="f" * 32)
-        with pytest.raises(DispatchRefused) as refused:
-            client.send_draft("draft-1", authorization=forged)
-        assert refused.value.code == "unknown_reservation"
-        with pytest.raises(DispatchRefused):
-            client.send_draft("draft-1", authorization=dataclasses.replace(real, dispatch_id=real.dispatch_id + 99))
-        with pytest.raises(GmailIntegrationError):
-            client.send_draft("draft-2", authorization=real)
-        assert mail.gmail.sends == []
-        assert client.send_draft("draft-1", authorization=real)["message_id"] == "m-1"
-
-
-def test_other_writers_cannot_bypass_the_state_machine(mail):
-    with mail.factory() as session:
-        _reserve(mail, session)
-        application = session.get(Application, mail.app_id)
-        # The generic transition table cannot move an email out of (or into) SENDING/SENT.
-        for target in (ApplicationStatus.SENT, ApplicationStatus.APPROVED, ApplicationStatus.CLOSED):
-            with pytest.raises(InvalidTransition):
-                transition_application(session, application, target)
-        session.rollback()
-        # Approve / review / form-result cannot touch an email that is being dispatched.
-        with pytest.raises(HTTPException) as error:
-            api.approve_application(mail.app_id, ApprovalRequest(action="email_send"), session)
-        assert error.value.status_code == 409
-        with pytest.raises(HTTPException) as error:
-            api.record_form_result(mail.app_id, session, {"status": "submitted_confirmed", "submitted": True})
-        assert error.value.status_code == 409
-        # Closing the job goes through withdrawal: the reservation is cancelled, nothing is sent.
-        api.update_job_outcome(mail.job_id, PipelineStatusUpdate(status="CLOSED"), session)
-    state = _state(mail)
-    assert state.status == "DISMISSED" and state.dispatches == [(1, "cancelled")]
-    with pytest.raises(HTTPException):
-        _send(mail)
-    with mail.factory() as session:  # and the withdrawn packet cannot be approved back to life
-        with pytest.raises(HTTPException) as error:
-            api.approve_application(mail.app_id, ApprovalRequest(action="email_send"), session)
-        assert error.value.status_code == 409
-    assert mail.gmail.sends == []
-
-
-def test_revoking_approval_after_reservation_withdraws_instead_of_failing(mail):
-    with mail.factory() as session:
-        authorization = _reserve(mail, session)
-    with mail.factory() as session:
-        result = api.approve_application(
-            mail.app_id, ApprovalRequest(action="email_send", decision="revoked"), session)
-    assert result["withdrawal"]["prevented"] is True and result["status"] == "DISMISSED"
-    with mail.factory() as session:
-        with pytest.raises(DispatchRefused):
-            mail.gmail.client().send_draft("draft-1", authorization=dataclasses.replace(authorization, session=session))
-    assert mail.gmail.sends == [] and _state(mail).dispatches == [(1, "cancelled")]
-
-
-def test_orchestrator_withdrawal_uses_the_same_serialized_transition(mail):
-    with mail.factory() as session:
-        _reserve(mail, session)
-        job = session.get(Job, mail.job_id)
-        orchestrator.PersistentOrchestrator(session)._withdraw_stale_packets(job, ["India eligibility lost."])
-    state = _state(mail)
-    assert state.status == "DISMISSED" and state.dispatches == [(1, "cancelled")]
-    assert state.approved is False
-
-
-# ======================================================================================
-# Migration
-# ======================================================================================
-def test_identity_and_dispatch_migration_is_additive_and_reversible(tmp_path, monkeypatch):
-    config, db = _alembic(tmp_path, monkeypatch)
-    try:
-        command.upgrade(config, "20261202_03")
-        with sqlite3.connect(db) as con:
-            before = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        command.upgrade(config, "20261204_04")
-        with sqlite3.connect(db) as con:
-            tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            indexes = {row[0]: row[1] for row in con.execute(
-                "SELECT name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL")}
-        assert tables - before == {"employer_identity_links", "email_dispatches"}
-        assert "WHERE" in indexes["uq_email_dispatch_active"]
-        command.downgrade(config, "20261202_03")
-        with sqlite3.connect(db) as con:
-            after = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert after == before
-        command.upgrade(config, "head")
-    finally:
-        from job_hunter.config import get_settings
-
-        get_settings.cache_clear()
