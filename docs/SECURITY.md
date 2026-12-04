@@ -39,4 +39,16 @@ docker cp jobagent-api-1:/tmp/b.sqlite3 data/private/backups/job_hunter-$(date +
 chmod 600 data/private/backups/*.sqlite3
 ```
 
+### Migration `20261204_04` (employer identity and email dispatch)
+
+Additive only: it creates `employer_identity_links` and `email_dispatches` and their indexes; no existing table, column or row changes, and the new statuses `SENDING` / `SEND_UNCERTAIN` use the existing `applications.status` column. `alembic downgrade 20261202_03` drops just the two tables (losing only identity confirmations and dispatch history recorded after the upgrade). It has been tested on temporary databases only, not on the live one.
+
+The API container runs `alembic upgrade head` on start (`scripts/container-entrypoint.sh`), so **rebuilding or restarting the API with this code migrates the live database**. Before that:
+
+1. Take the online backup above and keep its file name.
+2. Test the upgrade on a copy: copy the backup to a scratch path, run `DATABASE_URL=sqlite:///<copy> .venv/bin/alembic upgrade head`, check `alembic current` shows `20261204_04`, then `alembic downgrade 20261202_03` and `upgrade head` again on the copy.
+3. Only then rebuild and start the API. To roll back, stop the API and restore the backup (below), or run the downgrade.
+
+After the upgrade every employer is unverified until you confirm it (see `docs/APPLICATION_WORKFLOW.md`, "Employer identity"), so jobs and outreach wait in review until then. Emails approved before the upgrade are re-checked at send time and are refused unless their recipient belongs to a verified employer.
+
 Backups taken during Phase 2: `data/private/backups/job_hunter-pre-phase2-20261202-131050.sqlite3` and `job_hunter-pre-deploy-20261202-134627.sqlite3`. Migration `20261202_03` is reversible (`alembic downgrade 20261202_02`; the only loss is that relocation vs. country rejections collapse into one value). To restore a backup, stop the API, copy the file into the `jobagent_jobhunter_db` volume as `job_hunter.sqlite3`, and start the API.

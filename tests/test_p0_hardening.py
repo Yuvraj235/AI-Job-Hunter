@@ -28,7 +28,7 @@ from job_hunter.taxonomy import required_experience, required_years, seniority_a
 from job_hunter.truth import validate_answers, validate_application_truth, validate_cover_letter
 from job_hunter.vacancy import evaluate_vacancy
 from job_hunter.writing import compose_cover_letter
-from tests.p0_fixtures import POSTING_URL, ready_job, verified_profile
+from tests.p0_fixtures import POSTING_URL, ready_job, verified_identity, verified_profile
 from tests.test_company_research import FakeClient
 from tests.test_orchestrator_pipeline import env  # noqa: F401 - pytest fixture
 
@@ -40,8 +40,10 @@ def _job(**overrides):
     base = {
         "title": "AI Engineer",
         "company": "Example AI",
-        # The employer's own domain: evidence is trusted only from here or a verified board.
+        # The employer's own domain: evidence is trusted only from here or a verified board,
+        # and only because the identity below was independently verified (not the company_url).
         "company_url": "https://example.ai",
+        "employer_identity": verified_identity(),
         "description": "",
         "location": "Remote",
         "remote_type": "remote",

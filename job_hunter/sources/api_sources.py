@@ -1193,6 +1193,17 @@ def _merge_boards(
     return merged
 
 
+def load_user_board_registry() -> dict[str, list[dict[str, str]]]:
+    """The user's own board registry only (``SOURCE_BOARDS_JSON`` or ``source_boards.json``)."""
+    settings = get_settings()
+    board_source = (
+        settings.source_boards_json
+        if settings.source_boards_json.strip()
+        else settings.private_data_dir / "source_boards.json"
+    )
+    return _load_board_registry(board_source)
+
+
 def configured_sources(
     names: list[str], discovered_boards: dict[str, list[dict[str, str]]] | None = None
 ) -> list[Any]:

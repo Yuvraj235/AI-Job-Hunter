@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.sqlite import JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -333,6 +334,83 @@ class AtsBoard(Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_job_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class EmployerIdentityLink(Base):
+    """One independently established fact about an employer's identity: a domain or an ATS board.
+
+    Written only by trusted paths (see ``job_hunter.employer_identity``): explicit local-user
+    confirmation, a board-registry entry the user marked verified, or an ATS board linked from
+    an already verified employer domain. A job source's own company URL, company name, ATS URL
+    or fetched page never writes here; those stay claims. Rows are revoked, never deleted.
+    """
+
+    __tablename__ = "employer_identity_links"
+    __table_args__ = (UniqueConstraint("company_key", "kind", "value", name="uq_employer_identity_link"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    company_key: Mapped[str] = mapped_column(String(300), index=True)
+    company: Mapped[str] = mapped_column(String(300), default="")
+    kind: Mapped[str] = mapped_column(String(20))  # "domain" | "ats_board"
+    value: Mapped[str] = mapped_column(String(300))  # registrable domain or "provider:slug"
+    status: Mapped[str] = mapped_column(String(20), default="verified")  # "verified" | "revoked"
+    basis: Mapped[str] = mapped_column(String(60), default="")
+    evidence_url: Mapped[str] = mapped_column(String(1000), default="")
+    verified_by: Mapped[str] = mapped_column(String(100), default="")
+    parent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    verified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+#: Dispatch states that hold (or may have used) the application's single send slot.
+ACTIVE_DISPATCH_STATES = ("reserved", "dispatching", "uncertain", "dispatched")
+
+
+class EmailDispatch(Base):
+    """Durable, per-attempt ledger of one email send (see ``job_hunter.email_dispatch``).
+
+    ``reserved`` → ``dispatching`` (the provider may now receive it) → ``dispatched`` /
+    ``failed`` (provider refused, not sent) / ``uncertain`` (outcome unknown); or, before the
+    provider is ever called, ``cancelled`` (withdrawn), ``aborted`` (authorization no longer
+    valid) or ``expired`` (process stopped before dispatch). At most one row per application
+    may be in an active state, enforced by a partial unique index.
+    """
+
+    __tablename__ = "email_dispatches"
+    __table_args__ = (
+        UniqueConstraint("application_id", "attempt", name="uq_email_dispatch_attempt"),
+        UniqueConstraint("reservation_token", name="uq_email_dispatch_token"),
+        Index(
+            "uq_email_dispatch_active",
+            "application_id",
+            unique=True,
+            sqlite_where=text("state IN ('reserved', 'dispatching', 'uncertain', 'dispatched')"),
+            postgresql_where=text("state IN ('reserved', 'dispatching', 'uncertain', 'dispatched')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    application_id: Mapped[int] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"), index=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    action: Mapped[str] = mapped_column(String(40), default="email_send")
+    state: Mapped[str] = mapped_column(String(30), default="reserved", index=True)
+    reservation_token: Mapped[str] = mapped_column(String(64))
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    draft_id: Mapped[str] = mapped_column(String(200), default="")
+    draft_message_id: Mapped[str] = mapped_column(String(200), default="")
+    recipient: Mapped[str] = mapped_column(String(320), default="")
+    actor: Mapped[str] = mapped_column(String(100), default="")
+    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    withdrawal_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    provider_message_id: Mapped[str] = mapped_column(String(200), default="")
+    provider_thread_id: Mapped[str] = mapped_column(String(200), default="")
+    error: Mapped[str] = mapped_column(Text, default="")
+    outcome_note: Mapped[str] = mapped_column(Text, default="")
 
 
 class TailoredCV(Base):

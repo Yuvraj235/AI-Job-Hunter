@@ -31,13 +31,19 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from job_hunter.agents import AGENT_SERVICES
 from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.agents.contracts import CONTRACTS
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
+from job_hunter.email_dispatch import withdraw_application
+from job_hunter.employer_identity import (
+    identity_snapshot,
+    record_linked_boards,
+    record_trusted_configuration,
+)
 from job_hunter.models import (
     AgentTask,
     Application,
@@ -55,7 +61,7 @@ from job_hunter.models import (
     TailoredCV,
 )
 from job_hunter.outreach_policy import outreach_block_reasons
-from job_hunter.permissions import PermissionGuard, active_approval_count, revoke_approvals
+from job_hunter.permissions import PermissionGuard, active_approval_count
 from job_hunter.policy import is_confirmed_eligible
 from job_hunter.schemas import (
     AgentOutcome,
@@ -73,6 +79,7 @@ from job_hunter.sources import (
     find_official_posting,
     verify_vacancy,
 )
+from job_hunter.sources.api_sources import load_user_board_registry
 from job_hunter.sources.ats import OFFICIAL_LOOKUP_VERSION
 from job_hunter.statuses import (
     ApplicationStatus,
@@ -82,7 +89,7 @@ from job_hunter.statuses import (
     transition_job,
 )
 from job_hunter.taxonomy import role_relevance
-from job_hunter.vacancy import is_employer_origin_url
+from job_hunter.vacancy import employer_identity_verified, is_employer_origin_url
 
 logger = logging.getLogger("job_hunter.orchestrator")
 AGENT_RETRY_LIMIT = 3
@@ -165,7 +172,19 @@ def _job_payload(job: Job) -> dict[str, Any]:
         "official_vacancy_url": job.official_vacancy_url,
         "official_verified_at": job.official_verified_at.isoformat() if job.official_verified_at else None,
         "metadata": job.metadata_json or {},
+        # Built from employer_identity_links only; never from the job source's claims.
+        "employer_identity": identity_snapshot(object_session(job), job.company),
     }
+
+
+#: Metadata keys owned by the pipeline or the local user. A job source can never set them:
+#: they carry trust decisions (employer identity, vacancy checks, gates).
+PROTECTED_METADATA_KEYS = frozenset({
+    "employer_identity", "verified_ats_boards", "user_confirmed_employer_pages", "company_research",
+    "company_domain", "official_posting_lookup", "official_posting_lookup_meta", "official_posting_match",
+    "official_vacancy_check", "official_vacancy_last_inconclusive", "official_url_source", "application_gates",
+    "aggregator_listing", "startup_evidence", "sources_seen", "company_url_evidence", "ignored_source_metadata_keys",
+})
 
 
 def _profile_payload(profile: CandidateProfile | None) -> dict[str, Any]:
@@ -695,8 +714,14 @@ class PersistentOrchestrator:
                 "researched_at": research.get("researched_at", ""),
             },
         }
-        if research.get("status") == "researched":
-            self._set_pipeline(job, PipelineStatus.COMPANY_VERIFIED, "Official company website researched.", run_id)
+        linked = record_linked_boards(self.session, job.company, list(research.get("ats_boards") or []))
+        if linked:
+            self.session.commit()
+        if research.get("status") == "researched" and employer_identity_verified(_job_payload(job)):
+            self._set_pipeline(
+                job, PipelineStatus.COMPANY_VERIFIED, "Employer identity independently verified; website researched.",
+                run_id,
+            )
         self._link_official_posting(job)
         await self._verify_official_vacancy(job)
         self.session.commit()
@@ -895,33 +920,18 @@ class PersistentOrchestrator:
         """
         if not reasons or any("Daily application preparation limit" in reason for reason in reasons):
             return
-        for application in job.applications:
-            if application.status in {
-                "DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED", "prepared", "draft_only"
-            }:
-                previous = application.status
-                application.status = ApplicationStatus.DISMISSED.value
-                application.authorized_at = None
-                result = dict(application.result or {})
-                if result.get("human_review"):
-                    result["human_review_revoked"] = result.pop("human_review")
-                now = datetime.now(UTC).isoformat(timespec="seconds")
-                application.result = {
-                    **result,
-                    "withdrawn_by_system": True,
-                    "approvals_revoked_at": now,
-                    "send_blocked": True,
-                }
-                application.next_action = "Withdrawn automatically: " + "; ".join(reasons)[:280]
-                revoke_approvals(
-                    self.session, entity_type="application", entity_id=application.id,
-                    reason="Gates no longer pass: " + "; ".join(reasons), actor="orchestrator",
-                )
-                record_transition(
-                    self.session, entity_type="application", entity_id=application.id,
-                    from_status=previous, to_status="DISMISSED",
-                    reason="Gates no longer pass: " + "; ".join(reasons), actor="orchestrator",
-                )
+        withdrawable = {
+            "DRAFT_READY", "AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED", "prepared", "draft_only",
+            ApplicationStatus.SENDING.value, ApplicationStatus.SEND_UNCERTAIN.value,
+        }
+        targets = [application.id for application in job.applications if application.status in withdrawable]
+        reason = "Gates no longer pass: " + "; ".join(reasons)
+        for application_id in targets:
+            # Serialized with send reservation and dispatch (email_dispatch): a reserved email is
+            # cancelled before Gmail is called; one already handed to Gmail is only recorded as a
+            # withdrawal request and its approvals revoked, never reported as prevented.
+            withdraw_application(self.session, application_id, reason=reason[:1000], actor="orchestrator",
+                                 only_if_status=withdrawable)
 
     async def recheck_job(self, job: Job, *, force_official_lookup: bool = True) -> Job:
         """Re-verify one job against the employer's own posting, then re-run the pipeline."""
@@ -1291,6 +1301,11 @@ class PersistentOrchestrator:
         row.posted_at = _utc_naive(data.posted_at)
         row.industry = data.industry
         incoming_metadata = dict(data.metadata)
+        ignored = sorted(key for key in incoming_metadata if key in PROTECTED_METADATA_KEYS)
+        for key in ignored:
+            incoming_metadata.pop(key, None)
+        if ignored:
+            incoming_metadata["ignored_source_metadata_keys"] = ignored
         if official_in_place:
             for key in ("location_restrictions", "eligibility_hint", "timezone_restrictions"):
                 incoming_metadata.pop(key, None)
@@ -1363,6 +1378,10 @@ class PersistentOrchestrator:
         sources = list(request.sources)
         if request.include_default_sources:
             sources = list(dict.fromkeys(sources + self.settings.default_sources))
+        # Only entries the user marked "identity_verified": true in their own registry; boards
+        # discovered at runtime are merged into the source list but never trusted.
+        if record_trusted_configuration(self.session, load_user_board_registry()):
+            self.session.commit()
         payload = {
             **request.model_dump(mode="json"),
             "sources": sources,

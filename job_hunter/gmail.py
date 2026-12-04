@@ -26,15 +26,26 @@ GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_DRAFTS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
 GMAIL_THREADS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/threads"
 GMAIL_PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile"
+GMAIL_MESSAGES_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+#: Responses that mean Gmail refused the request without sending anything.
+_REFUSED_STATUSES = frozenset({401, 403, 429})
 
 
 class GmailIntegrationError(RuntimeError):
     pass
 
 
+class GmailSendRefused(GmailIntegrationError):
+    """Gmail refused the send, or was never reached: nothing was sent."""
+
+
+class GmailSendOutcomeUnknown(GmailIntegrationError):
+    """The request may have reached Gmail; the message may or may not have been sent."""
+
+
 class GmailDraftClient:
-    """Local Gmail OAuth client: create drafts, and — only when the central PermissionGuard
-    allows it — send an already-reviewed draft. Reply detection needs the optional
+    """Local Gmail OAuth client: create drafts, and — only under a durable dispatch reservation
+    from ``job_hunter.email_dispatch`` — send an already-reviewed draft. Reply detection needs the optional
     read-only scope (GMAIL_REPLY_TRACKING_ENABLED=true)."""
 
     def __init__(self, settings: Settings, client: httpx.Client | None = None):
@@ -150,26 +161,75 @@ class GmailDraftClient:
             raise GmailIntegrationError("Gmail accepted the request but returned no draft ID.")
         return str(draft_id)
 
-    def send_draft(self, draft_id: str, *, permission) -> dict[str, str]:
-        """Send an existing draft. ``permission`` must be an allowed PermissionDecision for
-        OutboundAction.EMAIL_SEND or FOLLOW_UP_SEND; anything else is refused here too."""
-        if permission is None or not getattr(permission, "allowed", False) or getattr(
-            permission, "action", ""
-        ) not in {"email_send", "follow_up_send"}:
-            raise GmailIntegrationError("Sending is not permitted by the central permission guard.")
-        token = self._access_token()
-        response = self.client.post(
-            f"{GMAIL_DRAFTS_URL}/send",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"id": draft_id},
-        )
+    def send_draft(self, draft_id: str, *, authorization) -> dict[str, str]:
+        """Send an existing draft under a durable dispatch reservation.
+
+        ``authorization`` must be the ``DispatchAuthorization`` issued by
+        ``job_hunter.email_dispatch.reserve_email_dispatch`` for this draft. Immediately before
+        the request it is moved ``reserved`` → ``dispatching`` in the database, re-checking the
+        approval, withdrawal state and switches under a write lock; a permission decision or any
+        other snapshot is refused, and nothing is sent if that transition fails. Raises
+        :class:`GmailSendRefused` when nothing was sent and :class:`GmailSendOutcomeUnknown`
+        when the message may have been sent.
+        """
+        from job_hunter.email_dispatch import DispatchAuthorization
+
+        if not isinstance(authorization, DispatchAuthorization):
+            raise GmailIntegrationError(
+                "Sending requires a dispatch reservation from the email state machine; "
+                "a permission decision is not enough."
+            )
+        if authorization.begun or authorization.draft_id != draft_id:
+            raise GmailIntegrationError("This reservation does not authorise sending this draft.")
+        token = self._access_token()  # before the point of no return: a failure here sends nothing
+        authorization.begin()  # durable compare-and-set; raises DispatchRefused when not allowed
+        try:
+            response = self.client.post(
+                f"{GMAIL_DRAFTS_URL}/send",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"id": draft_id},
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            raise GmailSendRefused(f"Could not connect to Gmail ({type(exc).__name__}); nothing was sent.") from exc
+        except httpx.HTTPError as exc:
+            raise GmailSendOutcomeUnknown(f"Gmail send outcome unknown ({type(exc).__name__}).") from exc
+        if response.status_code in _REFUSED_STATUSES:
+            raise GmailSendRefused(f"Gmail refused the send (HTTP {response.status_code}); nothing was sent.")
         if response.is_error:
-            raise GmailIntegrationError(f"Gmail send failed (HTTP {response.status_code}).")
-        payload = response.json()
+            raise GmailSendOutcomeUnknown(f"Gmail send outcome unknown (HTTP {response.status_code}).")
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise GmailSendOutcomeUnknown("Gmail returned an unreadable send response.") from exc
         labels = payload.get("labelIds") or []
         if not payload.get("id") or "SENT" not in labels:
-            raise GmailIntegrationError("Gmail did not confirm the message as sent.")
+            raise GmailSendOutcomeUnknown("Gmail did not confirm the message as sent.")
         return {"message_id": str(payload["id"]), "thread_id": str(payload.get("threadId") or "")}
+
+    def draft_exists(self, draft_id: str) -> bool:
+        """Whether the draft is still in Drafts (a sent draft no longer exists). Read-only."""
+        token = self._access_token()
+        response = self.client.get(
+            f"{GMAIL_DRAFTS_URL}/{draft_id}", headers={"Authorization": f"Bearer {token}"}, params={"format": "minimal"}
+        )
+        if response.status_code == 404:
+            return False
+        if response.is_error:
+            raise GmailIntegrationError(f"Gmail draft lookup failed (HTTP {response.status_code}).")
+        return True
+
+    def message_labels(self, message_id: str) -> list[str] | None:
+        """Labels of a message, or None when Gmail has no such message. Read-only."""
+        token = self._access_token()
+        response = self.client.get(
+            f"{GMAIL_MESSAGES_URL}/{message_id}", headers={"Authorization": f"Bearer {token}"},
+            params={"format": "minimal"},
+        )
+        if response.status_code == 404:
+            return None
+        if response.is_error:
+            raise GmailIntegrationError(f"Gmail message lookup failed (HTTP {response.status_code}).")
+        return [str(label) for label in response.json().get("labelIds") or []]
 
     def get_draft_message(self, draft_id: str) -> dict:
         token = self._access_token()

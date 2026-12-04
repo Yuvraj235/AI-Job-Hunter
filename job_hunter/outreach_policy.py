@@ -10,6 +10,8 @@ fails a required candidate-policy gate. A *review* decision never authorises out
   about this opening's eligibility or engagement, so only those two checks may be
   unresolved; remote, seniority, experience and language must still pass.
 
+Both modes need the employer's independently verified identity (``employer_identity``).
+
 Drafts are never sent from here; sending stays behind PermissionGuard and approval.
 """
 
@@ -20,7 +22,36 @@ from typing import Any
 
 from job_hunter.candidate_policy import evaluate_candidate_policy
 from job_hunter.schemas import ELIGIBLE_STATUSES, EligibilityStatus, normalize_eligibility
-from job_hunter.vacancy import DEFAULT_MAX_AGE_HOURS, evaluate_vacancy
+from job_hunter.vacancy import (
+    DEFAULT_MAX_AGE_HOURS,
+    employer_domains,
+    employer_identity_verified,
+    evaluate_vacancy,
+    is_employer_origin_url,
+    registrable_domain,
+)
+
+#: Contacts whose evidence URL a job source supplied (not a page this system fetched).
+SOURCE_SUPPLIED_CHANNELS = frozenset({"job_posting_contact"})
+
+
+def contact_on_verified_employer(contact: dict[str, Any], job: dict[str, Any]) -> bool:
+    """True when the contact was published by the independently verified employer.
+
+    The address must be on a verified employer domain, or (for contacts found by company
+    research, whose evidence URL is the page actually fetched) the evidence page must be on the
+    verified employer domain or verified ATS board. A job source's contact carries an evidence
+    URL the source itself wrote, so only a verified address domain counts for it.
+    """
+    email = str(contact.get("email") or "")
+    domain = registrable_domain(email.rpartition("@")[2]) if "@" in email else ""
+    if domain and domain in employer_domains(job):
+        return True
+    channel = str(contact.get("channel_type") or contact.get("source_type") or "")
+    if channel in SOURCE_SUPPLIED_CHANNELS:
+        return False
+    return is_employer_origin_url(str(contact.get("evidence_url") or ""), job)
+
 
 BLOCKED_JOB_STATUSES = {"rejected", "not_relevant", "dismissed_by_user", "not_selected", "needs_profile"}
 #: Checks that may stay unresolved for a speculative enquiry (it is not about this opening).
@@ -49,6 +80,13 @@ def outreach_block_reasons(
     eligibility = normalize_eligibility(job.get("eligibility_status"))
     if eligibility == EligibilityStatus.INELIGIBLE.value:
         reasons.append("Outreach blocked: the role is not open to candidates in India.")
+    if not employer_identity_verified(job):
+        # Both modes: a contact address or careers page reached through a job source's claimed
+        # company URL could belong to anyone. Outreach needs the independently verified employer.
+        reasons.append(
+            "Outreach blocked: the employer's identity is not independently verified (the job source's "
+            "company URL, name and links are only claims)."
+        )
     policy = evaluate_candidate_policy(
         job, min_eligibility_confidence=min_eligibility_confidence, english_only=english_only
     )

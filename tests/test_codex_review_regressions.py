@@ -23,6 +23,7 @@ from job_hunter.candidate_facts import verified_candidate_snapshot, verified_lin
 from job_hunter.candidate_policy import direct_employee_evidence, evaluate_candidate_policy
 from job_hunter.config import Settings
 from job_hunter.cv_tailor import tailor_cv, verify_tailored_cv
+from job_hunter.employer_identity import identity_snapshot
 from job_hunter.models import Application, Approval, AuditEvent, CandidateProfile, Job
 from job_hunter.outreach_policy import outreach_block_reasons
 from job_hunter.permissions import (
@@ -45,6 +46,7 @@ from job_hunter.schemas import (
 from job_hunter.truth import validate_answers, validate_cover_letter, validate_outreach
 from job_hunter.vacancy import (
     ats_board_identity,
+    claimed_employer_domains,
     employer_domains,
     evaluate_vacancy,
     freshness_problem,
@@ -54,7 +56,13 @@ from job_hunter.vacancy import (
     url_origin,
 )
 from job_hunter.writing import compose_cover_letter, compose_outreach
-from tests.p0_fixtures import POSTING_URL, READY_DESCRIPTION, ready_job, verified_profile
+from tests.p0_fixtures import (
+    POSTING_URL,
+    READY_DESCRIPTION,
+    ready_job,
+    verified_identity,
+    verified_profile,
+)
 from tests.test_orchestrator_pipeline import env  # noqa: F401 - pytest fixture
 from tests.test_tailoring_and_writing import PROFILE
 
@@ -176,6 +184,8 @@ def _excluded_job(**overrides):
         "title": "Junior AI Engineer",
         "company": "Example AI",
         "company_url": "https://example.ai",
+        # example.ai is the independently verified employer domain (user confirmed).
+        "employer_identity": verified_identity(),
         "description": "Remote worldwide except India.",
         "location": "Worldwide",
         "remote_type": "remote",
@@ -309,6 +319,8 @@ def test_aggregator_link_presented_as_the_employer_posting_is_rejected():
 @pytest.mark.parametrize(
     "metadata",
     [
+        # Claims only (since the second Codex review): research of the claimed domain, the board's
+        # own reported name, or trust keys written into metadata never establish identity.
         {"company_research": {"domain": "example.ai", "ats_boards": [
             {"provider": "greenhouse", "slug": "exa-careers", "evidence_url": "https://example.ai/careers"}]}},
         {"official_posting_lookup": {"provider": "greenhouse", "slug": "exa-careers", "board_name": "Example AI Inc."}},
@@ -316,11 +328,17 @@ def test_aggregator_link_presented_as_the_employer_posting_is_rejected():
                                   "confirmed_by": "local_user"}]},
     ],
 )
-def test_board_with_other_slug_is_verified_by_website_link_board_name_or_user(metadata):
+def test_board_with_other_slug_needs_independently_verified_identity(metadata):
     url = "https://boards.greenhouse.io/exa-careers/jobs/4012345"
     job = ready_job(application_url=url, official_vacancy_url=url, source_url=url, metadata=metadata)
-    assert ats_board_identity(url, job)["verified"] is True
-    assert evaluate_vacancy(job)["decision"] == "pass"
+    assert ats_board_identity(url, job)["verified"] is False
+    assert evaluate_vacancy(job)["decision"] == "review"
+    # The same board passes once it is part of the verified identity (linked from the
+    # user-confirmed employer domain).
+    verified = ready_job(application_url=url, official_vacancy_url=url, source_url=url, metadata=metadata,
+                         employer_identity=verified_identity(boards=(("greenhouse", "exa-careers"),)))
+    assert ats_board_identity(url, verified)["verified"] is True
+    assert evaluate_vacancy(verified)["decision"] == "pass"
 
 
 @pytest.mark.parametrize(
@@ -359,22 +377,34 @@ async def test_user_confirmation_through_the_api_verifies_only_that_board(env, m
     session.add(job)
     session.commit()
     url = "https://boards.greenhouse.io/exa-careers/jobs/4012345"
+
+    def as_job(target):
+        return ready_job(employer_identity=identity_snapshot(session, "Example AI"), application_url=target,
+                         official_vacancy_url=target)
+
     # Pasting the URL is not a confirmation: the board stays unverified.
     await api.set_official_application_url(job.id, session, {"url": url})
-    assert "verified_ats_boards" not in (job.metadata_json or {})
-    assert url_origin(url, ready_job(metadata=job.metadata_json)) == "unverified_ats"
-    # Confirming it open on the employer's page records the board as the employer's, by the local user.
+    assert url_origin(url, as_job(url)) == "unverified_ats"
+    # Confirming it OPEN is a vacancy statement, not an identity statement: still unverified.
     await api.set_official_application_url(job.id, session, {"url": url, "confirmed_open": True})
-    boards = job.metadata_json["verified_ats_boards"]
-    assert boards[-1]["basis"] == "user_confirmed" and boards[-1]["confirmed_by"] == "local_user"
-    assert url_origin(url, ready_job(metadata=job.metadata_json)) == "ats"
+    assert "verified_ats_boards" not in (job.metadata_json or {})
+    assert url_origin(url, as_job(url)) == "unverified_ats"
+    # An explicit identity confirmation records the board as the employer's, by the local user.
+    result = await api.set_official_application_url(
+        job.id, session, {"url": url, "confirmed_open": True, "confirmed_employer_identity": True}
+    )
+    assert result["identity_recorded"] == "ats_board:greenhouse:exacareers"
+    boards = identity_snapshot(session, "Example AI")["boards"]
+    assert [(b["provider"], b["slug"], b["basis"], b["verified_by"]) for b in boards] == [
+        ("greenhouse", "exacareers", "user_confirmed", "local_user")
+    ]
+    assert url_origin(url, as_job(url)) == "ats"
     # ...and only that board: another slug on the same provider is still unverified.
-    assert url_origin(UNRELATED_BOARD, ready_job(metadata=job.metadata_json)) == "unverified_ats"
-    # A confirmed non-ATS page is recorded as an employer page, not as a board.
+    assert url_origin(UNRELATED_BOARD, as_job(UNRELATED_BOARD)) == "unverified_ats"
+    # A confirmed non-ATS page records its domain as the employer's.
     page = "https://jobs.example-ai-careers.com/junior-ai-engineer"
-    await api.set_official_application_url(job.id, session, {"url": page, "confirmed_open": True})
-    assert job.metadata_json["user_confirmed_employer_pages"][-1]["url"] == page
-    assert url_origin(page, ready_job(metadata=job.metadata_json)) == "employer_domain"
+    await api.set_official_application_url(job.id, session, {"url": page, "confirmed_employer_identity": True})
+    assert url_origin(page, as_job(page)) == "employer_domain"
 
 
 def test_identity_helpers_are_strict():
@@ -384,10 +414,13 @@ def test_identity_helpers_are_strict():
     assert not slug_matches_company("unrelatedco", "Example AI")
     assert same_company_name("Example AI", "Example AI, Inc.")
     assert not same_company_name("Meta", "Metabase")
-    # Shared ATS or hosting domains are never an employer's own domain.
-    assert employer_domains({"company_url": "https://boards.greenhouse.io/exampleai"}) == set()
-    assert employer_domains({"company_url": "https://example-ai.github.io"}) == set()
-    assert employer_domains({"company_url": "https://www.example.ai/about"}) == {"example.ai"}
+    # A job source's company_url is only ever a claim, never a verified employer domain.
+    assert employer_domains({"company_url": "https://www.example.ai/about"}) == set()
+    assert claimed_employer_domains({"company_url": "https://www.example.ai/about"}) == {"example.ai"}
+    # Shared ATS or hosting domains are not even a claimable employer domain.
+    assert claimed_employer_domains({"company_url": "https://boards.greenhouse.io/exampleai"}) == set()
+    assert claimed_employer_domains({"company_url": "https://example-ai.github.io"}) == set()
+    assert employer_domains({"employer_identity": verified_identity("example.ai")}) == {"example.ai"}
 
 
 # ======================================================================================

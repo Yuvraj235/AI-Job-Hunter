@@ -5,6 +5,7 @@ from job_hunter.policy import (
     is_forbidden_application_url,
 )
 from job_hunter.schemas import EligibilityStatus, normalize_eligibility
+from tests.p0_fixtures import verified_identity
 
 E = EligibilityStatus
 
@@ -157,8 +158,9 @@ def test_india_onsite_role_is_not_auto_eligible():
 
 
 def test_company_research_requires_job_eligibility_evidence_tag():
-    # Employer evidence counts only from the employer's own domain, so the job names it.
-    job = _job(title="Engineer", company="Example AI", company_url="https://example.ai")
+    # Employer evidence counts only from the employer's independently verified domain.
+    job = _job(title="Engineer", company="Example AI", company_url="https://example.ai",
+               employer_identity=verified_identity())
     generic = classify_india_eligibility(
         job, [{"claim": "Our office is based in India.", "source": "company_website"}]
     )

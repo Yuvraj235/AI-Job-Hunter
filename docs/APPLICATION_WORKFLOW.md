@@ -27,9 +27,27 @@ A packet is prepared only when **all** of these pass. The match score is never c
 
 Negative India wording beats generic worldwide wording unless the employer's own current posting for this role names India. That override is accepted only when the page is employer-controlled (the employer's domain or its verified ATS board), is this role's own posting (same URL or same title), carries an exact quote that itself names India, and was retrieved within 30 days and not in the future. Overrides that fail are kept in `eligibility_details.rejected_positive_overrides` with the reasons. An unrelated site can never override an exclusion. A company having employees or an office in India never counts. Careers evidence is trusted only from pages whose own URL or title is a careers or job page; a homepage, About or Products page is never relabelled as careers.
 
-**Which ATS board is the employer's.** A recognised ATS URL is not enough. A board counts as the employer's only when its slug matches the company name exactly ("exampleai" for Example AI; "metabase" is not Meta), the employer's own website links to it, the board's API names the same employer, or you confirm it. **Verification times** must be a full ISO date and time; a missing, malformed, date-only or future time never passes, and the comparison uses the system's UTC clock.
+**Verification times** must be a full ISO date and time; a missing, malformed, date-only or future time never passes, and the comparison uses the system's UTC clock.
 
-An aggregator application link never stands in for the employer's posting: the company-first lookup runs even when a job board supplies a link. If the employer page is not on a supported ATS, open it yourself, check it is open, and record it with **Employer's application URL** and `confirmed_open: true`; that counts as an explicit OPEN check for 72 hours.
+An aggregator application link never stands in for the employer's posting: the company-first lookup runs even when a job board supplies a link. If the employer page is not on a supported ATS, open it yourself, check it is open, and record it with **Employer's application URL** and `confirmed_open: true`; that counts as an explicit OPEN check for 72 hours. `confirmed_open` is a statement about the vacancy only. To also state that the page or board is the employer's, add `confirmed_employer_identity: true` (see below).
+
+## Employer identity (second Codex review, Dec 2026)
+
+Everything a job source says about the employer is a **claim**: its company URL, the company name, an ATS link, and every page fetched from them (company research only ever reads the URL the source supplied). Claims are kept as leads and shown in the evidence (`claimed_employer_domains`, `claims.slug_matches_company`, `claims.board_reports_company_name`), but they never make a page "the employer's own".
+
+The employer's identity (its own domains and ATS boards) is established only by:
+
+| Basis | How |
+|---|---|
+| `user_confirmed` | You confirm a domain or board: `POST /api/v1/employers/identity/confirm` with `{"company", "url", "confirmed": true}`, or `confirmed_employer_identity: true` on **Employer's application URL**. |
+| `trusted_configuration` | An entry in your own board registry (`SOURCE_BOARDS_JSON` or `data/private/source_boards.json`) marked `"identity_verified": true`; its `company_url` is verified with it. Unmarked entries and boards discovered at runtime are sources only. |
+| `linked_from_verified_domain` | An ATS board linked from a page on a domain that is already verified by one of the two bases above. |
+
+Verified links are stored per company in `employer_identity_links` with the basis, evidence URL, who verified it and when; every change is an audit event. `GET /api/v1/employers/identity?company=…` shows them. `POST /api/v1/employers/identity/revoke` (`{"company", "kind": "domain"|"ats_board", "value", "reason"}`) revokes a link and every board derived from a revoked domain; a revoked link can be re-verified only by your explicit confirmation. Shared hosts (ATS, GitHub Pages, aggregators, social sites) can never be confirmed as an employer domain.
+
+Without a verified identity nothing is promoted: the vacancy check stays `review` ("The employer's identity is not independently verified…"), an India exclusion cannot be overridden, evidence from a claimed domain is not employer-owned, the job is not marked `COMPANY_VERIFIED`, no outreach is drafted and no email is sent. Legitimate ATS boards with unrelated slugs work once the relationship is established (you confirm the board, mark it in your registry, or the verified employer site links to it).
+
+After this change every existing employer starts **unverified**. Confirm the employers you care about (or mark your registry entries) and run **Re-check** on their jobs.
 
 Packets are capped at `APPLICATIONS_PER_DAY` (20; max 100). If a later check fails (posting closed, eligibility changed), the packet and its emails are withdrawn automatically with the reason, and **every earlier approval is revoked**: a `revoked` approval row is appended for each outbound action, so the permission guard and the API refuse to send or submit, and the old approval can never become usable again. Only a fresh approval given after the revocation counts, and approving a withdrawn or dismissed packet is refused. Dismissing a packet yourself revokes its approvals the same way. Packets you dismiss are never revived.
 
@@ -63,7 +81,7 @@ Links must be https (`linkedin`, `github`, `website`, `portfolio`). An empty val
 
 ## Outreach emails
 
-Drafted only when the role is relevant, passed quality checks, is not rejected or dismissed and fails no hard gate. An email about a specific vacancy also needs confirmed India eligibility, a passing candidate policy with no review items and a verified-open employer posting: a review decision never authorises outreach. A speculative enquiry (only where the employer publicly invites one) may leave just the role's India eligibility and engagement unresolved. A recruitment contact must be **published** — by the hierarchy: recruitment email → careers contact → talent acquisition → recruiter → founder/CTO → recruitment form. Addresses are never guessed. Each email quotes the company's own words and your CV; see `docs/GMAIL_SETUP.md` for drafts and sending.
+Drafted only when the role is relevant, passed quality checks, is not rejected or dismissed and fails no hard gate. An email about a specific vacancy also needs confirmed India eligibility, a passing candidate policy with no review items and a verified-open employer posting: a review decision never authorises outreach. A speculative enquiry (only where the employer publicly invites one) may leave just the role's India eligibility and engagement unresolved. A recruitment contact must be **published by the verified employer** — by the hierarchy: recruitment email → careers contact → talent acquisition → recruiter → founder/CTO → recruitment form. The address must be on a verified employer domain, or (for contacts found by company research) the page it was found on must be on the verified domain or board; a contact taken from a job listing counts only if its address is on a verified domain. Both outreach modes need the verified employer identity, and the same recipient rule is re-checked from the database when an email is sent. Addresses are never guessed. Each email quotes the company's own words and your CV; see `docs/GMAIL_SETUP.md` for drafts and sending.
 
 ## Outcomes and follow-ups
 

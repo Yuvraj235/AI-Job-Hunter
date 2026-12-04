@@ -18,6 +18,34 @@ READY_DESCRIPTION = (
 )
 
 
+def verified_identity(
+    domain: str = "example.ai",
+    boards: tuple[tuple[str, str], ...] = (("greenhouse", "exampleai"),),
+    *,
+    domain_basis: str = "user_confirmed",
+) -> dict[str, Any]:
+    """An ``employer_identity`` snapshot as the orchestrator attaches it after independent
+    verification: the domain confirmed by the user, the board linked from that domain."""
+    return {
+        "company_key": "exampleai",
+        "status": "verified",
+        "domains": [{"domain": domain, "basis": domain_basis, "evidence_url": f"https://{domain}/",
+                     "verified_by": "local_user"}] if domain else [],
+        "boards": [
+            {"provider": provider, "slug": slug, "basis": "linked_from_verified_domain",
+             "evidence_url": f"https://{domain}/careers", "verified_by": "company_research"}
+            for provider, slug in boards
+        ],
+        "trust_model": "independent_identity_v1",
+    }
+
+
+UNVERIFIED_IDENTITY: dict[str, Any] = {
+    "company_key": "exampleai", "status": "unverified", "domains": [], "boards": [],
+    "trust_model": "independent_identity_v1",
+}
+
+
 def verified_profile(**overrides: Any) -> dict[str, Any]:
     """The test CV profile with import provenance (every value read from the CV text)."""
     profile = copy.deepcopy(PROFILE)
@@ -48,6 +76,8 @@ def ready_job(**overrides: Any) -> dict[str, Any]:
         "source_url": POSTING_URL,
         "application_url": POSTING_URL,
         "company_url": "https://example.ai",
+        # Independently verified (user-confirmed domain, board linked from it); see employer_identity.
+        "employer_identity": verified_identity(),
         "official_vacancy_url": POSTING_URL,
         "official_vacancy_status": "open",
         "official_verified_at": datetime.now(UTC).isoformat(),

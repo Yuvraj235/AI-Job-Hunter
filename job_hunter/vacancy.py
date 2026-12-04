@@ -1,12 +1,13 @@
-"""Active-vacancy verification gate (P0 audit item 5, hardened after the Codex review).
+"""Active-vacancy verification gate (P0 audit item 5, hardened after two Codex reviews).
 
 A packet may be marked ready only when the vacancy is an employer-origin posting whose
 status was explicitly verified as OPEN recently:
 
-* employer origin means the employer's own domain, or an ATS board whose identity is
-  verified for this employer (board named after the company, linked from the employer's
-  own website, reported by the board's API under the employer's name, or confirmed by the
-  candidate). A recognised ATS host alone proves nothing: anyone can open a board;
+* employer origin means a domain or an ATS board that belongs to an **independently verified
+  employer identity** (``job["employer_identity"]``, built from ``employer_identity_links`` by
+  the orchestrator). A job source's own company URL, company name, ATS URL or fetched page is
+  only a *claim* and never establishes the employer: anyone can publish a listing that names a
+  company and links any website or board;
 * the application link must belong to the same verified board and the same posting;
 * the OPEN verification needs a valid timestamp that is neither in the future nor older
   than the allowed age. Missing, malformed and future timestamps never pass.
@@ -51,10 +52,13 @@ SHARED_HOST_DOMAINS = frozenset({
     "wordpress.com", "blogspot.com", "squarespace.com", "carrd.co", "linkedin.com", "facebook.com",
     "twitter.com", "x.com",
 })
-#: How an ATS board's identity was verified for the employer.
-TRUSTED_BOARD_BASES = frozenset(
-    {"slug_matches_company", "employer_website_link", "board_employer_name", "user_confirmed"}
-)
+#: Independent bases that may establish an employer domain or board by themselves.
+IDENTITY_ROOT_BASES = frozenset({"user_confirmed", "trusted_configuration"})
+#: A board linked from a page on an employer domain that is itself independently verified.
+IDENTITY_DERIVED_BASES = frozenset({"linked_from_verified_domain"})
+IDENTITY_VERIFIED_BASES = IDENTITY_ROOT_BASES | IDENTITY_DERIVED_BASES
+#: Kept for callers of the first remediation; only independent bases verify a board now.
+TRUSTED_BOARD_BASES = IDENTITY_VERIFIED_BASES
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
 
 
@@ -87,30 +91,72 @@ def _usable_employer_domain(domain: str) -> bool:
     )
 
 
-def employer_domains(job: dict[str, Any]) -> set[str]:
-    """Official employer domains known for this job.
+def _domain_of(value: str) -> str:
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    return registrable_domain(value if "://" in value else value.split("/", 1)[0])
 
-    The company URL, the researched official domain, and pages the candidate personally
-    confirmed as the employer's own. Shared hosting, ATS and social domains never count.
+
+def verified_identity(job: dict[str, Any]) -> dict[str, Any]:
+    """The independently verified employer identity carried by ``job["employer_identity"]``.
+
+    Every entry is re-validated: a domain needs an independent root basis (user confirmation
+    or trusted configuration) and must not be a shared, ATS or aggregator host; a board needs a
+    root basis, or a link found on one of those verified domains. Nothing else is read: not the
+    job's ``company_url``, not research results, not anything in source metadata.
     """
+    identity = job.get("employer_identity")
+    domains: dict[str, dict[str, Any]] = {}
+    boards: dict[tuple[str, str], dict[str, Any]] = {}
+    if isinstance(identity, dict):
+        for entry in identity.get("domains") or []:
+            if not isinstance(entry, dict) or str(entry.get("basis") or "") not in IDENTITY_ROOT_BASES:
+                continue
+            domain = _domain_of(str(entry.get("domain") or ""))
+            if _usable_employer_domain(domain):
+                domains[domain] = dict(entry)
+        for entry in identity.get("boards") or []:
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").casefold()
+            slug = _alnum(str(entry.get("slug") or ""))
+            basis = str(entry.get("basis") or "")
+            if not provider or not slug:
+                continue
+            linked = basis in IDENTITY_DERIVED_BASES and _domain_of(str(entry.get("evidence_url") or "")) in domains
+            if basis in IDENTITY_ROOT_BASES or linked:
+                boards[(provider, slug)] = dict(entry)
+    return {
+        "status": "verified" if (domains or boards) else "unverified",
+        "domains": domains,
+        "boards": boards,
+    }
+
+
+def employer_identity_verified(job: dict[str, Any]) -> bool:
+    return verified_identity(job)["status"] == "verified"
+
+
+def employer_domains(job: dict[str, Any]) -> set[str]:
+    """Employer domains of the *independently verified* identity only (see ``verified_identity``)."""
+    return set(verified_identity(job)["domains"])
+
+
+def claimed_employer_domains(job: dict[str, Any]) -> set[str]:
+    """Domains the job source or a research lead *claims* for the employer. Never trusted."""
     metadata = dict(job.get("metadata") or {})
     research = dict(metadata.get("company_research") or {})
-    candidates = [
-        str(job.get("company_url") or ""),
-        str(research.get("official_url") or ""),
-        str(research.get("domain") or ""),
-        str(metadata.get("company_domain") or ""),
-        *[str(item.get("url") or "") for item in metadata.get("user_confirmed_employer_pages") or []
-          if isinstance(item, dict)],
-    ]
-    domains: set[str] = set()
-    for item in candidates:
-        if not item:
-            continue
-        domain = registrable_domain(item if "://" in item else item.split("/", 1)[0])
-        if _usable_employer_domain(domain):
-            domains.add(domain)
-    return domains
+    domains = {
+        _domain_of(item)
+        for item in (
+            str(job.get("company_url") or ""),
+            str(research.get("official_url") or ""),
+            str(research.get("domain") or ""),
+            str(metadata.get("company_domain") or ""),
+        )
+    }
+    return {domain for domain in domains if _usable_employer_domain(domain)}
 
 
 def _alnum(value: str) -> str:
@@ -124,81 +170,50 @@ def same_company_name(company: str, other: str) -> bool:
 
 
 def slug_matches_company(slug: str, company: str) -> bool:
-    """The board slug is the employer's own name (e.g. ``exampleai`` for "Example AI Inc")."""
+    """The board slug equals the company's name (a claim: both come from the job source)."""
     wanted = _alnum(slug)
     return len(wanted) >= 2 and any(_alnum(candidate) == wanted for candidate in candidate_board_slugs(company))
 
 
-def _board_claims(job: dict[str, Any]) -> list[dict[str, str]]:
-    """Every recorded claim that a (provider, slug) board belongs to this employer, with its basis.
-
-    Claims are re-validated here; a stored ``basis`` alone is never trusted.
-    """
-    metadata = dict(job.get("metadata") or {})
-    company = str(job.get("company") or "")
-    domains = employer_domains(job)
-    claims: list[dict[str, str]] = []
-    research = dict(metadata.get("company_research") or {})
-    for item in research.get("ats_boards") or []:
-        if not isinstance(item, dict):
-            continue
-        evidence_url = str(item.get("evidence_url") or "")
-        if evidence_url and registrable_domain(evidence_url) in domains:
-            claims.append({
-                "provider": str(item.get("provider") or ""), "slug": str(item.get("slug") or ""),
-                "basis": "employer_website_link",
-                "evidence": f"Linked from the employer's own page {evidence_url}.",
-            })
-    lookup = metadata.get("official_posting_lookup")
-    if isinstance(lookup, dict):
-        board_name = str(lookup.get("board_name") or "")
-        if board_name and same_company_name(company, board_name):
-            claims.append({
-                "provider": str(lookup.get("provider") or ""), "slug": str(lookup.get("slug") or ""),
-                "basis": "board_employer_name",
-                "evidence": f"The board's own API names its employer '{board_name}'.",
-            })
-    for item in metadata.get("verified_ats_boards") or []:
-        if not isinstance(item, dict):
-            continue
-        basis = str(item.get("basis") or "")
-        evidence_url = str(item.get("evidence_url") or "")
-        valid = (
-            (basis == "employer_website_link" and bool(evidence_url) and registrable_domain(evidence_url) in domains)
-            or (basis == "board_employer_name" and same_company_name(company, str(item.get("board_name") or "")))
-            or (basis == "user_confirmed" and str(item.get("confirmed_by") or "") == "local_user")
-        )
-        if valid:
-            claims.append({
-                "provider": str(item.get("provider") or ""), "slug": str(item.get("slug") or ""),
-                "basis": basis, "evidence": str(item.get("evidence") or evidence_url),
-            })
-    return claims
-
-
 def ats_board_identity(url: str, job: dict[str, Any]) -> dict[str, Any]:
-    """``{provider, slug, verified, basis, evidence}`` for an ATS URL; ``{}`` when not an ATS URL."""
+    """``{provider, slug, verified, basis, evidence, claims}`` for an ATS URL; ``{}`` otherwise.
+
+    ``verified`` only when the board belongs to the independently verified employer identity.
+    A slug that spells the company name, or a board whose own API reports that name, is
+    recorded under ``claims``: the listing supplies both the name and the link, and anyone can
+    open a board, so neither proves who controls it.
+    """
     details = detect_ats_details(url) if url else None
     if not details:
         return {}
     provider, slug = details["provider"], details["slug"]
     company = str(job.get("company") or "")
-    identity = {"provider": provider, "slug": slug, "verified": False, "basis": "", "evidence": ""}
-    if slug_matches_company(slug, company):
-        return {**identity, "verified": True, "basis": "slug_matches_company",
-                "evidence": f"The {provider} board '{slug}' is named after {company}."}
-    for claim in _board_claims(job):
-        if claim["provider"] == provider and _alnum(claim["slug"]) == _alnum(slug) and claim["basis"] in TRUSTED_BOARD_BASES:
-            return {**identity, "verified": True, "basis": claim["basis"], "evidence": claim["evidence"]}
+    lookup = (job.get("metadata") or {}).get("official_posting_lookup")
+    board_name = str(lookup.get("board_name") or "") if isinstance(lookup, dict) else ""
+    claims = {
+        "slug_matches_company": slug_matches_company(slug, company),
+        "board_reports_company_name": bool(board_name) and same_company_name(company, board_name),
+    }
+    identity = {"provider": provider, "slug": slug, "verified": False, "basis": "", "evidence": "", "claims": claims}
+    entry = verified_identity(job)["boards"].get((provider.casefold(), _alnum(slug)))
+    if entry is not None:
+        evidence = str(entry.get("evidence_url") or entry.get("evidence") or "")
+        return {**identity, "verified": True, "basis": str(entry.get("basis") or ""),
+                "evidence": f"Verified for {company or 'the employer'} ({entry.get('basis')}) {evidence}".strip()}
     identity["evidence"] = (
-        f"The {provider} board '{slug}' is not verified as {company or 'the employer'}'s own board "
-        "(not named after it, not linked from its website, not confirmed)."
+        f"The {provider} board '{slug}' is not independently verified as {company or 'the employer'}'s own "
+        "(not confirmed by you, not in your verified board registry, not linked from a verified employer domain)."
     )
     return identity
 
 
 def url_origin(url: str, job: dict[str, Any]) -> str:
-    """``ats`` / ``unverified_ats`` / ``employer_domain`` / ``aggregator`` / ``other`` / ``missing``."""
+    """``ats`` / ``unverified_ats`` / ``employer_domain`` / ``unverified_employer_domain`` /
+    ``aggregator`` / ``other`` / ``missing``.
+
+    ``ats`` and ``employer_domain`` require the independently verified employer identity;
+    ``unverified_employer_domain`` is a domain only the job source (or research of it) claims.
+    """
     if not url:
         return "missing"
     if not _host(url):
@@ -207,8 +222,11 @@ def url_origin(url: str, job: dict[str, Any]) -> str:
         return "aggregator"
     if detect_ats(url):
         return "ats" if ats_board_identity(url, job).get("verified") else "unverified_ats"
-    if registrable_domain(url) in employer_domains(job):
+    domain = registrable_domain(url)
+    if domain in employer_domains(job):
         return "employer_domain"
+    if domain in claimed_employer_domains(job):
+        return "unverified_employer_domain"
     return "other"
 
 
@@ -320,8 +338,12 @@ def evaluate_vacancy(
     check = dict((job.get("metadata") or {}).get("official_vacancy_check") or {})
     vacancy_board = ats_board_identity(vacancy_url, job)
     application_board = ats_board_identity(application_url, job)
+    identity = verified_identity(job)
     evidence = {
         "status": status,
+        "employer_identity": identity["status"],
+        "verified_employer_domains": sorted(identity["domains"]),
+        "claimed_employer_domains": sorted(claimed_employer_domains(job) - set(identity["domains"])),
         "official_vacancy_url": vacancy_url,
         "official_vacancy_origin": url_origin(vacancy_url, job),
         "application_url_origin": url_origin(application_url, job),
@@ -334,6 +356,12 @@ def evaluate_vacancy(
         "verified_by": str(check.get("verified_by") or ("ats_api" if check else "")),
     }
     reasons: list[str] = []
+    if identity["status"] != "verified":
+        reasons.append(
+            "The employer's identity is not independently verified: a job source's company URL, name or "
+            "ATS link is only a claim. Confirm the employer's domain or board, or add it to your verified "
+            "board registry."
+        )
     if status == "closed":
         return {
             "decision": "reject",
@@ -348,6 +376,11 @@ def evaluate_vacancy(
     if evidence["official_vacancy_origin"] == "unverified_ats":
         reasons.append(
             "The posting is on an ATS board not verified as the employer's own: " + vacancy_board["evidence"]
+        )
+    elif evidence["official_vacancy_origin"] == "unverified_employer_domain":
+        reasons.append(
+            "The posting is on a website the job source claims is the employer's, but the employer's "
+            "identity is not independently verified (confirm the employer's domain first)."
         )
     elif evidence["official_vacancy_origin"] not in {"ats", "employer_domain"}:
         reasons.append(

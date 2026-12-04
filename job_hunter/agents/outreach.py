@@ -5,7 +5,7 @@ from typing import Any
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
 from job_hunter.llm import LLMError, choose_index, get_provider
-from job_hunter.outreach_policy import outreach_block_reasons
+from job_hunter.outreach_policy import contact_on_verified_employer, outreach_block_reasons
 from job_hunter.policy import is_confirmed_eligible
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
 from job_hunter.truth import validate_outreach
@@ -90,7 +90,12 @@ class RecruiterOutreachAgent(AgentService):
                     "confidence": 0.9,
                 }
             )
-        ranked = [item for item in rank_contacts(contacts) if item.get("email")]
+        # Only contacts the verified employer itself published: the evidence page is on the
+        # verified employer domain or verified ATS board, or the address is on a verified domain.
+        # A contact from research of a job source's claimed company URL is never used.
+        ranked = [
+            item for item in rank_contacts(contacts) if item.get("email") and contact_on_verified_employer(item, job)
+        ]
         if not ranked:
             forms = [
                 form for form in research.get("contact_forms") or [] if form.get("appropriate_for_recruitment")

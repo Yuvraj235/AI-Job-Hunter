@@ -10,6 +10,7 @@ from job_hunter import orchestrator
 from job_hunter.agents import AGENT_SERVICES, global_research
 from job_hunter.config import get_settings
 from job_hunter.database import Base, build_engine
+from job_hunter.employer_identity import confirm_employer_domain
 from job_hunter.models import (
     AgentTask,
     Application,
@@ -109,7 +110,11 @@ def env(tmp_path: Path, monkeypatch):
                     }
                 ],
                 "contact_forms": [],
-                "ats_boards": [],
+                # The greenhouse board is linked from the (user-confirmed) employer domain.
+                "ats_boards": [
+                    {"provider": "greenhouse", "slug": "exampleai",
+                     "url": "https://boards.greenhouse.io/exampleai", "evidence_url": "https://example.ai/careers"}
+                ],
                 "speculative_status": "unknown",
                 "is_startup": True,
                 "company_size": 30,
@@ -133,6 +138,9 @@ def env(tmp_path: Path, monkeypatch):
     with factory() as session:
         session.add(CandidateProfile(id=1, full_name=PROFILE["full_name"], resume_hash="h",
                                      resume_path="resumes/x.pdf", payload=PROFILE))
+        # The user independently confirmed Example AI's domain (the job source's company_url
+        # alone would only be a claim).
+        confirm_employer_domain(session, "Example AI", "https://example.ai")
         session.commit()
         yield session
     engine.dispose()

@@ -27,6 +27,7 @@ from job_hunter.provenance import (
 from job_hunter.schemas import ELIGIBLE_STATUSES, EligibilityStatus, normalize_eligibility
 from job_hunter.vacancy import (
     DEFAULT_MAX_AGE_HOURS,
+    employer_identity_verified,
     evaluate_vacancy,
     freshness_problem,
     is_employer_owned_url,
@@ -349,11 +350,17 @@ def _normalized_title(value: str) -> str:
 
 
 def evidence_ownership(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
-    """Who controls the page an evidence item came from: the employer's own domain or its
-    verified ATS board (``owned``), an aggregator, or an unrelated site."""
+    """Who controls the page an evidence item came from: a domain or ATS board of the
+    independently verified employer identity (``owned``), a domain the job source only claims,
+    an aggregator, or an unrelated site."""
     url = str(item.get("url") or "")
     origin = url_origin(url, job)
-    return {"url": url, "origin": origin, "owned": is_employer_owned_url(url, job)}
+    return {
+        "url": url,
+        "origin": origin,
+        "owned": is_employer_owned_url(url, job),
+        "employer_identity": "verified" if employer_identity_verified(job) else "unverified",
+    }
 
 
 def _role_relevant(item: dict[str, Any], job: dict[str, Any]) -> bool:
@@ -381,6 +388,11 @@ def official_role_level_problems(item: dict[str, Any], job: dict[str, Any], *, n
     """
     problems: list[str] = []
     ownership = evidence_ownership(item, job)
+    if ownership["employer_identity"] != "verified":
+        problems.append(
+            "the employer's identity is not independently verified (the job source's company URL, name "
+            "and links are only claims)"
+        )
     if not ownership["owned"]:
         problems.append(f"page is not controlled by the employer ({ownership['origin']}: {ownership['url'][:120]})")
     if not _role_relevant(item, job):
@@ -515,6 +527,7 @@ def classify_india_eligibility(
     posting_page_type = (
         "job_posting" if posting_official
         else "unverified_ats_job_posting" if posting_origin == "unverified_ats"
+        else "unverified_employer_job_posting" if posting_origin == "unverified_employer_domain"
         else "aggregator_job_posting"
     )
     retrieved_at = str(job.get("official_verified_at") or "") if official_lookup else ""

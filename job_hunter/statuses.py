@@ -32,6 +32,9 @@ class ApplicationStatus(StrEnum):
     MANUAL_ACTION_REQUIRED = "MANUAL_ACTION_REQUIRED"
     SUBMITTED = "SUBMITTED"
     SENT = "SENT"
+    # Email send lifecycle (job_hunter.email_dispatch is the only writer of these states).
+    SENDING = "SENDING"
+    SEND_UNCERTAIN = "SEND_UNCERTAIN"
     REPLY_RECEIVED = "REPLY_RECEIVED"
     FAILED = "FAILED"
     DISMISSED = "DISMISSED"
@@ -75,10 +78,11 @@ APPLICATION_TRANSITIONS: dict[ApplicationStatus, set[ApplicationStatus]] = {
         A.MANUAL_ACTION_REQUIRED,
         A.CLOSED,
     },
+    # SENT is reached only through the email dispatch state machine (APPROVED → SENDING →
+    # SENT), never by a generic transition.
     A.APPROVED: {
         A.APPROVED,
         A.SUBMITTED,
-        A.SENT,
         A.FAILED,
         A.MANUAL_ACTION_REQUIRED,
         A.DRAFT_READY,
@@ -88,13 +92,16 @@ APPLICATION_TRANSITIONS: dict[ApplicationStatus, set[ApplicationStatus]] = {
     A.MANUAL_ACTION_REQUIRED: {
         A.MANUAL_ACTION_REQUIRED,
         A.SUBMITTED,
-        A.SENT,
         A.DISMISSED,
         A.AWAITING_APPROVAL,
         A.CLOSED,
     },
     A.SUBMITTED: {A.SUBMITTED, A.REPLY_RECEIVED, A.CLOSED},
     A.SENT: {A.SENT, A.REPLY_RECEIVED, A.CLOSED},
+    # In-flight and uncertain sends leave only through job_hunter.email_dispatch (complete,
+    # fail, cancel, recover, reconcile); a generic transition (review, outcome, close) cannot.
+    A.SENDING: {A.SENDING},
+    A.SEND_UNCERTAIN: {A.SEND_UNCERTAIN},
     A.REPLY_RECEIVED: {A.REPLY_RECEIVED, A.CLOSED},
     A.FAILED: {A.FAILED, A.DRAFT_READY, A.AWAITING_APPROVAL, A.DISMISSED, A.CLOSED},
     A.DISMISSED: {A.DISMISSED, A.DRAFT_READY, A.AWAITING_APPROVAL},

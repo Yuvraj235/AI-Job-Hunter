@@ -11,11 +11,14 @@ from sqlalchemy.orm import Session, sessionmaker
 from job_hunter import api
 from job_hunter.config import Settings
 from job_hunter.database import Base, build_engine
+from job_hunter.email_dispatch import DispatchAuthorization, reserve_email_dispatch
+from job_hunter.employer_identity import confirm_employer_domain
 from job_hunter.gmail import (
     GMAIL_COMPOSE_SCOPE,
     GMAIL_READONLY_SCOPE,
     GmailDraftClient,
     GmailIntegrationError,
+    GmailSendOutcomeUnknown,
 )
 from job_hunter.models import Application, Approval, Job, SourceRun, TailoredCV
 from job_hunter.permissions import OutboundAction, PermissionDecision
@@ -47,6 +50,8 @@ def db(tmp_path: Path, monkeypatch):
                             subject="Hello", body="Body", recipient="careers@example.ai",
                             result={"recipient": "careers@example.ai", "evidence_url": "https://example.ai/careers"})
         session.add_all([packet, email])
+        # The user confirmed Example AI's domain, so careers@example.ai is the verified employer's.
+        confirm_employer_domain(session, "Example AI", "https://example.ai")
         session.commit()
         yield session, settings, job, packet, email
     engine.dispose()
@@ -188,8 +193,10 @@ def test_email_send_succeeds_only_when_everything_is_enabled_and_gmail_confirms(
                 "unexpected_mime_parts": [],
             }
 
-        def send_draft(self, draft_id, *, permission):
-            assert permission.allowed and permission.action == OutboundAction.EMAIL_SEND
+        def send_draft(self, draft_id, *, authorization):
+            # Only a durable reservation authorises a send; begin() re-checks it in the database.
+            assert isinstance(authorization, DispatchAuthorization) and authorization.draft_id == draft_id
+            authorization.begin()
             return {"message_id": "m-1", "thread_id": "t-1"}
 
     monkeypatch.setattr(api, "GmailDraftClient", FakeClient)
@@ -240,7 +247,7 @@ def test_email_send_refuses_a_changed_remote_gmail_draft(db, monkeypatch, tmp_pa
                 "unexpected_mime_parts": [],
             }
 
-        def send_draft(self, draft_id, *, permission):
+        def send_draft(self, draft_id, *, authorization):
             calls.append(("send", draft_id))
             raise AssertionError("Changed Gmail draft must not be sent")
 
@@ -254,9 +261,14 @@ def test_email_send_refuses_a_changed_remote_gmail_draft(db, monkeypatch, tmp_pa
     assert email.sent_at is None
 
 
-def test_gmail_client_send_requires_permission_and_sent_label(tmp_path):
-    settings = Settings(_env_file=None, private_data_dir=tmp_path, google_oauth_client_id="c",
-                        google_oauth_client_secret="s")
+def test_gmail_client_send_requires_a_durable_reservation_and_sent_label(db, monkeypatch, tmp_path):
+    session, _settings, _job, _packet, email = db
+    open_settings = Settings(_env_file=None, private_data_dir=tmp_path, dry_run=False, email_send_enabled=True,
+                             google_oauth_client_id="c", google_oauth_client_secret="s")
+    monkeypatch.setattr(api, "get_settings", lambda: open_settings)
+    email.gmail_draft_id = "d"
+    session.commit()
+    api.approve_application(email.id, ApprovalRequest(action="email_send"), session)
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -265,23 +277,42 @@ def test_gmail_client_send_requires_permission_and_sent_label(tmp_path):
             return httpx.Response(200, json={"id": "m", "threadId": "t", "labelIds": ["SENT"]})
         return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
 
-    client = GmailDraftClient(settings, client=httpx.Client(transport=httpx.MockTransport(handler)))
+    client = GmailDraftClient(open_settings, client=httpx.Client(transport=httpx.MockTransport(handler)))
     client._save_token({"refresh_token": "r", "scope": GMAIL_COMPOSE_SCOPE, "access_token": "a",
                         "expires_at": 9999999999})
-    with pytest.raises(GmailIntegrationError):
-        client.send_draft("d", permission=None)
-    with pytest.raises(GmailIntegrationError):
-        client.send_draft("d", permission=PermissionDecision(OutboundAction.EMAIL_SEND, False, ["blocked"]))
+    # A permission snapshot (even an allowed one) is not a reservation: refused, nothing sent.
+    for snapshot in (None, PermissionDecision(OutboundAction.EMAIL_SEND, True, [])):
+        with pytest.raises(GmailIntegrationError):
+            client.send_draft("d", authorization=snapshot)
     assert calls == []
-    sent = client.send_draft("d", permission=PermissionDecision(OutboundAction.EMAIL_SEND, True, []))
-    assert sent == {"message_id": "m", "thread_id": "t"}
 
-    def unconfirmed(request):
-        return httpx.Response(200, json={"id": "m", "labelIds": ["DRAFT"]})
+    def reserve():
+        return reserve_email_dispatch(session, email.id, content_hash_fn=api._application_content_hash,
+                                      settings=open_settings)
 
-    client.client = httpx.Client(transport=httpx.MockTransport(unconfirmed))
+    authorization = reserve()
     with pytest.raises(GmailIntegrationError):
-        client.send_draft("d", permission=PermissionDecision(OutboundAction.EMAIL_SEND, True, []))
+        client.send_draft("another-draft", authorization=authorization)
+    assert calls == []
+    sent = client.send_draft("d", authorization=authorization)
+    assert sent == {"message_id": "m", "thread_id": "t"}
+    # The same reservation can never be used twice.
+    with pytest.raises(GmailIntegrationError):
+        client.send_draft("d", authorization=authorization)
+    assert sum(url.endswith("/drafts/send") for url in calls) == 1
+
+    # Gmail answering without the SENT label is an unknown outcome, never "sent".
+    other = Application(job_id=email.job_id, channel="speculative_email", status="AWAITING_APPROVAL",
+                        subject="S", body="B", recipient="careers@example.ai", gmail_draft_id="d2")
+    session.add(other)
+    session.commit()
+    api.approve_application(other.id, ApprovalRequest(action="email_send"), session)
+    client.client = httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(
+        200, json={"id": "m", "labelIds": ["DRAFT"]})))
+    authorization = reserve_email_dispatch(session, other.id, content_hash_fn=api._application_content_hash,
+                                           settings=open_settings)
+    with pytest.raises(GmailSendOutcomeUnknown):
+        client.send_draft("d2", authorization=authorization)
 
 
 def test_reply_detection_requires_readonly_scope(tmp_path):

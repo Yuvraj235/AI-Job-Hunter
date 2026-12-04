@@ -47,7 +47,11 @@ YUVRAJ AI JOB HUNTER is a local-first, company-first AI/ML recruitment assistant
 
 `jobs.pipeline_status`: DISCOVERED → COMPANY_VERIFIED → ELIGIBILITY_PENDING / ELIGIBLE / REJECTED → MATCHED → PREPARATION_PENDING → CV_TAILORED → DRAFT_READY → AWAITING_APPROVAL → SUBMITTED → INTERVIEW / OFFER / REJECTED / CLOSED (FAILED on errors). Every change is a row in `status_transitions`. Submitted jobs are never re-evaluated by later scans.
 
-`applications.status`: DRAFT_READY → AWAITING_APPROVAL → APPROVED → SUBMITTED / SENT → REPLY_RECEIVED → CLOSED, plus MANUAL_ACTION_REQUIRED, FAILED, DISMISSED. `(job_id, channel)` is unique, and a job can be recorded as submitted only once.
+`applications.status`: DRAFT_READY → AWAITING_APPROVAL → APPROVED → SUBMITTED / SENT → REPLY_RECEIVED → CLOSED, plus MANUAL_ACTION_REQUIRED, FAILED, DISMISSED. Emails move APPROVED → SENDING → SENT (or back to APPROVED/DISMISSED, or SEND_UNCERTAIN) only through `job_hunter/email_dispatch.py`; the generic transition table cannot enter or leave SENDING / SEND_UNCERTAIN. `(job_id, channel)` is unique, and a job can be recorded as submitted only once.
+
+## Data model additions (migration `20261204_04`, additive, reversible)
+
+`employer_identity_links` (independently verified employer domains and ATS boards: basis, evidence URL, verifier, revocation) and `email_dispatches` (one row per send attempt: reservation token, content hash, draft, lease, state `reserved`/`dispatching`/`dispatched`/`failed`/`uncertain`/`cancelled`/`aborted`/`expired`, provider IDs, errors; at most one active row per email by partial unique index). The orchestrator attaches the verified identity to each job as `job["employer_identity"]`; source metadata cannot set it (protected keys are stripped on ingest and listed in `ignored_source_metadata_keys`).
 
 The legacy `jobs.status` field (`application_ready`, `needs_review`, `rejected`, `not_relevant`, …) is kept for the n8n summary and older exports.
 

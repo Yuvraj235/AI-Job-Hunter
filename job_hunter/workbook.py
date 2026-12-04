@@ -212,7 +212,7 @@ def export_workbook(session: Session, path: Path | str) -> Path:
         "Status",
         "Application URL",
         "Source URL",
-        "Company URL",
+        "Company URL (source claim, unverified)",
         "Rejection Reason",
         "Pipeline Status",
         "Eligibility Confidence",

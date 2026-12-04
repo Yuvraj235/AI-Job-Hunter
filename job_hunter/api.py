@@ -20,7 +20,35 @@ from sqlalchemy.orm import Session
 
 from job_hunter.config import get_settings
 from job_hunter.database import get_session, init_db
-from job_hunter.gmail import GMAIL_COMPOSE_SCOPE, GmailDraftClient, GmailIntegrationError
+from job_hunter.email_dispatch import (
+    EMAIL_CHANNELS,
+    PRE_DISPATCH_STATUSES,
+    DispatchRefused,
+    complete_dispatch,
+    fail_dispatch,
+    locked_application,
+    reconcile_uncertain_dispatch,
+    recover_stale_dispatches,
+    release_reservation,
+    reserve_email_dispatch,
+    resolve_uncertain_dispatch,
+    run_locked,
+    withdraw_application,
+)
+from job_hunter.employer_identity import (
+    IdentityError,
+    confirm_employer_board,
+    confirm_employer_domain,
+    identity_snapshot,
+    revoke_employer_link,
+)
+from job_hunter.gmail import (
+    GMAIL_COMPOSE_SCOPE,
+    GmailDraftClient,
+    GmailIntegrationError,
+    GmailSendOutcomeUnknown,
+    GmailSendRefused,
+)
 from job_hunter.models import (
     AgentTask,
     Application,
@@ -42,10 +70,8 @@ from job_hunter.models import (
 from job_hunter.orchestrator import PersistentOrchestrator, _job_payload, reevaluate_jobs, run_scan
 from job_hunter.permissions import (
     OutboundAction,
-    PermissionDenied,
     PermissionGuard,
     content_sha256,
-    revoke_approvals,
 )
 from job_hunter.resume_import import import_resume
 from job_hunter.schemas import (
@@ -843,21 +869,35 @@ def create_application_gmail_draft(application_id: int, session: SessionDep):
         )
     except GmailIntegrationError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    result["gmail_draft_id"] = draft_id
-    result["gmail_draft_created_at"] = datetime.now(UTC).isoformat()
-    result["gmail_draft_attachment"] = resume_path.name
-    application.result = result
-    application.gmail_draft_id = draft_id
-    application.recipient = recipient
-    session.add(
-        AuditEvent(
-            event_type="gmail_draft_created",
-            entity_type="application",
-            entity_id=str(application.id),
-            details={"gmail_draft_id": draft_id, "sent": False},
+    allowed_statuses = {"draft_only", "DRAFT_READY", "AWAITING_APPROVAL", "APPROVED"}
+
+    def record_draft():
+        # Re-read under the write lock: never overwrite a withdrawal, a reservation or a send
+        # that happened while Gmail was creating the draft (no lost update of status/result).
+        current = locked_application(session, application_id)
+        current_result = dict(current.result or {})
+        if current.status not in allowed_statuses or current_result.get("withdrawn_by_system"):
+            session.add(AuditEvent(event_type="gmail_draft_orphaned", entity_type="application",
+                                   entity_id=str(application_id),
+                                   details={"gmail_draft_id": draft_id, "status": current.status, "sent": False}))
+            return False
+        current.result = {
+            **current_result,
+            "gmail_draft_id": draft_id,
+            "gmail_draft_created_at": datetime.now(UTC).isoformat(),
+            "gmail_draft_attachment": resume_path.name,
+        }
+        current.gmail_draft_id = draft_id
+        current.recipient = recipient
+        session.add(AuditEvent(event_type="gmail_draft_created", entity_type="application",
+                               entity_id=str(application_id), details={"gmail_draft_id": draft_id, "sent": False}))
+        return True
+
+    if not run_locked(session, record_draft):
+        raise HTTPException(
+            status_code=409,
+            detail="The packet changed state while the Gmail draft was created; the unsent draft was not attached.",
         )
-    )
-    session.commit()
     return {"id": application.id, "gmail_draft_id": draft_id, "created": True, "sent": False}
 
 
@@ -876,35 +916,41 @@ def review_application(
             status_code=409,
             detail="Only a prepared application packet or local draft can be reviewed here.",
         )
-
-    reviewed_at = datetime.now(UTC).isoformat()
-    result = dict(application.result or {})
-    result["human_review"] = {
+    review = {
         "decision": request.decision,
-        "reviewed_at": reviewed_at,
+        "reviewed_at": datetime.now(UTC).isoformat(),
         "scope": "local review only; no message or application was transmitted",
         "content_sha256": _application_content_hash(application, session),
     }
-    application.result = result
     if request.decision == "dismissed":
-        transition_application(
-            session, application, ApplicationStatus.DISMISSED, reason="Dismissed in local review.", actor="local_user"
+        # Serialized with send reservation: a dismissal either wins (nothing can be sent) or is
+        # refused because a dispatch already started.
+        outcome = withdraw_application(
+            session, application_id, reason="Dismissed in local review.", actor="local_user",
+            only_if_status=reviewable_statuses, result_update={"human_review": review},
         )
-        application.authorized_at = None
-        revoke_approvals(
-            session, entity_type="application", entity_id=application.id,
-            reason="Dismissed in local review.", actor="local_user",
-        )
-    session.add(
-        AuditEvent(
-            event_type="application_packet_reviewed",
-            entity_type="application",
-            entity_id=str(application.id),
-            details={"decision": request.decision, "scope": "local_review_only"},
-        )
-    )
-    session.commit()
-    return {"id": application.id, "human_review": result["human_review"]}
+        if outcome.get("refused"):
+            raise HTTPException(status_code=409, detail=outcome["detail"])
+        session.add(AuditEvent(event_type="application_packet_reviewed", entity_type="application",
+                               entity_id=str(application_id),
+                               details={"decision": request.decision, "scope": "local_review_only"}))
+        session.commit()
+        return {"id": application_id, "human_review": review, "withdrawal": outcome}
+
+    def work():
+        current = locked_application(session, application_id)
+        if current.status not in reviewable_statuses:
+            return HTTPException(status_code=409, detail="Only a prepared application packet or local draft can be reviewed here.")
+        current.result = {**(current.result or {}), "human_review": review}
+        session.add(AuditEvent(event_type="application_packet_reviewed", entity_type="application",
+                               entity_id=str(application_id),
+                               details={"decision": request.decision, "scope": "local_review_only"}))
+        return None
+
+    error = run_locked(session, work)
+    if error is not None:
+        raise error
+    return {"id": application_id, "human_review": review}
 
 
 @app.get("/api/v1/contacts")
@@ -1193,50 +1239,73 @@ def download_tailored_cv(
 
 @app.post("/api/v1/applications/{application_id}/approve")
 def approve_application(application_id: int, request: ApprovalRequest, session: SessionDep):
-    """Record a human decision for one exact packet and one action. Nothing is transmitted."""
-    application = _application_or_404(session, application_id)
-    result = dict(application.result or {})
-    if application.status == "DISMISSED" or result.get("withdrawn_by_system"):
-        raise HTTPException(
-            status_code=409,
-            detail="This packet was withdrawn or dismissed; its approvals are revoked. Wait for a re-prepared packet.",
+    """Record a human decision for one exact packet and one action. Nothing is transmitted.
+
+    Runs in one write-locked transaction, so it cannot interleave with a withdrawal or a send
+    reservation (an approval can never revive a packet withdrawn a moment earlier).
+    """
+    _application_or_404(session, application_id)
+    in_flight_or_sent = {"SENDING", "SEND_UNCERTAIN", "SENT", "REPLY_RECEIVED"}
+
+    def work():
+        application = locked_application(session, application_id)
+        result = dict(application.result or {})
+        if request.decision != "approved" and application.status in in_flight_or_sent:
+            return "withdraw"  # decided under the lock, so a racing reservation is never missed
+        if application.status == "DISMISSED" or result.get("withdrawn_by_system"):
+            return HTTPException(
+                status_code=409,
+                detail="This packet was withdrawn or dismissed; its approvals are revoked. Wait for a re-prepared packet.",
+            )
+        if application.status in {"SENDING", "SEND_UNCERTAIN"}:
+            return HTTPException(status_code=409, detail=f"The email is {application.status}; it cannot be re-approved now.")
+        gates = dict((application.job.metadata_json or {}).get("application_gates") or {}) if application.job else {}
+        if request.decision == "approved" and gates.get("decision") == "reject":
+            return HTTPException(status_code=409, detail="The job now fails a hard application gate; it cannot be approved.")
+        content_hash = _application_content_hash(application, session)
+        try:
+            if request.decision == "approved":
+                transition_application(session, application, ApplicationStatus.APPROVED,
+                                       reason=f"Approved for {request.action}.", actor="local_user")
+                application.authorized_at = datetime.now(UTC)
+                if application.tailored_cv_id:
+                    tailored = session.get(TailoredCV, application.tailored_cv_id)
+                    if tailored:
+                        tailored.review_status = "approved"
+            else:
+                transition_application(session, application, ApplicationStatus.AWAITING_APPROVAL,
+                                       reason="Approval revoked.", actor="local_user")
+                application.authorized_at = None
+        except InvalidTransition as exc:
+            session.rollback()
+            return HTTPException(status_code=409, detail=str(exc))
+        session.add(
+            Approval(
+                entity_type="application",
+                entity_id=str(application.id),
+                action=request.action,
+                decision=request.decision,
+                content_sha256=content_hash,
+                note=request.note,
+                expires_at=datetime.now(UTC) + timedelta(days=14),
+            )
         )
-    gates = dict((application.job.metadata_json or {}).get("application_gates") or {}) if application.job else {}
-    if request.decision == "approved" and gates.get("decision") == "reject":
-        raise HTTPException(status_code=409, detail="The job now fails a hard application gate; it cannot be approved.")
-    content_hash = _application_content_hash(application, session)
-    session.add(
-        Approval(
-            entity_type="application",
-            entity_id=str(application.id),
-            action=request.action,
-            decision=request.decision,
-            content_sha256=content_hash,
-            note=request.note,
-            expires_at=datetime.now(UTC) + timedelta(days=14),
-        )
-    )
-    try:
-        if request.decision == "approved":
-            transition_application(session, application, ApplicationStatus.APPROVED,
-                                   reason=f"Approved for {request.action}.", actor="local_user")
-            application.authorized_at = datetime.now(UTC)
-            if application.tailored_cv_id:
-                tailored = session.get(TailoredCV, application.tailored_cv_id)
-                if tailored:
-                    tailored.review_status = "approved"
-        else:
-            transition_application(session, application, ApplicationStatus.AWAITING_APPROVAL,
-                                   reason="Approval revoked.", actor="local_user")
-            application.authorized_at = None
-    except InvalidTransition as exc:
-        session.rollback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    session.add(AuditEvent(event_type="approval_recorded", entity_type="application", entity_id=str(application.id),
-                           details={"action": request.action, "decision": request.decision, "transmitted": False}))
-    session.commit()
+        session.add(AuditEvent(event_type="approval_recorded", entity_type="application", entity_id=str(application.id),
+                               details={"action": request.action, "decision": request.decision, "transmitted": False}))
+        return content_hash
+
+    outcome = run_locked(session, work)
+    if isinstance(outcome, HTTPException):
+        raise outcome
+    if outcome == "withdraw":
+        # Revoking an email that is reserved, in flight or sent is a withdrawal (itself serialized):
+        # a reservation not yet handed to Gmail is cancelled; anything later is reported truthfully.
+        withdrawal = withdraw_application(session, application_id, reason="Approval revoked by the local user.",
+                                          actor="local_user")
+        return {"id": application_id, "status": withdrawal["state"], "withdrawal": withdrawal}
+    application = session.get(Application, application_id)
     decision = PermissionGuard(get_settings(), session).check(
-        request.action, entity_type="application", entity_id=application.id, content_hash=content_hash
+        request.action, entity_type="application", entity_id=application.id, content_hash=outcome
     )
     return {"id": application.id, "status": application.status, "permission_now": decision.as_dict()}
 
@@ -1246,6 +1315,8 @@ def record_form_result(application_id: int, session: SessionDep, result: dict = 
     """Store the Playwright assistant's outcome. SUBMITTED is recorded only on a confirmed
     submission that the central guard allowed."""
     application = _application_or_404(session, application_id)
+    if application.channel in EMAIL_CHANNELS:
+        raise HTTPException(status_code=409, detail="Email packets are sent only through the dispatch state machine.")
     status = str(result.get("status") or "")
     summary = {k: result.get(k) for k in (
         "status", "url", "final_url", "screenshot_path", "post_submit_screenshot_path", "unresolved_required",
@@ -1291,63 +1362,127 @@ def record_form_result(application_id: int, session: SessionDep, result: dict = 
 
 @app.post("/api/v1/applications/{application_id}/send-email")
 def send_application_email(application_id: int, session: SessionDep):
-    """Send an approved Gmail draft. Blocked unless every central permission passes."""
+    """Send an approved Gmail draft through the serialized dispatch state machine.
+
+    1. Recover dispatches left behind by a stopped process.
+    2. Reserve: ``APPROVED`` → ``SENDING`` under a write lock, re-checking every permission
+       against the database (a concurrent withdrawal makes this fail; nothing is sent).
+    3. Verify the remote Gmail draft is still the reviewed packet (else the reservation is released).
+    4. The Gmail client moves the reservation to ``dispatching`` under the lock, re-checking
+       again, immediately before the request (a withdrawal that won cancels it here).
+    5. Record ``SENT`` only when Gmail confirms the SENT label; a refusal returns the packet to
+       ``APPROVED``; an unknown outcome becomes ``SEND_UNCERTAIN`` and is never retried blindly.
+    """
     application = _application_or_404(session, application_id)
     if application.channel not in {"local_email_draft", "speculative_email"}:
         raise HTTPException(status_code=409, detail="Only outreach email packets can be sent.")
+    recover_stale_dispatches(session)
+    session.refresh(application)
     draft_id = application.gmail_draft_id or (application.result or {}).get("gmail_draft_id", "")
     if not draft_id:
         raise HTTPException(status_code=409, detail="Create and review the Gmail draft first.")
     if application.sent_at:
         return {"id": application.id, "sent": True, "already_sent": True}
-    if application.status != "APPROVED" or (application.result or {}).get("withdrawn_by_system"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"The packet is {application.status}; only a currently approved, non-withdrawn email can be sent.",
-        )
-    guard = PermissionGuard(get_settings(), session)
+    settings = get_settings()
     try:
-        decision = guard.require(
-            OutboundAction.EMAIL_SEND,
-            entity_type="application",
-            entity_id=application.id,
-            content_hash=_application_content_hash(application, session),
+        authorization = reserve_email_dispatch(
+            session, application.id, content_hash_fn=_application_content_hash, settings=settings, actor="local_user"
         )
-    except PermissionDenied as exc:
-        raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
+    except DispatchRefused as exc:
+        if exc.code == "already_sent":
+            return {"id": application.id, "sent": True, "already_sent": True}
+        if exc.code == "denied":
+            raise HTTPException(status_code=403, detail={"blocked": exc.reasons}) from exc
+        detail = (
+            f"The packet is {application.status}; only a currently approved, non-withdrawn email can be sent."
+            if exc.code == "not_approved"
+            else "; ".join(exc.reasons)
+        )
+        raise HTTPException(status_code=409, detail=detail) from exc
+    client = GmailDraftClient(settings)
     try:
-        client = GmailDraftClient(get_settings())
-        remote_draft = client.get_draft_message(draft_id)
-        if not _gmail_draft_matches_application(
-            remote_draft, application, session, get_settings().private_data_dir.resolve()
-        ):
+        remote_draft = client.get_draft_message(authorization.draft_id)
+        current = session.get(Application, application.id)
+        if not _gmail_draft_matches_application(remote_draft, current, session, settings.private_data_dir.resolve()):
+            release_reservation(authorization, "The Gmail draft changed after review.")
             raise HTTPException(
                 status_code=409,
                 detail="The Gmail draft changed after review; update the local packet and approval before sending.",
             )
-        decision = guard.require(
-            OutboundAction.EMAIL_SEND,
-            entity_type="application",
-            entity_id=application.id,
-            content_hash=_application_content_hash(application, session),
-        )
-        sent = client.send_draft(draft_id, permission=decision)
+        authorization.draft_message_id = str(remote_draft.get("message_id") or "")
+        sent = client.send_draft(authorization.draft_id, authorization=authorization)
     except HTTPException:
         raise
-    except PermissionDenied as exc:
-        raise HTTPException(status_code=403, detail={"blocked": exc.decision.reasons}) from exc
+    except DispatchRefused as exc:
+        # begin() refused (withdrawn, cancelled, revoked, expired, content changed): never sent.
+        raise HTTPException(status_code=409 if exc.code == "not_reserved" else 403,
+                            detail={"blocked": exc.reasons, "sent": False}) from exc
+    except GmailSendRefused as exc:
+        fail_dispatch(authorization, str(exc), definitive=True)
+        raise HTTPException(status_code=502, detail={"error": str(exc), "sent": False}) from exc
+    except GmailSendOutcomeUnknown as exc:
+        fail_dispatch(authorization, str(exc), definitive=False)
+        raise HTTPException(
+            status_code=502,
+            detail={"error": str(exc), "sent": "unknown",
+                    "next": "Not retried automatically. Reconcile with Gmail or check the Sent folder."},
+        ) from exc
     except GmailIntegrationError as exc:
-        application.result = {**(application.result or {}), "last_send_error": str(exc)}
-        session.commit()
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    application.gmail_message_id = sent["message_id"]
-    application.gmail_thread_id = sent["thread_id"]
-    application.sent_at = datetime.now(UTC)
-    transition_application(session, application, ApplicationStatus.SENT, reason="Gmail confirmed SENT.", actor="gmail")
-    session.add(AuditEvent(event_type="email_sent", entity_type="application", entity_id=str(application.id),
-                           details={"gmail_message_id": sent["message_id"], "confirmed_by": "gmail_api"}))
-    session.commit()
+        if authorization.begun:
+            fail_dispatch(authorization, str(exc), definitive=False)
+            raise HTTPException(status_code=502, detail={"error": str(exc), "sent": "unknown"}) from exc
+        release_reservation(authorization, str(exc))
+        raise HTTPException(status_code=502, detail={"error": str(exc), "sent": False}) from exc
+    except BaseException as exc:
+        if authorization.begun:
+            fail_dispatch(authorization, f"{type(exc).__name__} during dispatch", definitive=False)
+        else:
+            release_reservation(authorization, f"{type(exc).__name__} before dispatch")
+        raise
+    try:
+        complete_dispatch(authorization, message_id=sent["message_id"], thread_id=sent["thread_id"])
+    except DispatchRefused as exc:
+        raise HTTPException(status_code=409, detail={"error": exc.reasons, "sent": "unknown"}) from exc
     return {"id": application.id, "sent": True, "gmail_message_id": sent["message_id"]}
+
+
+@app.post("/api/v1/applications/{application_id}/withdraw")
+def withdraw_application_packet(application_id: int, session: SessionDep, payload: dict = Body(default={})):  # noqa: B008
+    """Withdraw a packet or email. Reports truthfully whether anything could still be prevented:
+    an email already handed to Gmail cannot be recalled."""
+    _application_or_404(session, application_id)
+    reason = str((payload or {}).get("reason") or "Withdrawn by the local user.")[:500]
+    return {"id": application_id, **withdraw_application(session, application_id, reason=reason, actor="local_user")}
+
+
+@app.post("/api/v1/applications/{application_id}/reconcile-send")
+def reconcile_application_send(application_id: int, session: SessionDep):
+    """Resolve SEND_UNCERTAIN from Gmail (read-only lookups); never re-sends anything."""
+    _application_or_404(session, application_id)
+    recover_stale_dispatches(session)
+    try:
+        return {"id": application_id, **reconcile_uncertain_dispatch(session, application_id, GmailDraftClient(get_settings()))}
+    except GmailIntegrationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/applications/{application_id}/resolve-send")
+def resolve_application_send(application_id: int, session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Your explicit resolution of SEND_UNCERTAIN after checking Gmail's Sent folder. "not_sent"
+    revokes the approval, so a fresh approval is needed before any retry."""
+    _application_or_404(session, application_id)
+    outcome = str(payload.get("outcome") or "")
+    if outcome not in {"sent", "not_sent"}:
+        raise HTTPException(status_code=422, detail="outcome must be 'sent' or 'not_sent'.")
+    return {"id": application_id, **resolve_uncertain_dispatch(
+        session, application_id, outcome=outcome, note=str(payload.get("note") or "")[:500], actor="local_user"
+    )}
+
+
+@app.post("/api/v1/email-dispatches/recover")
+def recover_email_dispatches(session: SessionDep):
+    """Release reservations that never reached Gmail; mark interrupted dispatches uncertain."""
+    return recover_stale_dispatches(session)
 
 
 @app.post("/api/v1/gmail/sync-replies")
@@ -1394,7 +1529,13 @@ def update_job_outcome(job_id: int, request: PipelineStatusUpdate, session: Sess
     changed = transition_job(session, job, request.status, reason=request.note or "Updated by the user.",
                              actor="local_user")
     if request.status in {"REJECTED", "CLOSED"}:
+        for application_id in [a.id for a in job.applications if a.channel in EMAIL_CHANNELS]:
+            withdraw_application(session, application_id, reason=f"Job marked {request.status}.", actor="local_user",
+                                 only_if_status=PRE_DISPATCH_STATUSES | {"SENDING", "SEND_UNCERTAIN"})
+        session.refresh(job)
         for application in job.applications:
+            if application.channel in EMAIL_CHANNELS:
+                continue
             if application.status not in {"CLOSED", "DISMISSED"}:
                 try:
                     transition_application(session, application, ApplicationStatus.CLOSED,
@@ -1564,27 +1705,28 @@ async def set_official_application_url(job_id: int, session: SessionDep, payload
         **(job.metadata_json or {}),
         "official_url_source": {"set_by": "local_user", "previous": previous, "at": datetime.now(UTC).isoformat()},
     }
-    if payload.get("confirmed_open") is True:
-        # The user checked the employer's own page and states it is open. This counts as an
-        # explicit OPEN verification for VACANCY_VERIFICATION_MAX_AGE_HOURS, then ages out.
-        # It also records the user's confirmation that this page (or ATS board) is the employer's.
+    identity_recorded = ""
+    if payload.get("confirmed_employer_identity") is True:
+        # Your explicit statement that this page or ATS board belongs to this employer. This is
+        # the only way this endpoint changes employer identity; "confirmed_open" alone does not.
         from job_hunter.sources.ats import detect_ats_details
 
-        confirmed_at = datetime.now(UTC).isoformat(timespec="seconds")
-        metadata = dict(job.metadata_json or {})
-        board = detect_ats_details(url)
-        if board:
-            metadata["verified_ats_boards"] = [
-                *[item for item in metadata.get("verified_ats_boards") or [] if isinstance(item, dict)],
-                {"provider": board["provider"], "slug": board["slug"], "basis": "user_confirmed",
-                 "confirmed_by": "local_user", "evidence_url": url[:1000], "at": confirmed_at},
-            ][-10:]
-        else:
-            metadata["user_confirmed_employer_pages"] = [
-                *[item for item in metadata.get("user_confirmed_employer_pages") or [] if isinstance(item, dict)],
-                {"url": url[:1000], "confirmed_by": "local_user", "at": confirmed_at},
-            ][-10:]
-        job.metadata_json = metadata
+        try:
+            if detect_ats_details(url):
+                row = confirm_employer_board(session, job.company, url, actor="local_user",
+                                             note=f"Confirmed with the application URL of job {job_id}.")
+            else:
+                row = confirm_employer_domain(session, job.company, url, actor="local_user",
+                                              note=f"Confirmed with the application URL of job {job_id}.")
+        except IdentityError as exc:
+            session.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        identity_recorded = f"{row.kind}:{row.value}" if row is not None else ""
+    if payload.get("confirmed_open") is True:
+        # The user checked the page and states it is open. This counts as an explicit OPEN
+        # verification for VACANCY_VERIFICATION_MAX_AGE_HOURS, then ages out. It does NOT make
+        # the page the employer's: vacancy verification still requires the page to be on the
+        # independently verified employer identity (confirmed_employer_identity or registry).
         job.official_vacancy_url = url[:1000]
         job.official_vacancy_status = "open"
         job.official_verified_at = datetime.now(UTC).replace(tzinfo=None)
@@ -1593,17 +1735,62 @@ async def set_official_application_url(job_id: int, session: SessionDep, payload
             "official_vacancy_check": {
                 "status": "open",
                 "checked_url": url[:1000],
-                "evidence": "Confirmed open on the employer's page by the local user.",
+                "evidence": "Confirmed open by the local user.",
                 "verified_by": "local_user",
                 "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
             },
         }
     session.add(AuditEvent(event_type="official_url_recorded", entity_type="job", entity_id=str(job_id),
-                           details={"host": host}))
+                           details={"host": host, "identity_recorded": identity_recorded}))
     session.commit()
     await PersistentOrchestrator(session).process_job(job, uuid4())
     return {"id": job.id, "application_url": job.application_url, "pipeline_status": job.pipeline_status,
-            "status": job.status, "reason": job.rejection_reason}
+            "status": job.status, "reason": job.rejection_reason, "identity_recorded": identity_recorded,
+            "employer_identity": identity_snapshot(session, job.company)}
+
+
+@app.get("/api/v1/employers/identity")
+def get_employer_identity(company: str, session: SessionDep):
+    """The independently verified identity (domains and ATS boards) recorded for ``company``."""
+    return identity_snapshot(session, company)
+
+
+@app.post("/api/v1/employers/identity/confirm")
+def confirm_employer_identity(session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Your explicit confirmation that a domain or ATS board belongs to ``company``.
+
+    Only call this after checking the employer yourself (for example from the employer's own
+    site or a source you trust). A job listing's company URL is a claim, not a confirmation.
+    """
+    from job_hunter.sources.ats import detect_ats_details
+
+    company = str(payload.get("company") or "").strip()
+    url = str(payload.get("url") or payload.get("domain") or "").strip()
+    if payload.get("confirmed") is not True:
+        raise HTTPException(status_code=422, detail="Set confirmed=true to record your explicit confirmation.")
+    try:
+        if detect_ats_details(url):
+            row = confirm_employer_board(session, company, url, actor="local_user", note=str(payload.get("note") or ""))
+        else:
+            row = confirm_employer_domain(session, company, url, actor="local_user", note=str(payload.get("note") or ""))
+    except IdentityError as exc:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    session.commit()
+    return {"recorded": f"{row.kind}:{row.value}" if row is not None else "", **identity_snapshot(session, company)}
+
+
+@app.post("/api/v1/employers/identity/revoke")
+def revoke_employer_identity(session: SessionDep, payload: dict = Body(...)):  # noqa: B008
+    """Revoke a verified domain or board; boards derived from a revoked domain are revoked too."""
+    company = str(payload.get("company") or "").strip()
+    kind = str(payload.get("kind") or "")
+    if kind not in {"domain", "ats_board"}:
+        raise HTTPException(status_code=422, detail="kind must be 'domain' or 'ats_board'.")
+    revoked = revoke_employer_link(session, company, kind, str(payload.get("value") or ""), actor="local_user",
+                                   reason=str(payload.get("reason") or ""))
+    session.commit()
+    return {"revoked": revoked, **identity_snapshot(session, company)}
 
 
 @app.post("/api/v1/jobs/{job_id}/recheck")
