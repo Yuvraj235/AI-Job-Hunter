@@ -796,6 +796,36 @@ def gmail_connect(session: SessionDep, ticket: str | None = None):
     return response
 
 
+def _consume_oauth_state(session: Session, supplied_sha256: str) -> str:
+    """Consume the pending Gmail OAuth state only when it matches and has not expired.
+
+    One write-locked transaction: of two concurrent callbacks with the same valid state, exactly
+    one consumes it. Returns ``consumed``, ``none`` (nothing pending), ``mismatch`` or
+    ``expired``. Every result except ``consumed`` leaves the pending state untouched.
+    """
+
+    def work() -> str:
+        record = session.get(AppSetting, "gmail_oauth_state", with_for_update=True, populate_existing=True)
+        saved = dict(record.value or {}) if record is not None else {}
+        expected = str(saved.get("sha256") or "")
+        if not expected:
+            return "none"
+        if not hmac.compare_digest(expected.encode("utf-8"), supplied_sha256.encode("utf-8")):
+            return "mismatch"
+        try:
+            expires_at = datetime.fromisoformat(str(saved.get("expires_at") or ""))
+        except ValueError:
+            return "expired"
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at <= datetime.now(UTC):
+            return "expired"
+        session.delete(record)
+        return "consumed"
+
+    return run_locked(session, work)
+
+
 @app.get("/api/v1/gmail/callback")
 def gmail_callback(
     request: Request,
@@ -804,21 +834,20 @@ def gmail_callback(
     state: str | None = None,
     error: str | None = None,
 ):
+    """Google's redirect back after consent.
+
+    Everything is validated *before* anything is consumed: the ``state`` parameter, the browser
+    cookie set by ``/gmail/connect``, the pending connection and its expiry. Only a callback
+    that matches all of them consumes that pending state, atomically and exactly once. A wrong,
+    missing, expired, replayed or cross-site callback changes nothing, so it cannot cancel the
+    owner's legitimate pending connection.
+    """
     dashboard = get_settings().dashboard_url.rstrip("/")
-    state_record = session.get(AppSetting, "gmail_oauth_state")
-    saved = state_record.value if state_record else {}
-    if state_record:
-        session.delete(state_record)
-        session.commit()
-    state_matches = bool(
-        state
-        and saved.get("sha256")
-        and request.cookies.get("gmail_oauth_state")
-        and hmac.compare_digest(request.cookies["gmail_oauth_state"], saved["sha256"])
-        and hmac.compare_digest(hashlib.sha256(state.encode("utf-8")).hexdigest(), saved["sha256"])
-        and saved.get("expires_at", "") > datetime.now(UTC).isoformat()
-    )
-    if not state_matches:
+    supplied = hashlib.sha256(state.encode("utf-8")).hexdigest() if state else ""
+    cookie = request.cookies.get("gmail_oauth_state") or ""
+    if not supplied or not cookie or not hmac.compare_digest(cookie.encode("utf-8"), supplied.encode("utf-8")):
+        raise HTTPException(status_code=400, detail="OAuth state is invalid or expired.")
+    if _consume_oauth_state(session, supplied) != "consumed":
         raise HTTPException(status_code=400, detail="OAuth state is invalid or expired.")
     if error:
         response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': 'not_connected'})}")
@@ -1428,10 +1457,12 @@ def send_application_email(application_id: int, session: SessionDep):
        edited; the draft itself is never sent).
     4. Begin: render and fix the exact message bytes (recipient, subject, body, attachment,
        headers) from the approved content.
-    5. Hand-off: in ONE write-locked transaction, re-check everything, then send exactly those
-       bytes with ``messages.send`` and record the outcome. A withdrawal or emergency stop that
-       committed earlier prevents the request; one that arrives during it waits and is told the
-       truth. Nothing is retried after the request may have reached Gmail.
+    5. Hand-off: in one write-locked transaction, re-check everything and durably commit the
+       hand-off record; then send exactly those bytes with ``messages.send``; then record the
+       outcome. A withdrawal or emergency stop that committed before the hand-off record prevents
+       the request; one that comes later is told the message may already be with Gmail. Nothing
+       is retried after the request may have reached Gmail, and an interrupted dispatch becomes
+       SEND_UNCERTAIN, never APPROVED.
     """
     application = _application_or_404(session, application_id)
     if application.channel not in {"local_email_draft", "speculative_email"}:
@@ -1488,10 +1519,14 @@ def send_application_email(application_id: int, session: SessionDep):
             lambda raw, ticket: client.send_raw_message(raw, ticket=ticket, access_token=access_token),
         )
     except DispatchRefused as exc:
+        if exc.code == "uncertain":
+            raise HTTPException(status_code=409, detail={"blocked": exc.reasons, "sent": "unknown"}) from exc
         raise HTTPException(status_code=409 if exc.code == "not_dispatching" else 403,
                             detail={"blocked": exc.reasons, "sent": False}) from exc
     if outcome["outcome"] == "refused":
-        raise HTTPException(status_code=502, detail={"error": outcome["error"], "sent": False})
+        raise HTTPException(status_code=502, detail={
+            "error": outcome["error"], "sent": False,
+            "next": "Gmail refused it, so it was not sent. Approve it again before retrying."})
     if outcome["outcome"] == "uncertain":
         raise HTTPException(
             status_code=502,
@@ -1556,7 +1591,7 @@ def resolve_application_send(application_id: int, session: SessionDep, payload: 
 
 @app.post("/api/v1/email-dispatches/recover")
 def recover_email_dispatches(session: SessionDep):
-    """Release reservations that never reached Gmail; mark interrupted dispatches uncertain."""
+    """Release reservations that never began; mark every other interrupted dispatch uncertain."""
     return recover_stale_dispatches(session)
 
 

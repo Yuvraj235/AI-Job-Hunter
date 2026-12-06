@@ -213,7 +213,7 @@ def _override_item(**overrides):
 @pytest.mark.parametrize(
     ("url", "problem"),
     [
-        ("https://jobs-mirror.example.net/example-ai/junior-ai-engineer", "not controlled by the employer"),
+        ("https://jobs-mirror.unrelated-board.net/example-ai/junior-ai-engineer", "not controlled by the employer"),
         (UNRELATED_BOARD, "unverified_ats"),
         ("https://remotive.com/remote-jobs/ai/junior-ai-engineer-1", "aggregator"),
         ("https://example-ai.github.io/careers/junior-ai-engineer", "not controlled by the employer"),
@@ -262,7 +262,7 @@ def test_employer_controlled_role_posting_still_resolves_the_conflict(url):
 
 def test_unrelated_site_positive_evidence_never_makes_a_silent_role_eligible():
     silent = _excluded_job(description="Remote role building AI agents.")
-    careers_item = {"url": "https://jobs-mirror.example.net/careers", "claim": "Open to candidates in India.",
+    careers_item = {"url": "https://jobs-mirror.unrelated-board.net/careers", "claim": "Open to candidates in India.",
                     "source": "employer_careers_page", "page_type": "careers"}
     assert classify_india_eligibility(silent, [careers_item])["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
     own = {**careers_item, "url": "https://example.ai/careers"}
@@ -271,7 +271,7 @@ def test_unrelated_site_positive_evidence_never_makes_a_silent_role_eligible():
 
 def test_unrelated_negative_evidence_blocks_without_being_called_the_employers():
     job = _excluded_job(description="Fully remote role. Work from anywhere in the world.")
-    item = {"url": "https://jobs-mirror.example.net/careers", "claim": "We are unable to hire in India.",
+    item = {"url": "https://jobs-mirror.unrelated-board.net/careers", "claim": "We are unable to hire in India.",
             "source": "employer_careers_page", "page_type": "careers"}
     result = classify_india_eligibility(job, [item])
     assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
@@ -346,7 +346,7 @@ def test_board_with_other_slug_needs_independently_verified_identity(metadata):
     [
         # A forged basis: the "website" link was found on an unrelated domain.
         {"verified_ats_boards": [{"provider": "greenhouse", "slug": "exa-careers", "basis": "employer_website_link",
-                                  "evidence_url": "https://jobs-mirror.example.net/careers"}]},
+                                  "evidence_url": "https://jobs-mirror.unrelated-board.net/careers"}]},
         # The board's API names a different employer, or a prefix-only match.
         {"official_posting_lookup": {"provider": "greenhouse", "slug": "exa-careers", "board_name": "Example AIR Labs"}},
         {"official_posting_lookup": {"provider": "greenhouse", "slug": "exa-careers", "board_name": ""}},

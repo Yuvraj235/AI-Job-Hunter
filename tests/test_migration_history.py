@@ -1,4 +1,4 @@
-"""P1: migrations 04/05 keep security and audit history through rollback and re-upgrade.
+"""P1: migrations 04/05/06 keep security and audit history through rollback and re-upgrade.
 
 Every test runs Alembic against its own temporary SQLite file (never the live database):
 upgrade, insert history, downgrade, check that nothing was deleted, re-upgrade, check that
@@ -273,15 +273,166 @@ def test_full_rollback_to_phase2_and_back_preserves_all_history(alembic_db):
     with _connect(db) as con:
         _insert(con, "api_tokens", kind="service", name="n8n", token_sha256="4" * 64, scopes='["read"]',
                 created_at=NOW, expires_at="2099-01-01 00:00:00.000000")
+        _handoff_evidence(con)
     snapshot = {table: _rows(db, table) for table in ("employer_identity_links", "email_dispatches", "api_tokens",
-                                                       "contacts", "company_research")}
+                                                       "contacts", "company_research", "email_dispatch_events")}
     command.downgrade(config, "20261202_03")
     archived = {name for name in _tables(db) if name.startswith("archived_")}
     assert archived == {"archived_20261204_04_employer_identity_links", "archived_20261204_04_email_dispatches",
-                        "archived_20261205_05_api_credentials", "archived_20261205_05_api_tokens"}
+                        "archived_20261205_05_api_credentials", "archived_20261205_05_api_tokens",
+                        "archived_20261206_06_email_dispatch_events"}
     command.upgrade(config, "head")
     assert {table: _rows(db, table) for table in snapshot} == snapshot
     assert _revision(db) == SCHEMA_HEAD
+
+
+def _handoff_evidence(con: sqlite3.Connection) -> None:
+    dispatch_id, application_id = con.execute("SELECT id, application_id FROM email_dispatches ORDER BY id").fetchone()
+    for kind in ("handoff", "outcome"):
+        _insert(con, "email_dispatch_events", dispatch_id=dispatch_id, application_id=application_id, kind=kind,
+                rfc822_sha256="a" * 64, details='{"provider": "gmail"}', created_at=NOW)
+
+
+def _triggers(db: Path) -> set[str]:
+    with sqlite3.connect(db) as con:
+        return {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+
+
+def test_06_adds_append_only_evidence_and_rollback_archives_it(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "20261205_05")
+    _security_history(db)
+    before = {table: _rows(db, table) for table in ("email_dispatches", "applications", "employer_identity_links")}
+    command.upgrade(config, "20261206_06")
+    # Additive: no existing row or column changed.
+    assert {table: _rows(db, table) for table in before} == before
+    assert {"email_dispatch_events_no_update", "email_dispatch_events_no_delete"} <= _triggers(db)
+    with _connect(db) as con:
+        _handoff_evidence(con)
+    evidence = _rows(db, "email_dispatch_events")
+    with _connect(db) as con:
+        for statement in ("UPDATE email_dispatch_events SET kind = 'outcome'", "DELETE FROM email_dispatch_events"):
+            with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+                con.execute(statement)
+        dispatch_id = con.execute("SELECT MIN(id) FROM email_dispatches").fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):  # a second hand-off record for one dispatch
+            _insert(con, "email_dispatch_events", dispatch_id=dispatch_id, application_id=1, kind="handoff",
+                    created_at=NOW)
+        with pytest.raises(sqlite3.IntegrityError):  # unknown evidence kind
+            _insert(con, "email_dispatch_events", dispatch_id=dispatch_id, application_id=1, kind="guess",
+                    created_at=NOW)
+        with pytest.raises(sqlite3.IntegrityError):  # evidence cannot outlive or orphan its dispatch
+            con.execute("DELETE FROM email_dispatches WHERE id = ?", (dispatch_id,))
+
+    command.downgrade(config, "20261205_05")
+    assert "email_dispatch_events" not in _tables(db)
+    assert _rows(db, "archived_20261206_06_email_dispatch_events") == evidence
+    with _connect(db) as con, pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        con.execute("DELETE FROM archived_20261206_06_email_dispatch_events")  # the archive stays protected
+
+    command.upgrade(config, "20261206_06")
+    assert _rows(db, "email_dispatch_events") == evidence
+    assert "archived_20261206_06_email_dispatch_events" not in _tables(db)
+    assert {"email_dispatch_events_no_update", "email_dispatch_events_no_delete"} <= _triggers(db)
+
+
+@pytest.mark.parametrize("state", ["reserved", "dispatching", "uncertain"])
+def test_06_rollback_refuses_while_a_send_is_unresolved(alembic_db, state):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    ids = _security_history(db)
+    with _connect(db) as con:
+        other = _insert(con, "applications", job_id=ids["job"], channel="speculative_email", status="SENDING")
+        _insert(con, "email_dispatches", application_id=other, attempt=1, state=state, reservation_token="tok-2",
+                reserved_at=NOW, lease_expires_at=NOW)
+    with pytest.raises(RuntimeError, match="treat an interrupted hand-off as not sent"):
+        command.downgrade(config, "20261205_05")
+    assert _revision(db) == SCHEMA_HEAD and "email_dispatch_events" in _tables(db)
+
+
+def test_06_refuses_when_the_table_and_its_archive_both_exist(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    command.downgrade(config, "20261205_05")
+    with _connect(db) as con:
+        con.execute("CREATE TABLE email_dispatch_events (id INTEGER PRIMARY KEY)")
+    with pytest.raises(RuntimeError, match="resolve this by hand"):
+        command.upgrade(config, "head")
+    assert _revision(db) == "20261205_05"
+
+
+def test_an_interrupted_dispatch_left_by_older_code_is_uncertain_after_upgrade(alembic_db, tmp_path):
+    """08fc5e6 recovered a ``dispatching`` row without a marker as "not sent". After this
+    upgrade, the same row (no hand-off record, no marker) is never returned to approval."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy.orm import Session
+
+    import job_hunter.models  # noqa: F401 - mappers
+    from job_hunter.database import build_engine
+    from job_hunter.email_dispatch import recover_stale_dispatches
+
+    config, db = alembic_db
+    command.upgrade(config, "20261205_05")
+    ids = _security_history(db)
+    with _connect(db) as con:
+        sending = _insert(con, "applications", job_id=ids["job"], channel="speculative_email", status="SENDING")
+        _insert(con, "email_dispatches", application_id=sending, attempt=1, state="dispatching",
+                reservation_token="legacy", rfc822_sha256="b" * 64, reserved_at=NOW, lease_expires_at=NOW)
+    command.upgrade(config, "head")
+    engine = build_engine(f"sqlite:///{db}")
+    settings = Settings(_env_file=None, private_data_dir=tmp_path / "private", database_url=f"sqlite:///{db}")
+    with Session(engine) as session:
+        counts = recover_stale_dispatches(session, now=datetime.now(UTC) + timedelta(days=1), settings=settings)
+    engine.dispose()
+    assert counts == {"expired_not_sent": 0, "uncertain": 1}
+    with sqlite3.connect(db) as con:
+        assert con.execute("SELECT status FROM applications WHERE id = ?", (sending,)).fetchone()[0] == "SEND_UNCERTAIN"
+        assert con.execute("SELECT state FROM email_dispatches WHERE reservation_token = 'legacy'").fetchone()[0] == (
+            "uncertain")
+
+
+def _documented_rehearsal() -> list[str]:
+    """The alembic lines of the "Rehearse the rollback on a copy (tested)" block, as written."""
+    text = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    section = text.split("### Rehearse the rollback on a copy (tested)", 1)[1]
+    block = section.split("```bash", 1)[1].split("```", 1)[0]
+    return [line.strip() for line in block.splitlines() if ".venv/bin/alembic" in line]
+
+
+def test_the_documented_rollback_rehearsal_runs_as_written(alembic_db, tmp_path):
+    config, db = alembic_db
+    command.upgrade(config, "20261205_05")  # a backup taken before this release
+    _security_history(db)
+    lines = _documented_rehearsal()
+    assert [line.split("alembic ", 1)[1] for line in lines] == [
+        "upgrade head", "current", "downgrade 20261205_05", "current", "upgrade head"]
+    revisions = []
+    for line in lines:
+        assert line.startswith("DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic ")
+        args = line.split(".venv/bin/alembic ", 1)[1].split()
+        env = {**os.environ, "DATABASE_URL": f"sqlite:///{db}"}
+        result = subprocess.run([str(ROOT / ".venv" / "bin" / "alembic"), *args], cwd=ROOT, env=env,
+                                capture_output=True, text=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+        if args == ["upgrade", "head"] and len(revisions) == 0:
+            with _connect(db) as con:
+                _handoff_evidence(con)  # evidence written while this release ran
+            evidence = _rows(db, "email_dispatch_events")
+        if args == ["current"]:
+            revisions.append(result.stdout.split()[0] if result.stdout.split() else "")
+        if args == ["downgrade", "20261205_05"]:
+            assert _rows(db, "archived_20261206_06_email_dispatch_events") == evidence
+    assert revisions == [SCHEMA_HEAD, "20261205_05"]
+    assert _revision(db) == SCHEMA_HEAD and _rows(db, "email_dispatch_events") == evidence
+
+
+def test_the_rollback_guide_never_starts_code_without_authentication():
+    text = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+    assert "Start the code version that matches the backup's revision" not in text
+    assert "inside a one-off container with the old code" not in text
+    assert "Never start the API of code without authentication" in text
+    assert "--no-deps" in text and "Stop conditions" in text
 
 
 def test_05_refuses_a_pre_release_draft_of_04(alembic_db):

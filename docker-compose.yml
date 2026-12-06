@@ -41,7 +41,9 @@ services:
     restart: unless-stopped
     user: "${LOCAL_UID:-10001}:${LOCAL_GID:-10001}"
     entrypoint: ["/app/scripts/container-entrypoint.sh"]
-    command: ["uvicorn", "job_hunter.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    # --no-proxy-headers: the client address (per-source login throttling) is the TCP peer and
+    # cannot be chosen with X-Forwarded-For.
+    command: ["uvicorn", "job_hunter.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
     env_file:
       - .env
     environment:

@@ -4,8 +4,8 @@
   changed at any boundary is never what is sent (``messages.send``, never ``drafts.send``).
 * Withdrawal and the emergency stop are tested at every boundary: before reservation, after
   reservation, after begin, immediately before the provider request, during the request and
-  after the provider accepted. Before the hand-off they prevent the send; from the point of no
-  return they wait for the outcome and never claim to have prevented it.
+  after the provider accepted. Before the hand-off record commits they prevent the send; after
+  it they run at once (the lock is not held during the request) and never claim prevention.
 
 Everything is local: temporary file-backed SQLite (so sessions contend for the real write lock),
 a mocked Gmail transport, and events for ordering. No sleeps; ``WAIT`` only stops a hung test.
@@ -380,28 +380,30 @@ def test_withdrawal_before_the_handoff_cancels_and_reports_prevention(mail, boun
 
 
 @pytest.mark.parametrize("boundary", ["before_provider_request", "during_request", "after_provider_response"])
-def test_withdrawal_after_the_point_of_no_return_waits_and_never_claims_prevention(mail, boundary):
-    contender = Contender(lambda: _withdraw(mail))
+def test_withdrawal_after_the_point_of_no_return_never_claims_prevention(mail, boundary):
+    outcome: dict[str, Any] = {}
+    withdraw = lambda: outcome.update(_withdraw(mail))  # noqa: E731 - runs at once: no lock is held
     if boundary == "during_request":
-        mail.gmail.during_send = contender.start_and_queue
+        mail.gmail.during_send = withdraw
     else:
-        CHECKPOINTS[boundary] = contender.start_and_queue
+        CHECKPOINTS[boundary] = withdraw
     assert _send(mail)["sent"] is True
-    outcome = contender.outcome()
     assert len(mail.gmail.sent) == 1
     assert outcome["prevented"] is False and "cannot be recalled" in outcome["detail"]
+    assert "may have been sent" in outcome["detail"]
     state = _state(mail)
     assert state.status == "SENT" and state.dispatches == [(1, "dispatched")]
     assert state.approved is False  # approvals revoked so nothing further is sent
+    assert any(kind == "email_sent" and details.get("withdrawal_requested_too_late") for kind, details in state.events)
 
 
 def test_withdrawal_during_the_request_then_provider_refusal_dismisses(mail):
-    contender = Contender(lambda: _withdraw(mail))
-    mail.gmail.during_send = contender.start_and_queue
+    outcome: dict[str, Any] = {}
+    mail.gmail.during_send = lambda: outcome.update(_withdraw(mail))
     mail.gmail.respond = lambda request: httpx.Response(403)
     _send_expect(mail, 502)
-    contender.outcome()
-    # Gmail refused (nothing sent); the withdrawal then applied to an unsent packet.
+    assert outcome["prevented"] is False  # the request was already with Gmail when it was withdrawn
+    # Gmail refused (nothing sent); the withdrawn packet stays dismissed.
     state = _state(mail)
     assert state.status == "DISMISSED" and state.dispatches == [(1, "failed")]
 
@@ -426,15 +428,16 @@ def test_emergency_stop_before_the_handoff_cancels_and_reports_prevention(mail, 
 
 
 @pytest.mark.parametrize("boundary", ["before_provider_request", "during_request", "after_provider_response"])
-def test_emergency_stop_after_the_point_of_no_return_is_applied_after_and_reported_truthfully(mail, boundary):
-    contender = Contender(lambda: _stop(mail))
+def test_emergency_stop_after_the_point_of_no_return_is_reported_truthfully(mail, boundary):
+    report: dict[str, Any] = {}
+    stop = lambda: report.update(_stop(mail))  # noqa: E731 - runs at once: no lock is held
     if boundary == "during_request":
-        mail.gmail.during_send = contender.start_and_queue
+        mail.gmail.during_send = stop
     else:
-        CHECKPOINTS[boundary] = contender.start_and_queue
+        CHECKPOINTS[boundary] = stop
     assert _send(mail)["sent"] is True
-    report = contender.outcome()
-    assert mail.app_id not in report["prevented"] and report["emergency_stop"] is True
+    assert report["not_prevented"] == [mail.app_id] and report["prevented"] == []
+    assert report["emergency_stop"] is True
     assert len(mail.gmail.sent) == 1 and _state(mail).status == "SENT"
     with mail.factory() as session:  # and the stop now blocks everything that follows
         assert PermissionGuard(mail.settings, session).emergency_stop_active() is True
@@ -448,9 +451,9 @@ def _reserve_and_begin(mail, session):
     return authorization
 
 
-def test_crash_between_begin_and_handoff_is_recovered_as_not_sent(mail):
-    with mail.factory() as session:
-        _reserve_and_begin(mail, session)  # the process "dies" here: no hand-off, no marker
+def test_crash_between_reserve_and_begin_is_recovered_as_not_sent(mail):
+    with mail.factory() as session:  # the process "dies" after reserving: begin never committed
+        reserve_email_dispatch(session, mail.app_id, message_fn=api._outbound_message, settings=mail.settings)
     with mail.factory() as session:
         assert recover_stale_dispatches(session) == {"expired_not_sent": 0, "uncertain": 0}  # lease still valid
         counts = recover_stale_dispatches(session, now=datetime.now(UTC) + timedelta(hours=1))
@@ -458,6 +461,20 @@ def test_crash_between_begin_and_handoff_is_recovered_as_not_sent(mail):
     state = _state(mail)
     assert state.status == "APPROVED" and state.dispatches == [(1, "expired")] and mail.gmail.sent == []
     assert _send(mail)["sent"] is True and _state(mail).dispatches == [(1, "expired"), (2, "dispatched")]
+    assert len(mail.gmail.sent) == 1
+
+
+def test_crash_between_begin_and_handoff_is_uncertain_never_retried(mail):
+    with mail.factory() as session:
+        _reserve_and_begin(mail, session)  # the process "dies" here: no hand-off record, no marker
+    with mail.factory() as session:
+        assert recover_stale_dispatches(session) == {"expired_not_sent": 0, "uncertain": 0}  # lease still valid
+        counts = recover_stale_dispatches(session, now=datetime.now(UTC) + timedelta(hours=1))
+    # The database alone cannot prove a stopped process never reached Gmail: never retried.
+    assert counts == {"expired_not_sent": 0, "uncertain": 1}
+    assert _state(mail).status == "SEND_UNCERTAIN" and _state(mail).dispatches == [(1, "uncertain")]
+    _send_expect(mail, 409)
+    assert mail.gmail.sent == []
 
 
 def test_crash_during_the_request_is_never_reported_as_prevented(mail):
@@ -512,10 +529,14 @@ def test_uncertain_send_absent_from_sent_mail_stays_for_the_user(mail):
     assert result["state"] == "AWAITING_APPROVAL" and _state(mail).approved is False
 
 
-def test_definitive_provider_refusal_returns_to_approved_and_a_retry_sends_once(mail):
+def test_definitive_provider_refusal_needs_fresh_approval_then_a_retry_sends_once(mail):
     mail.gmail.respond = lambda request: httpx.Response(429)
     assert _send_expect(mail, 502)["sent"] is False
-    assert _state(mail).status == "APPROVED"
+    state = _state(mail)
+    assert state.status == "AWAITING_APPROVAL" and state.approved is False  # handed off, then not sent
+    _send_expect(mail, 409)  # nothing is resent on the old approval
+    with mail.factory() as session:
+        api.approve_application(mail.app_id, ApprovalRequest(action="email_send"), session)
     mail.gmail.respond = lambda request: httpx.Response(200, json={"id": "m-2", "threadId": "t", "labelIds": ["SENT"]})
     assert _send(mail)["sent"] is True
     assert _state(mail).dispatches == [(1, "failed"), (2, "dispatched")] and len(mail.gmail.sent) == 2

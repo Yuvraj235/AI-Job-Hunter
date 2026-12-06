@@ -19,10 +19,13 @@ from job_hunter import employer_identity, models  # noqa: F401 - registers every
 from job_hunter.database import Base, build_engine
 from job_hunter.domains import (
     KEY_VERSION,
+    RESERVED_DOMAINS,
     board_slug_key,
     employer_key,
     is_ip_literal,
     is_private_hosting_tenant,
+    is_reserved_domain,
+    normalize_host,
     public_suffix,
     registrable_domain,
 )
@@ -38,8 +41,11 @@ from job_hunter.employer_identity import (
 )
 from job_hunter.outreach_policy import contact_on_verified_employer
 from job_hunter.vacancy import (
+    ats_board_identity,
     employer_domains,
+    employer_identity_verified,
     is_employer_origin_url,
+    url_origin,
     vacancy_relationship_reasons,
     verified_identity,
 )
@@ -129,7 +135,10 @@ def test_board_slugs_keep_punctuation():
     ("https://BÜCHER.de/karriere", "xn--bcher-kva.de"),
     ("xn--bcher-kva.de", "xn--bcher-kva.de"),
     ("ａｃｍｅ.com", "acme.com"),
-    ("example.com", "example.com"),  # documented: the IANA example domains are allowed
+    # Look-alikes of the reserved documentation domains are ordinary public domains.
+    ("exampleco.com", "exampleco.com"),
+    ("https://jobs.example-labs.org/", "example-labs.org"),
+    ("example.ai", "example.ai"),
     ("foo.appspot.com", "foo.appspot.com"),  # private suffix: the tenant, never appspot.com
     ("a.b.foo.appspot.com", "foo.appspot.com"),
     ("user.github.io", "user.github.io"),
@@ -275,6 +284,74 @@ def test_evidence_and_contacts_follow_the_same_rule():
     for url in ("http://127.0.0.1/acme.ai", "https://acme.appspot.com/", "https://acme.ai@evil.com/",
                 "http://localhost:8000/acme.ai"):
         assert not is_employer_origin_url(url, job), url
+
+
+# ------------------------------------------------- reserved documentation domains (RFC 2606)
+RESERVED_SPELLINGS = [
+    "example.com", "example.net", "example.org", "EXAMPLE.ORG", "example.com.", " example.net ",
+    "https://example.com/careers", "http://careers.example.org:8443/jobs?x=1", "a.b.c.example.net",
+    "www.example.com", "ｅｘａｍｐｌｅ.com",  # full-width spelling, mapped by UTS #46
+]
+
+
+@pytest.mark.parametrize("value", RESERVED_SPELLINGS)
+def test_reserved_example_domains_and_subdomains_are_never_public(value):
+    assert registrable_domain(value) == "" and public_suffix(value) == ""
+    assert normalize_host(value.strip().split("//")[-1].split("/")[0].split(":")[0]) == ""
+
+
+def test_the_reserved_domain_policy_is_explicit_and_complete():
+    assert RESERVED_DOMAINS == {"example.com", "example.net", "example.org"}
+    for domain in RESERVED_DOMAINS:
+        assert is_reserved_domain(domain) and is_reserved_domain(f"jobs.{domain}")
+        assert registrable_domain(domain) == ""  # not left to the Public Suffix List
+    for allowed in ("exampleco.com", "example.ai", "notexample.com", "example.com.evil-but-public.io"):
+        assert not is_reserved_domain(allowed), allowed
+
+
+@pytest.mark.parametrize("value", ["example.com", "https://careers.example.org/jobs", "hr.example.net"])
+def test_reserved_domains_cannot_be_confirmed(session, value):
+    with pytest.raises(IdentityError, match="Not a public domain"):
+        confirm_employer_domain(session, "Acme", value)
+    assert identity_snapshot(session, "Acme", registry=set())["status"] == "unverified"
+
+
+def test_reserved_domains_cannot_enter_the_trusted_registry(session):
+    registry = {"greenhouse": [
+        {"company": "Acme", "slug": "acme", "company_url": "https://example.com", "identity_verified": True},
+        {"company": "Beta", "slug": "beta", "company_url": "https://jobs.example.org/", "identity_verified": True},
+        {"company": "Gamma", "slug": "gamma", "company_url": "https://gamma.io/", "identity_verified": True},
+    ]}
+    links = registry_links(registry)
+    assert {value for _key, kind, value in links if kind == "domain"} == {"gamma.io"}
+    record_trusted_configuration(session, registry)
+    session.commit()
+    assert identity_snapshot(session, "Acme", registry=set(links))["domains"] == []
+
+
+def test_reserved_domains_cannot_establish_ats_ownership_or_vacancy_evidence(session):
+    # Forged snapshot entries naming a reserved domain are dropped on re-validation, so a board
+    # "linked" from it is not the employer's and its pages are not employer-origin evidence.
+    forged = ready_job(employer_identity={"status": "verified", "domains": [_entry("example.com"),
+                                                                           _entry("careers.example.net")],
+                                          "boards": [{"provider": "greenhouse", "slug": "acme",
+                                                      "basis": "linked_from_verified_domain",
+                                                      "evidence_url": "https://example.com/careers",
+                                                      "expires_at": IDENTITY_EXPIRES_AT}]})
+    assert employer_identity_verified(forged) is False and employer_domains(forged) == set()
+    assert ats_board_identity("https://boards.greenhouse.io/acme/jobs/1", forged)["verified"] is False
+    for url in ("https://example.com/jobs/1", "https://careers.example.net/jobs/1"):
+        assert not is_employer_origin_url(url, forged)
+        assert url_origin(url, forged) == "other"
+    assert not contact_on_verified_employer({"email": "hr@example.com"}, forged)
+    # A real employer can still link a board from its own verified domain, but not one whose
+    # only evidence lives on a reserved domain.
+    confirm_employer_domain(session, "Acme", "acme.ai")
+    recorded = record_linked_boards(session, "Acme", [
+        {"provider": "greenhouse", "slug": "acme", "evidence_url": "https://careers.acme.ai/jobs"},
+        {"provider": "lever", "slug": "acme", "evidence_url": "https://example.com/acme"},
+    ])
+    assert recorded == ["greenhouse:acme"]
 
 
 def test_vacancy_relationship_compares_exact_board_slugs():

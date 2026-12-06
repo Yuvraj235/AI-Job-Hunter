@@ -20,4 +20,4 @@ RUN useradd --create-home --uid 10001 appuser && mkdir -p /app/data/private && c
 USER appuser
 
 EXPOSE 8000 8501
-CMD ["uvicorn", "job_hunter.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "job_hunter.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]

@@ -64,7 +64,7 @@ from sqlalchemy.orm import Session
 
 from job_hunter.config import Settings, get_settings
 from job_hunter.database import get_session
-from job_hunter.models import ApiCredential, ApiToken, AuditEvent
+from job_hunter.models import ApiCredential, ApiToken, AppSetting, AuditEvent
 
 logger = logging.getLogger(__name__)
 
@@ -306,17 +306,90 @@ def revoke_tokens(
     return count
 
 
-def unlock_login(session: Session) -> None:
+def unlock_login(session: Session, source: str | None = None) -> None:
+    """Clear failed-login throttling: every source, or only ``source`` (host CLI)."""
+    throttle = session.get(AppSetting, LOGIN_THROTTLE_KEY)
+    if throttle is not None:
+        table = dict(throttle.value or {})
+        if source is None:
+            table = {key: entry for key, entry in table.items() if entry.get("succeeded_at") and
+                     not entry.get("failures")}
+        else:
+            table.pop(_source_key(source), None)
+        throttle.value = table
     credential = owner_credential(session)
-    if credential is not None:
+    if credential is not None and source is None:
         credential.failed_attempts, credential.locked_until = 0, None
-        _audit(session, "auth_login_unlocked")
-        session.commit()
+    _audit(session, "auth_login_unlocked", source=source or "all")
+    session.commit()
+
+
+# --------------------------------------------------------------------- login throttling
+#: ``app_settings`` key holding per-source failed-login state:
+#: ``{source: {"failures", "locked_until", "last_failure_at", "succeeded_at"}}``.
+LOGIN_THROTTLE_KEY = "auth_login_throttle"
+#: At most this many sources with recent failures get their own bucket. Further unknown sources
+#: share :data:`OVERFLOW_SOURCE`, so the table stays bounded. Sources that logged in successfully
+#: always keep their own bucket.
+MAX_THROTTLED_SOURCES = 64
+OVERFLOW_SOURCE = "*overflow*"
+#: Failures older than this (with no active lock) are forgotten.
+FAILURE_MEMORY = timedelta(hours=24)
+#: A source that logged in successfully within this period keeps its own bucket.
+KNOWN_SOURCE_MEMORY = timedelta(days=30)
+MAX_LOCK_SECONDS = 3600
+
+
+def _source_key(source: str | None) -> str:
+    value = str(source or "").strip().casefold()[:64]
+    return value or "unknown"
+
+
+def _parse_time(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _prune(table: dict[str, dict[str, Any]], now: datetime) -> dict[str, dict[str, Any]]:
+    kept: dict[str, dict[str, Any]] = {}
+    for key, entry in table.items():
+        locked = _parse_time(entry.get("locked_until"))
+        last_failure = _parse_time(entry.get("last_failure_at"))
+        succeeded = _parse_time(entry.get("succeeded_at"))
+        active_failures = bool(entry.get("failures")) and (
+            (locked is not None and locked > now) or (last_failure is not None and now - last_failure < FAILURE_MEMORY)
+        )
+        known = succeeded is not None and now - succeeded < KNOWN_SOURCE_MEMORY
+        if active_failures:
+            kept[key] = dict(entry)
+        elif known:
+            kept[key] = {"succeeded_at": entry["succeeded_at"]}
+    return kept
+
+
+def _bucket(table: dict[str, dict[str, Any]], source: str) -> str:
+    if source in table:
+        return source
+    failing = sum(1 for key, entry in table.items() if entry.get("failures") and key != OVERFLOW_SOURCE)
+    return source if failing < MAX_THROTTLED_SOURCES else OVERFLOW_SOURCE
 
 
 # ------------------------------------------------------------------------------ login
-def login(session: Session, password: str, settings: Settings | None = None) -> dict[str, Any]:
+def login(session: Session, password: str, settings: Settings | None = None, *,
+          source: str | None = "unknown") -> dict[str, Any]:
+    """Exchange the owner password for a session token, throttled **per source**.
+
+    ``source`` is the TCP peer address of the request. Each source has its own failure count
+    and exponential lock-out: after ``API_LOGIN_MAX_FAILURES`` failures it waits 60 s, then
+    120 s, and so on up to an hour. While locked, even the right password is refused from that
+    source. A process that guesses or spams from one source therefore locks only itself, not
+    the owner's dashboard. ``python -m job_hunter.auth unlock`` clears the state.
+    """
     settings = settings or get_settings()
+    source_key = _source_key(source)
     from job_hunter.email_dispatch import run_locked
 
     def work() -> dict[str, Any] | HTTPException:
@@ -327,19 +400,35 @@ def login(session: Session, password: str, settings: Settings | None = None) -> 
                 status_code=503,
                 detail="No owner password is set. On the host run: python -m job_hunter.auth set-password",
             )
-        locked_until = _aware(credential.locked_until)
+        throttle = session.get(AppSetting, LOGIN_THROTTLE_KEY, with_for_update=True, populate_existing=True)
+        if throttle is None:
+            throttle = AppSetting(key=LOGIN_THROTTLE_KEY, value={})
+            session.add(throttle)
+        table = _prune(dict(throttle.value or {}), now)
+        bucket = _bucket(table, source_key)
+        entry = dict(table.get(bucket) or {})
+        locked_until = _parse_time(entry.get("locked_until"))
         if locked_until and locked_until > now:
+            throttle.value = table
             seconds = int((locked_until - now).total_seconds()) + 1
             return HTTPException(status_code=429, detail=f"Too many failed logins; try again in {seconds} s.",
                                  headers={"Retry-After": str(seconds)})
         if not verify_password(password, credential.secret_hash):
-            credential.failed_attempts = int(credential.failed_attempts or 0) + 1
-            over = credential.failed_attempts - settings.api_login_max_failures
+            entry["failures"] = int(entry.get("failures") or 0) + 1
+            entry["last_failure_at"] = now.isoformat()
+            over = entry["failures"] - settings.api_login_max_failures
             if over >= 0:
-                credential.locked_until = now + timedelta(seconds=min(3600, 60 * 2**over))
-            _audit(session, "auth_login_failed", failed_attempts=credential.failed_attempts,
-                   locked=over >= 0 or None)
+                entry["locked_until"] = (now + timedelta(seconds=min(MAX_LOCK_SECONDS, 60 * 2**min(over, 12)))).isoformat()
+            table[bucket] = entry
+            throttle.value = table
+            credential.failed_attempts = int(credential.failed_attempts or 0) + 1  # total, for the audit trail
+            _audit(session, "auth_login_failed", source=source_key, bucket=bucket, failures=entry["failures"],
+                   locked=over >= 0 or None, total_failed_attempts=credential.failed_attempts)
             return HTTPException(status_code=401, detail="Invalid password.")
+        # This source's failures are forgotten and it keeps its own bucket from now on. A shared
+        # overflow bucket is never reset by one source's success.
+        table[source_key if bucket == OVERFLOW_SOURCE else bucket] = {"succeeded_at": now.isoformat()}
+        throttle.value = table
         credential.failed_attempts, credential.locked_until = 0, None
         token = SESSION_PREFIX + secrets.token_urlsafe(32)
         row = ApiToken(kind="session", name="owner login", token_sha256=token_digest(token), scopes=sorted(SCOPES),
@@ -459,9 +548,15 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
-def login_route(payload: LoginRequest, session: Session = Depends(get_session)):  # noqa: B008
+def client_source(request: Request) -> str:
+    """The request's TCP peer address. The API runs with ``--no-proxy-headers``, so a client
+    cannot choose it with ``X-Forwarded-For``."""
+    return request.client.host if request.client else "unknown"
+
+
+def login_route(payload: LoginRequest, request: Request, session: Session = Depends(get_session)):  # noqa: B008
     """Exchange the owner password for a bearer session token (returned once)."""
-    return login(session, payload.password)
+    return login(session, payload.password, source=client_source(request))
 
 
 def logout_route(request: Request, session: Session = Depends(get_session)):  # noqa: B008
@@ -592,7 +687,8 @@ def main(argv: list[str] | None = None, session_factory: Callable[[], Session] |
     revoke.add_argument("token_id", type=int)
     commands.add_parser("revoke-sessions", help="Log out every owner session and cancel tickets.")
     commands.add_parser("revoke-all", help="Revoke every session, ticket and service token.")
-    commands.add_parser("unlock", help="Clear the failed-login lockout.")
+    unlock = commands.add_parser("unlock", help="Clear failed-login throttling (all sources, or one).")
+    unlock.add_argument("--source", default=None, help="Only this client address (as shown in the audit log).")
     args = parser.parse_args(argv)
 
     if session_factory is None:
@@ -630,8 +726,8 @@ def main(argv: list[str] | None = None, session_factory: Callable[[], Session] |
         elif args.command == "revoke-all":
             print(f"Revoked {revoke_tokens(session, reason='revoke-all')} credential(s).")
         elif args.command == "unlock":
-            unlock_login(session)
-            print("Login lockout cleared.")
+            unlock_login(session, args.source)
+            print(f"Login throttling cleared for {args.source or 'every source'}.")
     return 0
 
 

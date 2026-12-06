@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    DDL,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     text,
 )
 from sqlalchemy.dialects.sqlite import JSON
@@ -458,6 +460,56 @@ class EmailDispatch(Base):
     provider_thread_id: Mapped[str] = mapped_column(String(200), default="")
     error: Mapped[str] = mapped_column(Text, default="")
     outcome_note: Mapped[str] = mapped_column(Text, default="")
+
+
+#: Kinds of append-only dispatch evidence (``email_dispatch_events.kind``).
+DISPATCH_EVENT_KINDS = ("handoff", "outcome", "recovery", "resolution")
+
+
+class EmailDispatchEvent(Base):
+    """Append-only evidence for one dispatch (see ``job_hunter.email_dispatch``).
+
+    The ``handoff`` row is committed durably *before* the provider is called. It is the
+    authoritative record that the message may have reached the provider, and only one may exist
+    per dispatch. A dispatch with a hand-off row is never treated as unsent without positive
+    evidence. Rows are never updated or deleted: on SQLite, triggers refuse both.
+    """
+
+    __tablename__ = "email_dispatch_events"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('handoff', 'outcome', 'recovery', 'resolution')", name="ck_email_dispatch_event_kind"
+        ),
+        Index(
+            "uq_email_dispatch_event_handoff",
+            "dispatch_id",
+            unique=True,
+            sqlite_where=text("kind = 'handoff'"),
+            postgresql_where=text("kind = 'handoff'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    dispatch_id: Mapped[int] = mapped_column(
+        ForeignKey("email_dispatches.id", ondelete="RESTRICT", name="fk_email_dispatch_event_dispatch"), index=True
+    )
+    application_id: Mapped[int] = mapped_column(Integer, index=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    rfc822_sha256: Mapped[str] = mapped_column(String(64), default="")
+    actor: Mapped[str] = mapped_column(String(100), default="")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+#: SQLite triggers that make ``email_dispatch_events`` append-only (also used by migration 06).
+DISPATCH_EVENT_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS email_dispatch_events_no_update BEFORE UPDATE ON email_dispatch_events "
+    "BEGIN SELECT RAISE(ABORT, 'email_dispatch_events is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS email_dispatch_events_no_delete BEFORE DELETE ON email_dispatch_events "
+    "BEGIN SELECT RAISE(ABORT, 'email_dispatch_events is append-only'); END",
+)
+for _statement in DISPATCH_EVENT_TRIGGERS:
+    event.listen(EmailDispatchEvent.__table__, "after_create", DDL(_statement).execute_if(dialect="sqlite"))
 
 
 class TailoredCV(Base):

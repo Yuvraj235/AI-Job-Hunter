@@ -89,16 +89,46 @@ docker compose exec api python -m job_hunter.auth create-token --name n8n --scop
 | Situation | Command (`python -m job_hunter.auth …`) |
 | --- | --- |
 | Forgot the password | `set-password` (on the host, which proves physical access). Every session and ticket is revoked. |
-| Locked out after `API_LOGIN_MAX_FAILURES` (5) failures (exponential back-off, max 1 h) | `unlock` |
+| A client address is locked out after `API_LOGIN_MAX_FAILURES` (5) failures (exponential back-off, max 1 h) | `unlock` (every address) or `unlock --source <address>` (the address is in the `auth_login_failed` audit events) |
 | Log out everywhere | `revoke-sessions` |
 | A token leaked | `list-tokens`, then `revoke-token <id>`; or `revoke-all` and re-issue |
 | Rotate automation | `create-token` a new one, update n8n/launchd, `revoke-token` the old one |
 
+### Login throttling
+
+Failed logins are throttled **per client address**: the TCP peer, since the API runs with
+`--no-proxy-headers`.
+
+* Each address has its own failure count. After 5 failures it is locked for 60 s, then 120 s,
+  and so on up to an hour.
+* While an address is locked, even the correct password is refused from it. That limits
+  password guessing from each address.
+* Failures are forgotten after 24 hours without a new one. A successful login clears only its
+  own address.
+* At most 64 failing addresses are tracked. Further unknown addresses share one overflow
+  bucket. Addresses that signed in successfully in the last 30 days always keep their own
+  bucket.
+* You sign in through the dashboard container, which has its own address on the compose
+  network. A process that spams wrong passwords locks only its own address:
+  * a host process reaching the published port arrives from the Docker gateway address;
+  * a compromised n8n arrives from its own container address.
+* Every failure is audited with its address.
+
 Known limits:
 
-* The login lockout is global, so a local process can lock you out. Clear it with `unlock`.
-* A process running as your macOS user can read anything you can, including stored tokens. The
-  API cannot defend against that; it is the host's trust boundary.
+* **Same-address processes.** Everything that reaches the API through the published port
+  `127.0.0.1:8000` shares one address, the Docker gateway. Another process on the host can
+  therefore lock out logins made directly from the host (CLI, scripts). It cannot lock out the
+  dashboard. Clear the lock with `unlock --source <gateway address>`.
+* **Overflow.** An attacker who controls more than 64 addresses can lock the shared overflow
+  bucket. Only addresses that have never signed in fall into it. Only the host and the compose
+  network can reach the API, so that many addresses is unlikely.
+* **Guessing budget.** The total number of guesses grows with the number of addresses an
+  attacker controls. Within these limits that stays small: about 30 guesses per address per
+  day, each costing a scrypt hash, against a password of at least 12 characters.
+* **Same macOS user.** A process running as your macOS user can read anything you can,
+  including `.env`, stored tokens and the database. The API cannot defend against that; it is
+  the host's trust boundary.
 
 ## Data handling
 
@@ -128,6 +158,12 @@ See [DEPLOYMENT.md](DEPLOYMENT.md). In summary:
 * The API never migrates implicitly: `RUN_MIGRATIONS=1` is an explicit, one-off step that first
   takes a verified backup (`python -m job_hunter.db_backup`).
 * The API refuses to start on a schema that is not the one its code needs.
-* Downgrades archive identity, dispatch and credential history instead of deleting it.
+* Downgrades archive identity, dispatch, credential and hand-off evidence instead of deleting it.
+* **A downgrade does not make older code safe.** `main` (5cc8236) and every commit before
+  08fc5e6 have **no API authentication**. Never start their API on the real database. During
+  a rollback the API stays stopped or isolated, and access reopens only with authenticated code
+  (08fc5e6 with `EMAIL_SEND_ENABLED=false`, or later). See
+  [DEPLOYMENT.md](DEPLOYMENT.md#rolling-back) for the procedure, stop conditions and the tested
+  rehearsal.
 
-Backups taken during Phase 2: `data/private/backups/job_hunter-pre-phase2-20261202-131050.sqlite3` and `job_hunter-pre-deploy-20261202-134627.sqlite3`. Migration `20261202_03` is reversible (`alembic downgrade 20261202_02`; the only loss is that relocation vs. country rejections collapse into one value). To restore a backup, stop the API, copy the file into the `jobagent_jobhunter_db` volume as `job_hunter.sqlite3`, and start the API.
+Backups taken during Phase 2: `data/private/backups/job_hunter-pre-phase2-20261202-131050.sqlite3` and `job_hunter-pre-deploy-20261202-134627.sqlite3`. Migration `20261202_03` is reversible (`alembic downgrade 20261202_02`; the only loss is that relocation vs. country rejections collapse into one value). To restore any backup, follow [DEPLOYMENT.md](DEPLOYMENT.md#restoring-a-backup). Stop n8n, the dashboard and the API. Copy the file into the `jobagent_jobhunter_db` volume as `job_hunter.sqlite3`. Then upgrade it with the current, authenticated code. Never start the Phase 2 API to match a Phase 2 backup.

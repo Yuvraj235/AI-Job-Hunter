@@ -62,7 +62,7 @@ E = EligibilityStatus
 NO_STOP = {"emergency_stop": False}
 WAIT = 10  # seconds; only a guard against a hung test, never used for ordering
 
-MIRROR = "https://jobs-mirror.example.net"  # a domain a malicious listing claims as the employer's
+MIRROR = "https://jobs-mirror.unrelated-board.net"  # a domain a malicious listing claims as the employer's
 MIRROR_BOARD = "https://boards.greenhouse.io/mirrorjobs/jobs/4012345"
 OTHER_SLUG_BOARD = "https://boards.greenhouse.io/exa-careers/jobs/4012345"
 
@@ -106,8 +106,8 @@ def _india_override(url: str) -> dict[str, Any]:
     [
         {},
         # Research leads and source metadata that echo the claimed domain are still claims.
-        {"company_research": {"domain": "jobs-mirror.example.net", "official_url": MIRROR}},
-        {"company_domain": "jobs-mirror.example.net"},
+        {"company_research": {"domain": "jobs-mirror.unrelated-board.net", "official_url": MIRROR}},
+        {"company_domain": "jobs-mirror.unrelated-board.net"},
     ],
 )
 def test_unrelated_company_url_cannot_override_an_india_exclusion(metadata):
@@ -124,8 +124,8 @@ def test_forged_identity_entries_in_a_job_dict_are_ignored():
     # Only independent bases count; anything else (even if injected into the dict) is dropped.
     forged = {
         "status": "verified",
-        "domains": [{"domain": "jobs-mirror.example.net", "basis": "job_source"},
-                    {"domain": "jobs-mirror.example.net", "basis": "company_url"}],
+        "domains": [{"domain": "jobs-mirror.unrelated-board.net", "basis": "job_source"},
+                    {"domain": "jobs-mirror.unrelated-board.net", "basis": "company_url"}],
         "boards": [{"provider": "greenhouse", "slug": "mirrorjobs", "basis": "linked_from_verified_domain",
                     "evidence_url": f"{MIRROR}/careers"}],
     }
@@ -148,7 +148,7 @@ def test_unrelated_domain_cannot_verify_an_ats_board(env):  # noqa: F811
     assert ("greenhouse", "mirrorjobs") not in {(b["provider"], b["slug"]) for b in snapshot["boards"]}
     job = ready_job(application_url=MIRROR_BOARD, official_vacancy_url=MIRROR_BOARD, source_url=MIRROR_BOARD,
                     company_url=MIRROR, employer_identity=snapshot,
-                    metadata={"company_research": {"domain": "jobs-mirror.example.net", "ats_boards": [
+                    metadata={"company_research": {"domain": "jobs-mirror.unrelated-board.net", "ats_boards": [
                         {"provider": "greenhouse", "slug": "mirrorjobs", "evidence_url": f"{MIRROR}/careers"}]}})
     assert url_origin(MIRROR_BOARD, job) == "unverified_ats"
     vacancy = evaluate_vacancy(job)
@@ -160,7 +160,7 @@ def test_unrelated_domain_cannot_verify_an_ats_board(env):  # noqa: F811
 def test_source_supplied_domain_and_trust_metadata_cannot_establish_identity(env):  # noqa: F811
     session = env
     worker = orchestrator.PersistentOrchestrator(session)
-    forged = {"status": "verified", "domains": [{"domain": "jobs-mirror.example.net", "basis": "user_confirmed"}],
+    forged = {"status": "verified", "domains": [{"domain": "jobs-mirror.unrelated-board.net", "basis": "user_confirmed"}],
               "boards": []}
     row, *_ = worker._upsert_job(JobInput(
         source="jobicy", source_job_id="m1", title="Junior AI Engineer", company="Mirror Co",
@@ -170,7 +170,7 @@ def test_source_supplied_domain_and_trust_metadata_cannot_establish_identity(env
             "employer_identity": forged,
             "verified_ats_boards": [{"provider": "greenhouse", "slug": "mirrorjobs", "basis": "user_confirmed"}],
             "user_confirmed_employer_pages": [{"url": f"{MIRROR}/careers", "confirmed_by": "local_user"}],
-            "company_research": {"domain": "jobs-mirror.example.net"},
+            "company_research": {"domain": "jobs-mirror.unrelated-board.net"},
             "official_vacancy_check": {"status": "open", "verified_by": "local_user"},
         },
     ))
@@ -328,8 +328,8 @@ async def test_pipeline_ingestion_with_a_claimed_company_url_cannot_verify_anyth
         # Research only ever fetches the job source's company_url (the mirror).
         return AgentOutcome(status=TaskStatus.COMPLETED, data={
             "status": "researched", "research_version": orchestrator.COMPANY_RESEARCH_VERSION,
-            "domain": "jobs-mirror.example.net", "official_url": f"{MIRROR}/", "careers_url": f"{MIRROR}/careers",
-            "contacts": [{"email": "hiring@jobs-mirror.example.net", "evidence_url": f"{MIRROR}/careers",
+            "domain": "jobs-mirror.unrelated-board.net", "official_url": f"{MIRROR}/", "careers_url": f"{MIRROR}/careers",
+            "contacts": [{"email": "hiring@jobs-mirror.unrelated-board.net", "evidence_url": f"{MIRROR}/careers",
                           "channel_type": "official_recruitment_email", "confidence": 0.9}],
             "ats_boards": [{"provider": "greenhouse", "slug": "mirrorjobs", "url": MIRROR_BOARD,
                             "evidence_url": f"{MIRROR}/careers"}],
@@ -358,10 +358,10 @@ def test_outreach_gates_and_contacts_require_the_verified_employer():
     # Contacts: research of a claimed domain, and a source-written evidence URL, are not enough.
     assert contact_on_verified_employer({"email": "careers@example.ai", "evidence_url": "https://example.ai/careers",
                                          "channel_type": "official_recruitment_email"}, unverified) is False
-    assert contact_on_verified_employer({"email": "hr@jobs-mirror.example.net",
+    assert contact_on_verified_employer({"email": "hr@jobs-mirror.unrelated-board.net",
                                          "evidence_url": f"{MIRROR}/careers",
                                          "channel_type": "official_recruitment_email"}, verified) is False
-    assert contact_on_verified_employer({"email": "hr@jobs-mirror.example.net",
+    assert contact_on_verified_employer({"email": "hr@jobs-mirror.unrelated-board.net",
                                          "evidence_url": "https://example.ai/careers",  # written by the source
                                          "channel_type": "job_posting_contact"}, verified) is False
     assert contact_on_verified_employer({"email": "careers@example.ai", "evidence_url": "https://example.ai/careers",

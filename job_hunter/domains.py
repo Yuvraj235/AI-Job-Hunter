@@ -37,6 +37,13 @@ RESERVED_SUFFIXES = frozenset({
     "localhost", "local", "localdomain", "internal", "intranet", "private", "corp", "home", "lan",
     "test", "example", "invalid", "onion", "arpa", "alt", "home.arpa",
 })
+#: Second-level names reserved for documentation (RFC 2606 section 3; RFC 6761 section 6.5;
+#: IANA "example domains"). They and all their subdomains are refused everywhere a public
+#: employer domain is required: confirmation, the trusted registry, ATS ownership and
+#: employer-origin vacancy evidence. The Public Suffix List treats them as ordinary registrable
+#: domains, so this explicit list is the control. Add a name here (lower-case A-label) to
+#: reserve it; ``tests/test_domains_and_keys.py`` covers every entry.
+RESERVED_DOMAINS = frozenset({"example.com", "example.net", "example.org"})
 _WS = re.compile(r"\s+")
 _NUMERIC_HOST = re.compile(r"^[0-9a-fx.]+$", re.IGNORECASE)
 
@@ -124,7 +131,15 @@ def normalize_host(host: str) -> str:
     for size in range(1, min(3, len(labels)) + 1):
         if ".".join(labels[-size:]) in RESERVED_SUFFIXES:
             return ""
+    if is_reserved_domain(ascii_host):
+        return ""
     return ascii_host
+
+
+def is_reserved_domain(host: str) -> bool:
+    """True for a documentation domain in :data:`RESERVED_DOMAINS` or any of its subdomains."""
+    labels = str(host or "").strip().rstrip(".").casefold().split(".")
+    return any(".".join(labels[-size:]) in RESERVED_DOMAINS for size in range(2, len(labels) + 1))
 
 
 def registrable_domain(url_or_host: str) -> str:

@@ -25,6 +25,9 @@ def build_engine(url: str | None = None) -> Engine:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA journal_mode=WAL")
+            # Commits are durable before they return, including across power loss. The email
+            # hand-off record is committed before Gmail is called and must survive a crash.
+            cursor.execute("PRAGMA synchronous=FULL")
             cursor.execute("PRAGMA busy_timeout=30000")
             cursor.close()
 
@@ -36,7 +39,7 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 #: The Alembic revision this code needs (tests assert it equals the migrations' head).
-SCHEMA_HEAD = "20261205_05"
+SCHEMA_HEAD = "20261206_06"
 
 
 class SchemaMismatch(RuntimeError):

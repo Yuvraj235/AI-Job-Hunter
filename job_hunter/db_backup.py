@@ -7,8 +7,14 @@ non-zero when anything is wrong, so ``scripts/container-entrypoint.sh`` never mi
 good backup. Backups are written under ``PRIVATE_DATA_DIR/backups`` with mode 0600; they hold the
 candidate's private data and must never be committed or shared.
 
-Restoring is deliberately manual (see docs/DEPLOYMENT.md): stop the API, copy the backup over the
-database file, remove stale ``-wal``/``-shm`` files and start the matching code version.
+Restoring is deliberately manual (docs/DEPLOYMENT.md, "Restoring a backup"):
+
+* stop n8n, the dashboard and the API;
+* copy the backup over the database file;
+* remove stale ``-wal``/``-shm`` files;
+* upgrade the restored database with the code you run.
+
+Never start older code to match an old backup. Code before 08fc5e6 has no API authentication.
 """
 
 from __future__ import annotations

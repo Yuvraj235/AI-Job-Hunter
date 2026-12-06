@@ -14,8 +14,19 @@ migrated implicitly, and no migration deletes that history.
     makes the API refuse to start, with a message. Nothing is created or altered.
   * An empty database (first run) is created and stamped at the head.
   * `init_db` no longer creates missing tables behind Alembic's back.
-* Migrations `20261204_04` and `20261205_05` archive instead of drop. A downgrade renames their
-  tables to `archived_<revision>_<table>`. The next upgrade restores them (forward recovery).
+* Migrations `20261204_04`, `20261205_05` and `20261206_06` archive instead of drop. A downgrade
+  renames their tables to `archived_<revision>_<table>`. The next upgrade restores them (forward
+  recovery).
+
+## What changed (fourth Codex review)
+
+* `20261206_06` adds `email_dispatch_events`: append-only email hand-off evidence. It is
+  committed before Gmail is called, and SQLite now runs with `synchronous=FULL`.
+* Rolling back is rewritten (below). Code without API authentication (`main` 5cc8236 and every
+  commit before 08fc5e6) must never serve requests on the real database. A downgrade must run
+  with the newer code, which contains the migration being reverted.
+* The API runs with `--no-proxy-headers`: the client address used for per-source login
+  throttling is the TCP peer, never `X-Forwarded-For`.
 
 ## Deploying new code (procedure)
 
@@ -36,7 +47,7 @@ Do every step yourself. Nothing here runs automatically.
    docker compose cp api:/app/data/private/backups/<file> data/private/backups/<file>
    cp data/private/backups/<file> /tmp/rehearsal.sqlite3
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic upgrade head
-   DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic current        # 20261205_05 (head)
+   DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic current        # 20261206_06 (head)
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic downgrade 20261202_03
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic upgrade head    # history restored
    rm /tmp/rehearsal.sqlite3
@@ -58,13 +69,14 @@ Do every step yourself. Nothing here runs automatically.
    * the launchd token, if you use the recovery scheduler.
 
 If step 4 fails, the API stays down and refuses to start on a half-migrated schema. Restore the
-backup (below), or fix the cause and run step 4 again.
+backup ([Restoring a backup](#restoring-a-backup)), or fix the cause and run step 4 again.
 
 ## Migration impact
 
 | Revision | Change | Downgrade |
 | --- | --- | --- |
 | `20261204_04` | Adds `employer_identity_links` and `email_dispatches`. Both have CHECK constraints on kind, status, basis and dispatch state. Foreign keys use `ON DELETE RESTRICT`: the derived-board → parent link, and dispatch → application. A partial unique index allows one active dispatch per packet. | Renames both tables to `archived_20261204_04_*`. Refuses while any dispatch is reserved, dispatching or uncertain, or any packet is `SENDING`/`SEND_UNCERTAIN` (older code could not reconcile them). |
+| `20261206_06` | Adds `email_dispatch_events` (append-only hand-off, outcome, recovery and resolution evidence). Two SQLite triggers refuse `UPDATE` and `DELETE`. A partial unique index allows one hand-off row per dispatch. A foreign key to the dispatch uses `ON DELETE RESTRICT`. No existing table, column or row changes. Older dispatches have no hand-off rows; any of them left `dispatching` becomes `SEND_UNCERTAIN` on recovery, never `APPROVED`. | Renames the table to `archived_20261206_06_email_dispatch_events`; the rows and their triggers are kept. Refuses while any dispatch is reserved, dispatching or uncertain, or any packet is `SENDING`/`SEND_UNCERTAIN`: 08fc5e6 recovers a `dispatching` row without a marker file as "not sent" (the double-send defect). |
 | `20261205_05` | Adds `api_credentials` and `api_tokens`. Re-keys `company_key` in `company_research`, `contacts`, `contact_forms` and `ats_boards` with the collision-resistant key: `"A B"` ≠ `"AB"`. Each row's old key is stored in `company_key_migration_20261205_05`. A row whose new key would collide inside a unique constraint gets `<key>#<table>-<id>`; rows are never merged or dropped. | Restores every old key exactly. Renames the auth tables to `archived_20261205_05_*`. On re-upgrade, every restored session and ticket is revoked, so a rollback can never revive a login. |
 
 * `20261204_04` was revised before release; it exists only on the unmerged
@@ -76,21 +88,151 @@ backup (below), or fix the cause and run step 4 again.
 * Employers whose name differs only by punctuation from a confirmed spelling need their own
   confirmation.
 
+## Code versions and schema revisions
+
+A schema revision and a code version are separate things. The API checks that the database is
+exactly at its `SCHEMA_HEAD` before it starts (08fc5e6 and later). A downgrade only lets older
+code *read* the database again. **It does not make the older code safe:** safety depends on
+the code you start.
+
+| Code | Schema it needs | API authentication | May it serve requests on the real database? |
+| --- | --- | --- | --- |
+| `main` 5cc8236 (Phase 2) | `20261202_03` | **None.** Any process that reaches port 8000, and any container on the compose network (n8n, dashboard), can read the private data and call every route. Its container also runs `alembic upgrade head` on every start. | **No, never.** |
+| Branch commits before 08fc5e6 (b28c927, 8d1d759, 22f9219) | `20261204_04` | **None.** | **No, never.** |
+| 08fc5e6 | `20261205_05` | Owner password and scoped tokens; global login lockout. | Yes, but only with `EMAIL_SEND_ENABLED=false`. Its crash recovery can resend an email whose marker file was lost. |
+| This release | `20261206_06` | Owner password and scoped tokens; per-source login throttling. | Yes. |
+
 ## Rolling back
 
-* **Preferred: restore the backup.**
-  1. Stop the API: `docker compose stop api dashboard`.
-  2. Copy the backup into the database volume as `job_hunter.sqlite3`.
-  3. Delete any `job_hunter.sqlite3-wal` and `-shm` files next to it.
-  4. Start the code version that matches the backup's revision. The revision is in the file name.
-* **Schema rollback** (keeps data written since the upgrade):
-  1. Stop the API.
-  2. Run `alembic downgrade <revision>` inside a one-off container with the old code.
-  3. The archived tables stay in the database. Do not delete them: they are the audit history,
-     and the next upgrade restores them.
-* **Forward recovery** after a rollback: deploy the newer code again with step 4 above. The
-  upgrade renames the archives back. If both an archive and a live table exist, it stops for a
-  manual decision instead of choosing for you.
+Rules for the whole procedure:
+
+* **The API stays stopped or isolated** from the first step until code with authentication
+  serves again. Isolated means:
+  * n8n and the dashboard are stopped (they call the API);
+  * only one-off commands run: `docker compose run --rm --no-deps api …`, which publishes no
+    port.
+* **Never start the API of code without authentication** on the real database, not even
+  briefly to check something. That is `main` and every commit before 08fc5e6.
+* **Reopen access only with authenticated code:** 08fc5e6 (send switch off) or later.
+* **Run a downgrade with the newer code**, the code that contains the migration being reverted.
+  Older code does not have that script, and Alembic cannot locate the revision.
+* **Never delete** `archived_*` tables, backups or `PRIVATE_DATA_DIR/dispatch_handoff/` files.
+  They are the security and send history.
+
+### Stop conditions
+
+Stop, and do not continue, if any of these holds:
+
+1. A packet is `SENDING` or `SEND_UNCERTAIN`, or a dispatch is reserved, dispatching or
+   uncertain. Reconcile or resolve it first; the downgrade also refuses.
+2. The backup tool does not print `Verified backup:`.
+3. `alembic current` does not show the revision you expect after a step.
+4. `docker compose ps` shows `api`, `dashboard` or `n8n` running when they must be stopped.
+5. The next step would start an API without authentication (see the table above).
+6. A re-upgrade reports that both a table and its archive exist. That needs a manual decision.
+7. After restoring a backup, `dispatch_handoff/` contains marker files. Resolve them first
+   ([After restoring a backup](#after-restoring-a-backup)).
+
+### Procedure A (preferred): back to 08fc5e6, schema `20261205_05`
+
+1. Resolve in-flight sends (stop condition 1).
+2. Stop everything that talks to the API:
+   ```bash
+   docker compose stop n8n dashboard api
+   docker compose ps
+   ```
+3. Back up, in a one-off container that publishes no port:
+   ```bash
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose run --rm --no-deps api python -m job_hunter.db_backup
+   ```
+4. Rehearse on a copy of that backup
+   ([Rehearse the rollback on a copy](#rehearse-the-rollback-on-a-copy-tested)).
+5. Downgrade the live database **with the current code** (the image you are rolling back from):
+   ```bash
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose run --rm --no-deps api alembic downgrade 20261205_05
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose run --rm --no-deps api alembic current
+   ```
+   It must print `20261205_05` (stop condition 3).
+6. In `.env`, set `EMAIL_SEND_ENABLED=false`; it is the default. 08fc5e6 has the double-send
+   defect in its crash recovery.
+7. Check out 08fc5e6, build it, then start the API and the dashboard. The API refuses to start
+   unless the schema is `20261205_05`.
+   ```bash
+   git checkout 08fc5e6
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose up -d --build api dashboard
+   ```
+8. Sign in, check the dashboard, then start n8n last.
+
+The `archived_20261206_06_email_dispatch_events` table stays in the database. Deploying this
+release again restores it ([Forward recovery](#forward-recovery)).
+
+### Procedure B (exceptional): back to `main` 5cc8236, schema `20261202_03`
+
+Use this only if you must run the Phase 2 code, and never as a running service.
+
+1. Do steps 1 to 4 of procedure A.
+2. Downgrade with the current code: `… docker compose run --rm --no-deps api alembic downgrade 20261202_03`.
+   `alembic current` must print `20261202_03`.
+3. **Do not** run `docker compose up` with `main`. Its compose file publishes port 8000, starts
+   the API without authentication, and lets n8n and the dashboard call it.
+4. If you need `main`'s code for something, use one-off commands only, with n8n and the
+   dashboard stopped:
+   `docker compose run --rm --no-deps api python -m …`.
+5. To serve again, go forward: deploy authenticated code (this release, or 08fc5e6 with the
+   send switch off) and upgrade ([Deploying new code](#deploying-new-code-procedure), step 4).
+
+### Restoring a backup
+
+1. Stop n8n, the dashboard and the API (`docker compose stop n8n dashboard api`).
+2. Copy the backup into the database volume as `job_hunter.sqlite3`.
+3. Delete any `job_hunter.sqlite3-wal` and `-shm` files next to it.
+4. The backup's revision is in its file name. Never start older code to match it. Instead,
+   upgrade the restored database with the code you run, which takes another verified backup
+   first ([Deploying new code](#deploying-new-code-procedure), step 4).
+5. A backup from before 08fc5e6 has no credentials. Set the owner password before starting
+   the dashboard ([SECURITY.md](SECURITY.md#api-authentication)).
+6. Follow [After restoring a backup](#after-restoring-a-backup) before sending anything.
+
+#### After restoring a backup
+
+The restored database does not know about emails handed to Gmail after the backup was taken.
+Marker files in `PRIVATE_DATA_DIR/dispatch_handoff/` survive the restore and block sends.
+
+* Each `*.handoff` file the database does not know blocks sends to its packet: the API answers
+  409, "not in the database". A file that cannot be read blocks every send.
+* For each file, read its `application_id` and `rfc822_message_id`. Search Gmail's Sent mail for
+  `rfc822msgid:<message id without angle brackets>`.
+* **Sent:** withdraw that packet so it is never sent again. Then move the file into
+  `dispatch_handoff/resolved/`.
+* **Not sent:** move the file into `dispatch_handoff/resolved/`. The packet needs its usual
+  review and approval.
+* Marker files can be lost too. Also check Sent mail for anything sent after the backup's
+  timestamp, and withdraw those packets.
+
+### Rehearse the rollback on a copy (tested)
+
+Run this on the host against a copy of the backup, never against the live file:
+
+```bash
+cp data/private/backups/<file> /tmp/rollback-rehearsal.sqlite3
+DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic upgrade head
+DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic current
+DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic downgrade 20261205_05
+DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic current
+DATABASE_URL=sqlite:////tmp/rollback-rehearsal.sqlite3 .venv/bin/alembic upgrade head
+rm /tmp/rollback-rehearsal.sqlite3
+```
+
+`tests/test_migration_history.py::test_the_documented_rollback_rehearsal_runs_as_written` runs
+these exact `alembic` lines against a temporary database that holds send history and hand-off
+evidence. It checks each revision, the archive, and that nothing is lost. The test suite does
+not run the Docker commands.
+
+### Forward recovery
+
+After a rollback, deploy the newer code again with [Deploying new code](#deploying-new-code-procedure),
+step 4. The upgrade renames the archives back. If both an archive and a live table exist, it
+stops for a manual decision instead of choosing for you.
 
 ## Backups
 

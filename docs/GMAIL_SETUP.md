@@ -69,46 +69,65 @@ The send runs through a durable state machine (`job_hunter/email_dispatch.py`, t
      reserved.
    * Only one active dispatch per email can exist (enforced by a partial unique index).
 2. **Begin** (`reserved` → `dispatching`). The exact message is rendered and its digest recorded.
-3. **Hand-off.** This is ONE write-locked transaction held across the Gmail request. In order:
-   1. the final check (withdrawal, emergency stop, approval of exactly this content, switches,
-      gates, verified recipient, unchanged bytes);
-   2. a durable, fsync'd hand-off marker file;
-   3. the request;
-   4. recording the outcome.
+3. **Hand-off**, in three steps:
+   1. **One write-locked transaction.** It runs the final check: withdrawal, emergency stop,
+      approval of exactly this content, switches, gates, verified recipient and unchanged bytes.
+      It writes a supplementary, fsync'd marker file. Then it commits a `handoff` row in the
+      append-only `email_dispatch_events` table. SQLite runs with `synchronous=FULL`, so the
+      commit is durable before Gmail is called.
+   2. **The Gmail request**, outside any transaction.
+   3. **Recording the outcome** in a second write-locked transaction.
 
-**Point of no return:** the moment the hand-off's final check has passed and its marker is
-written.
+**Point of no return:** the commit of the `handoff` row. The database is authoritative. The
+marker file is supplementary evidence, and its absence never proves that nothing was sent.
 
-* A withdrawal or emergency stop that commits *before* that point (after reserve, after begin,
-  or just before the request) cancels the dispatch, and Gmail is never called. The response
-  says `prevented: true`.
-* One that arrives *during* the request waits for the write lock. It is then told the truth:
-  * the email was sent; or
-  * the outcome is uncertain (`prevented: false`, listed under `not_prevented`).
+* A withdrawal or emergency stop that commits *before* that point (after reserve or after
+  begin) cancels the dispatch. The hand-off's locked check then refuses, Gmail is never called,
+  and the response says `prevented: true`.
+* One that comes *after* it does not wait for the request. It is told the truth:
+  `prevented: false`, listed under `not_prevented`, and the message "may have been sent".
 * No withdrawal is ever reported as having prevented an email that was handed to Gmail.
-
-The write lock is held for at most the Gmail request (HTTP timeout 20 s). Other writers wait up
-to `busy_timeout` (30 s) and retry, so the wait is bounded.
 
 ### Outcomes and recovery
 
 * **`SENT`:** only when Gmail returns the message with the `SENT` label.
-* **Definite refusal** (401, 403, 429, no connection): nothing was sent. The packet returns to
-  `APPROVED`, or to `DISMISSED` if it was withdrawn meanwhile.
+* **Definite refusal** (401, 403, 429, no connection): nothing was sent. The approval is revoked
+  and the packet returns to `AWAITING_APPROVAL`, or to `DISMISSED` if it was withdrawn
+  meanwhile. Approve it again before any retry.
 * **Anything else:** `SEND_UNCERTAIN`. It is **never retried automatically**.
-* **Crash recovery** (`POST /api/v1/email-dispatches/recover`, also run before every send):
-  * A `dispatching` row **without** a marker never reached Gmail, and is expired as not sent.
-  * A row **with** a marker may have been sent, and becomes `SEND_UNCERTAIN`.
+* **Crash recovery** (`POST /api/v1/email-dispatches/recover`, also run before every send) acts
+  only after a dispatch's lease expires:
+  * A `reserved` row with no hand-off row and no marker never began. It is expired as not sent,
+    and the packet returns to `APPROVED`.
+  * **Every other interrupted dispatch becomes `SEND_UNCERTAIN`.** This includes any
+    `dispatching` row, with or without a hand-off row, and any marker that is present, deleted,
+    corrupt, truncated or inconsistent with the database. The evidence found is recorded in a
+    `recovery` row.
+  * `SEND_UNCERTAIN` keeps the packet's only active dispatch slot (partial unique index).
+    Approval, review, withdrawal, job closing, the orchestrator and status transitions cannot
+    move it back to `APPROVED`.
+* **Late answers.** Gmail may answer after recovery marked the dispatch uncertain (a hung
+  request). An acceptance is recorded as `SENT`; a definite refusal as not sent, which needs a
+  fresh approval. An unknown answer changes nothing.
+* **Markers the database does not know**, for example after restoring a backup: sends to that
+  packet are refused (409, "not in the database"), and so are all sends when the marker cannot
+  be read. See [DEPLOYMENT.md](DEPLOYMENT.md#after-restoring-a-backup).
 * **`POST /api/v1/applications/{id}/reconcile-send`** searches your Sent mail for the unique
-  `Message-ID`. A match proves it was sent.
+  `Message-ID`. A match with the `SENT` label proves it was sent.
   * This needs the optional read-only scope (`GMAIL_REPLY_TRACKING_ENABLED=true`, then reconnect).
-  * Absence never proves "not sent".
+  * Absence never proves "not sent". The packet stays `SEND_UNCERTAIN`.
 * **`POST /api/v1/applications/{id}/resolve-send`** with `{"outcome": "sent" | "not_sent"}`
-  records your own check of the Sent folder. `not_sent` revokes the approval, so re-approve
-  before any retry.
+  records your own check of the Sent folder. Only the owner can call it: the `send` scope is
+  owner-only. `not_sent` revokes the approval, so re-approve before any retry.
+
+**Unavoidable uncertainty.** A request that reached Gmail cannot be recalled. A crash between
+Gmail accepting a message and the outcome commit looks the same as a crash just before Gmail
+received it. Both are recorded as `SEND_UNCERTAIN`, never guessed.
 
 Every step is an audit event: approval, reservation, begin with the message digest, hand-off,
-outcome, cancellation, withdrawal, and draft cleanup.
+outcome, recovery, resolution, cancellation, withdrawal and draft cleanup. The hand-off,
+outcome, recovery and resolution are also rows in `email_dispatch_events`, which cannot be
+updated or deleted.
 
 With reply tracking on, replies are detected per thread from senders other than you. A reply
 marks the packet `REPLY_RECEIVED` and cancels pending follow-ups.
