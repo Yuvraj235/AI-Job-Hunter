@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from job_hunter.agents.base import AgentService
-from job_hunter.candidate_facts import link_source, verified_links, verified_value
+from job_hunter.candidate_facts import (
+    candidate_confirmed,
+    link_source,
+    verified_links,
+    verified_value,
+)
 from job_hunter.config import get_settings
 from job_hunter.policy import application_gate_report, is_forbidden_application_url
 from job_hunter.schemas import AgentOutcome, AgentTaskMessage, TaskStatus
@@ -63,6 +68,8 @@ def standard_answers(profile: dict, job: dict) -> dict[str, dict[str, str]]:
                 "source": "manual_required",
                 "note": "This link was not read from the CV text; confirm it personally or re-import the CV.",
             }
+    # Answers the owner saved for reuse in the dashboard (decision queue); otherwise manual.
+    saved = dict(candidate_confirmed(profile).get("answers") or {})
     for key in (
         "visa_sponsorship",
         "salary_expectation",
@@ -70,11 +77,12 @@ def standard_answers(profile: dict, job: dict) -> dict[str, dict[str, str]]:
         "start_date",
         "years_of_experience",
     ):
-        answers[key] = {
-            "value": "",
-            "source": "manual_required",
-            "note": "Not stated in the CV; answer personally.",
-        }
+        value = str(saved.get(key) or "").strip()
+        answers[key] = (
+            {"value": value, "source": "candidate_confirmed"}
+            if value
+            else {"value": "", "source": "manual_required", "note": "Not stated in the CV; answer personally."}
+        )
     return answers
 
 

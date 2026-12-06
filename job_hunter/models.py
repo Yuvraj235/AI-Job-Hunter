@@ -512,6 +512,146 @@ for _statement in DISPATCH_EVENT_TRIGGERS:
     event.listen(EmailDispatchEvent.__table__, "after_create", DDL(_statement).execute_if(dialect="sqlite"))
 
 
+class PostingClaim(Base):
+    """Which application packet owns one employer posting (``job_hunter.postings``).
+
+    The same vacancy often arrives from several sources as separate jobs. A packet may be
+    prepared for a canonical posting only by the packet that holds its active claim, so a second
+    job for the same posting never gets its own packet (or a second submission). A claim is
+    released only when its packet moves to a different posting; a packet the owner dismissed
+    keeps its claim, so a duplicate listing never revives a dismissed posting.
+    """
+
+    __tablename__ = "posting_claims"
+    __table_args__ = (
+        Index("uq_posting_claim_active_key", "posting_key", unique=True,
+              sqlite_where=text("released_at IS NULL"), postgresql_where=text("released_at IS NULL")),
+        Index("uq_posting_claim_active_application", "application_id", unique=True,
+              sqlite_where=text("released_at IS NULL"), postgresql_where=text("released_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    posting_key: Mapped[str] = mapped_column(String(300), index=True)
+    application_id: Mapped[int] = mapped_column(
+        ForeignKey("applications.id", ondelete="RESTRICT", name="fk_posting_claim_application"), index=True
+    )
+    job_id: Mapped[int] = mapped_column(Integer, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    release_reason: Mapped[str] = mapped_column(Text, default="")
+
+
+#: Attempt states that hold the packet's (and the posting's) single attempt slot. ``uncertain``
+#: and ``awaiting_owner_confirmation`` hold it until the owner reconciles the attempt.
+ACTIVE_ATTEMPT_STATES = ("reserved", "handed_off", "awaiting_owner_confirmation", "uncertain")
+ATTEMPT_STATES = (*ACTIVE_ATTEMPT_STATES, "submitted", "not_submitted", "cancelled", "expired")
+_ACTIVE_ATTEMPT_SQL = "state IN ('reserved', 'handed_off', 'awaiting_owner_confirmation', 'uncertain')"
+
+
+class ApplicationAttempt(Base):
+    """Durable ledger of one owner-assisted application attempt (``job_hunter.application_attempts``).
+
+    ``reserved`` (approval, content and a fresh OPEN vacancy check verified; nothing sent) →
+    ``handed_off`` (committed *before* the CV is uploaded and the filled form is handed to the
+    owner: the point after which the application may have been submitted) →
+    ``awaiting_owner_confirmation`` (the assistant saw a confirmation page) or ``uncertain``
+    (no outcome) → the owner records ``submitted`` or ``not_submitted``. Before the hand-off a
+    reservation can only end ``cancelled`` (stopped, withdrawn) or ``expired`` (process stopped).
+    At most one active attempt per packet and per posting (partial unique indexes); rows are
+    audit history and are never deleted.
+    """
+
+    __tablename__ = "application_attempts"
+    __table_args__ = (
+        UniqueConstraint("application_id", "attempt", name="uq_application_attempt_number"),
+        UniqueConstraint("reservation_token", name="uq_application_attempt_token"),
+        CheckConstraint(
+            "state IN ('reserved', 'handed_off', 'awaiting_owner_confirmation', 'uncertain', 'submitted', "
+            "'not_submitted', 'cancelled', 'expired')",
+            name="ck_application_attempt_state",
+        ),
+        CheckConstraint("attempt >= 1", name="ck_application_attempt_number"),
+        CheckConstraint("state NOT IN ('handed_off', 'awaiting_owner_confirmation', 'submitted') "
+                        "OR handed_off_at IS NOT NULL", name="ck_application_attempt_handoff_time"),
+        Index("uq_application_attempt_active", "application_id", unique=True,
+              sqlite_where=text(_ACTIVE_ATTEMPT_SQL), postgresql_where=text(_ACTIVE_ATTEMPT_SQL)),
+        Index("uq_application_attempt_active_posting", "posting_key", unique=True,
+              sqlite_where=text(f"{_ACTIVE_ATTEMPT_SQL} AND posting_key != ''"),
+              postgresql_where=text(f"{_ACTIVE_ATTEMPT_SQL} AND posting_key != ''")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    application_id: Mapped[int] = mapped_column(
+        ForeignKey("applications.id", ondelete="RESTRICT", name="fk_application_attempt_application"), index=True
+    )
+    job_id: Mapped[int] = mapped_column(Integer, index=True)
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    mode: Mapped[str] = mapped_column(String(20), default="assisted")
+    state: Mapped[str] = mapped_column(String(30), default="reserved", index=True)
+    reservation_token: Mapped[str] = mapped_column(String(64))
+    posting_key: Mapped[str] = mapped_column(String(300), default="")
+    application_url: Mapped[str] = mapped_column(String(1000), default="")
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    approval_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vacancy_status: Mapped[str] = mapped_column(String(20), default="")
+    vacancy_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    vacancy_evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    actor: Mapped[str] = mapped_column(String(100), default="")
+    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    handed_off_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome_reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by: Mapped[str] = mapped_column(String(100), default="")
+    withdrawal_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome: Mapped[str] = mapped_column(String(40), default="")
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+#: Kinds of append-only attempt evidence (``application_attempt_events.kind``).
+ATTEMPT_EVENT_KINDS = ("reservation", "handoff", "release", "outcome", "recovery", "resolution", "withdrawal")
+
+
+class ApplicationAttemptEvent(Base):
+    """Append-only evidence for one attempt. The ``handoff`` row is committed before the CV is
+    uploaded or the form is handed to the owner, so an attempt with a hand-off row is never
+    treated as not submitted without the owner's explicit resolution. On SQLite, triggers refuse
+    updates and deletes."""
+
+    __tablename__ = "application_attempt_events"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('reservation', 'handoff', 'release', 'outcome', 'recovery', 'resolution', 'withdrawal')",
+            name="ck_application_attempt_event_kind",
+        ),
+        Index("uq_application_attempt_event_handoff", "attempt_id", unique=True,
+              sqlite_where=text("kind = 'handoff'"), postgresql_where=text("kind = 'handoff'")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attempt_id: Mapped[int] = mapped_column(
+        ForeignKey("application_attempts.id", ondelete="RESTRICT", name="fk_application_attempt_event_attempt"),
+        index=True,
+    )
+    application_id: Mapped[int] = mapped_column(Integer, index=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    actor: Mapped[str] = mapped_column(String(100), default="")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+#: SQLite triggers that make ``application_attempt_events`` append-only (also used by migration 07).
+ATTEMPT_EVENT_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS application_attempt_events_no_update BEFORE UPDATE ON application_attempt_events "
+    "BEGIN SELECT RAISE(ABORT, 'application_attempt_events is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS application_attempt_events_no_delete BEFORE DELETE ON application_attempt_events "
+    "BEGIN SELECT RAISE(ABORT, 'application_attempt_events is append-only'); END",
+)
+for _statement in ATTEMPT_EVENT_TRIGGERS:
+    event.listen(ApplicationAttemptEvent.__table__, "after_create", DDL(_statement).execute_if(dialect="sqlite"))
+
+
 class TailoredCV(Base):
     """A job-specific CV version. The original CV file is never modified."""
 

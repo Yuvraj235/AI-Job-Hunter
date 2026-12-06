@@ -28,12 +28,24 @@ migrated implicitly, and no migration deletes that history.
 * The API runs with `--no-proxy-headers`: the client address used for per-source login
   throttling is the TCP peer, never `X-Forwarded-For`.
 
+## What changed (Phase B)
+
+* `20261207_07` adds `posting_claims`, `application_attempts` and the append-only
+  `application_attempt_events` (see [Migration impact](#migration-impact)). Purely additive.
+* New switch `ASSISTED_SUBMIT_ENABLED` (default **false**). With the defaults the attempt ledger
+  refuses every reservation, so the form assistant can only preview.
+* The n8n workflow gained a funnel node and an `assistedSubmissionOff` preflight check:
+  re-import it once ([SCHEDULER.md](SCHEDULER.md#re-importing-after-phase-b-decision-queue-and-funnel)).
+  The existing n8n token keeps working.
+
 ## Deploying new code (procedure)
 
 Do every step yourself. Nothing here runs automatically.
 
 1. **Resolve in-flight sends.** In the dashboard or with the API, check that no packet is
-   `SENDING` or `SEND_UNCERTAIN`. Reconcile or resolve them first.
+   `SENDING` or `SEND_UNCERTAIN`. Reconcile or resolve them first. From Phase B on, also resolve
+   every application attempt that is handed off, awaiting your confirmation or uncertain
+   (dashboard **Decision queue → Attempts**).
 2. **Back up the live database** (online and consistent; the API may keep running):
    ```bash
    docker compose exec api python -m job_hunter.db_backup
@@ -47,7 +59,7 @@ Do every step yourself. Nothing here runs automatically.
    docker compose cp api:/app/data/private/backups/<file> data/private/backups/<file>
    cp data/private/backups/<file> /tmp/rehearsal.sqlite3
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic upgrade head
-   DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic current        # 20261206_06 (head)
+   DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic current        # 20261207_07 (head)
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic downgrade 20261202_03
    DATABASE_URL=sqlite:////tmp/rehearsal.sqlite3 .venv/bin/alembic upgrade head    # history restored
    rm /tmp/rehearsal.sqlite3
@@ -67,6 +79,8 @@ Do every step yourself. Nothing here runs automatically.
    * the owner password;
    * the n8n token;
    * the launchd token, if you use the recovery scheduler.
+7. **Re-import the n8n workflow** when `n8n/workflows/daily-discovery.json` changed (Phase B
+   did): [SCHEDULER.md](SCHEDULER.md#re-importing-after-phase-b-decision-queue-and-funnel).
 
 If step 4 fails, the API stays down and refuses to start on a half-migrated schema. Restore the
 backup ([Restoring a backup](#restoring-a-backup)), or fix the cause and run step 4 again.
@@ -77,6 +91,7 @@ backup ([Restoring a backup](#restoring-a-backup)), or fix the cause and run ste
 | --- | --- | --- |
 | `20261204_04` | Adds `employer_identity_links` and `email_dispatches`. Both have CHECK constraints on kind, status, basis and dispatch state. Foreign keys use `ON DELETE RESTRICT`: the derived-board → parent link, and dispatch → application. A partial unique index allows one active dispatch per packet. | Renames both tables to `archived_20261204_04_*`. Refuses while any dispatch is reserved, dispatching or uncertain, or any packet is `SENDING`/`SEND_UNCERTAIN` (older code could not reconcile them). |
 | `20261206_06` | Adds `email_dispatch_events` (append-only hand-off, outcome, recovery and resolution evidence). Two SQLite triggers refuse `UPDATE` and `DELETE`. A partial unique index allows one hand-off row per dispatch. A foreign key to the dispatch uses `ON DELETE RESTRICT`. No existing table, column or row changes. Older dispatches have no hand-off rows; any of them left `dispatching` becomes `SEND_UNCERTAIN` on recovery, never `APPROVED`. | Renames the table to `archived_20261206_06_email_dispatch_events`; the rows and their triggers are kept. Refuses while any dispatch is reserved, dispatching or uncertain, or any packet is `SENDING`/`SEND_UNCERTAIN`: 08fc5e6 recovers a `dispatching` row without a marker file as "not sent" (the double-send defect). |
+| `20261207_07` | Adds `posting_claims` (one active claim per canonical posting and per packet, partial unique indexes), `application_attempts` (one active attempt per packet and per posting; CHECK constraints on the state and on a recorded hand-off time) and `application_attempt_events` (append-only; two SQLite triggers refuse `UPDATE` and `DELETE`). Foreign keys use `ON DELETE RESTRICT`. No existing table, column or row changes. Packets prepared by older code have no claim until they are prepared again or an attempt is reserved. | Renames the three tables to `archived_20261207_07_*`; rows and triggers are kept. Refuses while any attempt is reserved, handed off, awaiting owner confirmation or uncertain: older code has no record that you may have submitted. |
 | `20261205_05` | Adds `api_credentials` and `api_tokens`. Re-keys `company_key` in `company_research`, `contacts`, `contact_forms` and `ats_boards` with the collision-resistant key: `"A B"` ≠ `"AB"`. Each row's old key is stored in `company_key_migration_20261205_05`. A row whose new key would collide inside a unique constraint gets `<key>#<table>-<id>`; rows are never merged or dropped. | Restores every old key exactly. Renames the auth tables to `archived_20261205_05_*`. On re-upgrade, every restored session and ticket is revoked, so a rollback can never revive a login. |
 
 * `20261204_04` was revised before release; it exists only on the unmerged
@@ -100,7 +115,8 @@ the code you start.
 | `main` 5cc8236 (Phase 2) | `20261202_03` | **None.** Any process that reaches port 8000, and any container on the compose network (n8n, dashboard), can read the private data and call every route. Its container also runs `alembic upgrade head` on every start. | **No, never.** |
 | Branch commits before 08fc5e6 (b28c927, 8d1d759, 22f9219) | `20261204_04` | **None.** | **No, never.** |
 | 08fc5e6 | `20261205_05` | Owner password and scoped tokens; global login lockout. | Yes, but only with `EMAIL_SEND_ENABLED=false`. Its crash recovery can resend an email whose marker file was lost. |
-| This release | `20261206_06` | Owner password and scoped tokens; per-source login throttling. | Yes. |
+| dc86000 | `20261206_06` | Owner password and scoped tokens; per-source login throttling. | Yes. It has no attempt ledger and no posting dedup; its form assistant can still submit when `AUTO_SUBMIT_ENABLED=true` (keep it false). |
+| This release (Phase B) | `20261207_07` | As dc86000; owner-only decision-queue routes. | Yes. |
 
 ## Rolling back
 
@@ -132,8 +148,36 @@ Stop, and do not continue, if any of these holds:
 6. A re-upgrade reports that both a table and its archive exist. That needs a manual decision.
 7. After restoring a backup, `dispatch_handoff/` contains marker files. Resolve them first
    ([After restoring a backup](#after-restoring-a-backup)).
+8. An application attempt is reserved, handed off, awaiting your confirmation or uncertain.
+   Resolve it in the dashboard first; the `20261207_07` downgrade also refuses.
 
-### Procedure A (preferred): back to 08fc5e6, schema `20261205_05`
+### Procedure P (first choice after Phase B): back to dc86000, schema `20261206_06`
+
+1. Resolve in-flight sends and attempts (stop conditions 1 and 8).
+2. Stop n8n, the dashboard and the API, and back up in a one-off container (procedure A,
+   steps 2 and 3).
+3. Rehearse on a copy of that backup:
+   ```bash
+   cp data/private/backups/<file> /tmp/phase-b-rehearsal.sqlite3
+   DATABASE_URL=sqlite:////tmp/phase-b-rehearsal.sqlite3 .venv/bin/alembic downgrade 20261206_06
+   DATABASE_URL=sqlite:////tmp/phase-b-rehearsal.sqlite3 .venv/bin/alembic current      # 20261206_06
+   DATABASE_URL=sqlite:////tmp/phase-b-rehearsal.sqlite3 .venv/bin/alembic upgrade head # archives restored
+   rm /tmp/phase-b-rehearsal.sqlite3
+   ```
+4. Downgrade the live database **with the current code**:
+   ```bash
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose run --rm --no-deps api alembic downgrade 20261206_06
+   LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose run --rm --no-deps api alembic current
+   ```
+   It must print `20261206_06`.
+5. Keep `AUTO_SUBMIT_ENABLED=false` (dc86000's assistant has a submit path). Check out dc86000,
+   build, start the API and dashboard, and import dc86000's `n8n/workflows/daily-discovery.json`
+   before starting n8n (the Phase B workflow calls `/api/v1/funnel`, which dc86000 lacks).
+
+The `archived_20261207_07_*` tables stay in the database; deploying Phase B again restores them.
+Packets you confirmed as submitted keep their `SUBMITTED` status and `result.submission` record.
+
+### Procedure A: back to 08fc5e6, schema `20261205_05`
 
 1. Resolve in-flight sends (stop condition 1).
 2. Stop everything that talks to the API:

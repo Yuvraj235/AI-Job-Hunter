@@ -6,7 +6,7 @@ YUVRAJ AI JOB HUNTER is a local-first job discovery and application-preparation 
 
 ## Non-negotiable safety rules
 
-- Keep `DRY_RUN=true`, `AUTO_SUBMIT_ENABLED=false`, `EMAIL_SEND_ENABLED=false`, `CONTACT_FORM_SUBMIT_ENABLED=false`, `FOLLOW_UP_SEND_ENABLED=false`, `RELOCATION_ENABLED=false`, `ENGLISH_ONLY=true` and `OUTBOUND_APPROVAL_REQUIRED=true` by default.
+- Keep `DRY_RUN=true`, `AUTO_SUBMIT_ENABLED=false`, `ASSISTED_SUBMIT_ENABLED=false`, `EMAIL_SEND_ENABLED=false`, `CONTACT_FORM_SUBMIT_ENABLED=false`, `FOLLOW_UP_SEND_ENABLED=false`, `RELOCATION_ENABLED=false`, `ENGLISH_ONLY=true` and `OUTBOUND_APPROVAL_REQUIRED=true` by default.
 - Every external action must go through `job_hunter.permissions.PermissionGuard` (`check`/`require`) with the item's content hash. Record success only after confirmation (Gmail `SENT` label, employer confirmation page).
 - The candidate stays in India. Eligibility uses the taxonomy ELIGIBLE_CONFIRMED / ELIGIBLE_CONTRACTOR / ELIGIBLE_EOR / INELIGIBLE / UNKNOWN_REQUIRES_REVIEW with quote, URL, confidence and date; a match score never overrides eligibility.
 - Tailored CVs may only reorder and select existing CV content; `cv_tailor.verify_tailored_cv` must pass. Outreach must quote verified company evidence; `writing.check_claims` must pass.

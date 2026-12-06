@@ -7,9 +7,11 @@ For each discovered AI/ML role the pipeline researches the employer, verifies In
 1. **Official channel.** If the listing came from an aggregator, the system looks for the same vacancy on the employer's own public ATS board (Greenhouse, Lever, Ashby, SmartRecruiters, Workable, Personio). Boards already linked to the company (from its website or an earlier match) are checked first, then boards named after the company (e.g. `johnsnow`, `johnsnowlabs`). A posting is accepted only on the same title; a title that differs only by arrangement words or pay ("- Fully Remote | $85/hr") is accepted only when exactly one posting on the board fits; places are never ignored. Where the board reports an employer name (SmartRecruiters, Workable, Personio) it must match the company. Misses are rechecked after 3 days (`OFFICIAL_LOOKUP_RETRY_DAYS`); unreachable boards are retried on the next scan; at most `OFFICIAL_LOOKUP_BUDGET` lookups run per scan. The employer's own location and text then replace the aggregator's and eligibility is re-judged. (Live result on 2 Dec 2026: of 5 aggregator listings matched this way, only 1 was really open to India.)
 2. **Tailored CV** (`tailored_cvs/job_<id>/…pdf|docx|md` in the private volume): skills, bullets and projects reordered for the role; nothing added or removed; a truth check proves every line comes from your CV. The original CV is never changed.
 3. **Cover letter** quoting one verified sentence from the employer's own posting or site (with its URL) plus one or two verbatim CV highlights. Your role title, location and degree come only from the CV or from facts you confirmed yourself (a city that is in neither is written as "India", your stated base).
-4. **Answers**: name, email, phone, location, links, "willing to relocate: No", "remote from India". Each value carries its provenance: `cv` (read from the CV text) or `candidate_confirmed` (you confirmed it, see below). Nothing else is used: no default city, no configured GitHub/portfolio link, and the LinkedIn/GitHub reference notes are stored as `unverified` and never enter candidate materials. Visa, salary, notice period, start date and years of experience are left blank on purpose — answer them yourself.
+4. **Answers**: name, email, phone, location, links, "willing to relocate: No", "remote from India". Each value carries its provenance: `cv` (read from the CV text) or `candidate_confirmed` (you confirmed it, see below). Nothing else is used: no default city, no configured GitHub/portfolio link, and the LinkedIn/GitHub reference notes are stored as `unverified` and never enter candidate materials. Visa, salary, notice period, start date and years of experience are left blank unless you saved an answer for them in the dashboard (**Decision queue → Missing answers → remember**); a saved answer carries the provenance `candidate_confirmed`.
 5. **Truth check.** The cover letter, every pre-filled answer, the tailored CV (header, summary, roles, skills, education, publications, achievements) and every recruiter email are checked line by line. A line must be a fixed template line, a verbatim CV highlight or a verified company quote; anything else is flagged, in the first person ("I led…") or the third person ("Test Candidate has…", "He holds…"). Any unsupported claim blocks the packet (`blocked_truth_check`); nothing is stored.
-6. Status `AWAITING_APPROVAL`. Nothing has been sent.
+6. **Employer questions (Greenhouse).** For a Greenhouse posting the employer's own application questions are fetched from the public job-board API and each is mapped to a verified fact, a saved answer or your answer for this packet, with its provenance. Fields differ per posting, so nothing is assumed. A question that is required and unanswered, ambiguous (an option that does not match exactly) or unsupported is listed in `answers["_ats_form"].blocking`; consent and demographic questions are left for you to answer on the form. The question set is part of the approved content hash.
+7. **One packet per posting.** The application URL is reduced to a canonical posting key (`ats:greenhouse:<board>:<id>`, or the host, path and identifying query parameters). If another packet already holds that posting, the job is marked `duplicate` with the holder recorded in `metadata.duplicate_posting`, and no second packet is prepared.
+8. Status `AWAITING_APPROVAL`. Nothing has been sent.
 
 ## Gates before any packet (P0 hardening, Dec 2026)
 
@@ -112,21 +114,48 @@ curl -s -X POST http://localhost:8000/api/v1/profile/confirmed-facts \
 
 Links must be https (`linkedin`, `github`, `website`, `portfolio`). An empty value withdraws a confirmation. The values are stored locally with `confirmed_by: local_user` and a timestamp, an audit event is written, and nothing is transmitted. Re-importing the CV keeps your confirmations.
 
-## What you do
+## What you do (dashboard, no curl)
 
-1. Dashboard → **Applications & outreach** → open the packet. Read the cover letter, answers, evidence and the tailored CV (download PDF/DOCX/MD).
-2. Either:
-   * **Apply yourself**: open the employer page, apply, then record **Record an outcome → SUBMITTED** on the job (prevents duplicates and starts follow-up tracking); or
-   * **Use the form assistant** on your Mac (visible browser):
-     ```bash
-     .venv/bin/python scripts/form_assist.py --application-id <ID> --cv data/private/tailored_cvs/<file>.pdf
-     ```
-     It opens the official page and pre-fills verified text fields. It does not select or upload a CV until the exact submission approval passes; the CV bytes must match the packet's tailored attachment. It takes a screenshot to `data/private/evidence/forms/` and stops at CAPTCHAs, logins or unanswered required questions so you can finish by hand. It never ticks consent boxes or substitutes the original CV. See `docs/CONTACT_FORM_AUTOMATION.md`.
-3. If a strong, eligible job has no verified employer page, open the source listing, follow it to the employer's own application page and paste that URL into **Employer's application URL** on the job. Job boards, LinkedIn and Indeed are refused.
+Everything below happens in the dashboard (`http://127.0.0.1:8501`, signed in as the owner). Each button calls the authenticated API with your owner session; service tokens (n8n, the form assistant) cannot use these owner-only routes.
 
-## Automated submission (implemented, disabled)
+**Decision queue** tab, top to bottom:
 
-`scripts/form_assist.py --application-id <ID> --submit` clicks submit only if the API's permission guard allows it: `DRY_RUN=false`, `AUTO_SUBMIT_ENABLED=true`, emergency stop off, daily cap not reached, and your approval of that exact packet (**Approve this exact content**). The result becomes `SUBMITTED` only when the employer page shows a confirmation; otherwise it is `submit_unconfirmed` and you check manually. LinkedIn/Indeed automation, CAPTCHA/MFA bypass and unrelated forms are never used.
+1. **Employer identity.** Strong matches blocked only because the employer is unverified, grouped by company, with the claimed domains, candidate URLs and evidence. Paste the employer's own careers or ATS URL, tick the confirmation box and **Confirm employer**; the affected jobs are re-checked and, if every gate now passes, a packet is prepared. **Revoke** (under *Verified employers*) undoes a confirmation: that employer's unsent packets are withdrawn (`DISMISSED`, approvals revoked) and its jobs return to review.
+2. **Eligibility review.** Jobs with `UNKNOWN_REQUIRES_REVIEW` or low-confidence India evidence, with the quote, URL and reasons. You can **Re-check**, **Snooze** or **Dismiss**; the queue never loosens a gate, so an unknown stays out of the application queue until evidence is found.
+3. **Packets ready for review.** Cover letter, answers with provenance, employer questions and the tailored CV. **Approve this exact content** is disabled while a question still blocks.
+4. **Missing answers.** The employer's unanswered or ambiguous questions per packet. Answer them here (option questions offer the employer's exact options); tick *remember* to reuse an answer for later packets. Changing an answer changes the content hash, so an approved packet returns to `AWAITING_APPROVAL`.
+5. **Awaiting submission.** Approved packets on the employer's official page, with the preview and assist commands.
+6. **Attempts.** Owner-assisted attempts that were handed to you, uncertain attempts, and failed or manual-action packets. Resolve each with **I submitted it** or **I did not submit it**.
+
+The **Funnel** tab shows where discovered jobs stop (duplicate, closed, unverified employer, India-ineligible, unknown eligibility, experience policy, strong match, packets prepared, awaiting approval) from the recorded gate evidence. The categories overlap; nothing in the funnel changes a gate.
+
+If a strong, eligible job has no verified employer page, open the source listing, follow it to the employer's own application page and paste that URL into **Employer's application URL** on the job. Job boards, LinkedIn and Indeed are refused.
+
+### Applying
+
+* **Yourself:** open the employer page, apply, then record **Record an outcome → SUBMITTED** on the job (prevents duplicates and starts follow-up tracking).
+* **Preview with the form assistant** (no submission possible):
+  ```bash
+  .venv/bin/python scripts/form_assist.py --application-id <ID>
+  ```
+  It opens the official page in a visible browser, fills verified values and approved answers, blocks every outgoing request, disables the submit buttons and uploads nothing. Owner-only fields (consent, demographics) are listed for you. See `docs/CONTACT_FORM_AUTOMATION.md`.
+
+## Owner-assisted submission (implemented, disabled)
+
+`scripts/form_assist.py --application-id <ID> --assist --cv <approved CV>` is the only path toward an employer form. **The system never clicks Submit**; you do. It needs `ASSISTED_SUBMIT_ENABLED=true`, `DRY_RUN=false`, the emergency stop off, the daily cap not reached and your approval of that exact packet. The submission ledger then enforces:
+
+| Rule | How |
+|---|---|
+| Canonical posting | One active claim per posting key; a second packet for the same posting is refused (`duplicate_posting`). |
+| Reservation before any action | A durable attempt row (`reserved`) is written before the form is touched; any stop before the hand-off releases it. |
+| Vacancy re-check | The posting is re-verified as open within 15 minutes before the reservation and again at the hand-off. |
+| Exact content | The reservation and hand-off compare the packet's content hash with the approved hash. |
+| Hand-off before upload | The hand-off is committed before the CV is uploaded or the form is given to you. |
+| Uncertain is terminal for retries | A hand-off whose lease expires (crash, closed window) becomes `uncertain`. It blocks any new attempt for that packet and posting until you resolve it. |
+| Owner confirmation | Only **I submitted it** in the dashboard marks the packet SUBMITTED, with an audit record of who confirmed it, when, the attempt and the page evidence. **I did not submit it** revokes the approval. |
+| Emergency stop / withdrawal | Release a reserved attempt; a handed-off attempt is marked for your resolution (it may already have been submitted). |
+
+With the default settings the API refuses to reserve, so only preview runs. LinkedIn/Indeed automation, CAPTCHA/MFA bypass and unrelated forms are never used.
 
 ## Outreach emails
 

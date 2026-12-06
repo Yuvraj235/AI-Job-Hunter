@@ -18,6 +18,22 @@ from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from job_hunter.application_attempts import (
+    POST_HANDOFF_STATES,
+    AttemptRefused,
+    active_attempt,
+    ats_blocking,
+    attempt_events,
+    attempt_payload,
+    attempts_for,
+    handoff_attempt,
+    record_attempt_outcome,
+    recover_stale_attempts,
+    release_attempt,
+    reserve_attempt,
+    resolve_attempt,
+)
+from job_hunter.ats_adapters import match_option, refresh_ats_form, saved_answer_key
 from job_hunter.auth import (
     HostOriginGuard,
     authorize,
@@ -29,6 +45,7 @@ from job_hunter.auth import (
 from job_hunter.auth import register_routes as register_auth_routes
 from job_hunter.config import get_settings
 from job_hunter.database import get_session, init_db
+from job_hunter.decisions import build_decision_queue, build_funnel
 from job_hunter.email_dispatch import (
     EMAIL_CHANNELS,
     PRE_DISPATCH_STATUSES,
@@ -88,18 +105,29 @@ from job_hunter.schemas import (
     ELIGIBLE_STATUSES,
     ApplicationReviewRequest,
     ApprovalRequest,
+    AttemptOutcomeRequest,
+    AttemptReserveRequest,
+    AttemptResolveRequest,
+    AttemptTokenRequest,
+    JobDecisionRequest,
     JobSummary,
+    PacketAnswersUpdate,
     PipelineStatusUpdate,
     SafetyControls,
     ScanRequest,
     ScanResponse,
     normalize_eligibility,
 )
-from job_hunter.sources import NOT_IMPLEMENTED_SOURCES, SOURCE_REGISTRY
+from job_hunter.sources import (
+    NOT_IMPLEMENTED_SOURCES,
+    SOURCE_REGISTRY,
+    detect_ats,
+    extract_posting_id,
+    verify_vacancy,
+)
 from job_hunter.statuses import (
     ApplicationStatus,
     InvalidTransition,
-    PipelineStatus,
     record_transition,
     transition_application,
     transition_job,
@@ -149,6 +177,7 @@ def system_status(session: SessionDep):
         "profile_imported": bool(profile and profile.resume_hash),
         "dry_run": settings.dry_run,
         "auto_submit_enabled": settings.auto_submit_enabled,
+        "assisted_submit_enabled": settings.assisted_submit_enabled,
         "email_send_enabled": settings.email_send_enabled,
         "contact_form_submit_enabled": settings.contact_form_submit_enabled,
         "follow_up_send_enabled": settings.follow_up_send_enabled,
@@ -1063,6 +1092,7 @@ def safety_controls(session: SessionDep):
     return SafetyControls(
         dry_run=settings.dry_run,
         auto_submit_enabled=settings.auto_submit_enabled,
+        assisted_submit_enabled=settings.assisted_submit_enabled,
         email_send_enabled=settings.email_send_enabled,
         contact_form_submit_enabled=settings.contact_form_submit_enabled,
         follow_up_send_enabled=settings.follow_up_send_enabled,
@@ -1291,6 +1321,9 @@ def get_application(application_id: int, session: SessionDep):
             else None
         ),
         "content_sha256": content_hash,
+        "ats_form": dict((application.answers or {}).get("_ats_form") or {}),
+        "attempts": [attempt_payload(row, events=attempt_events(session, row.id))
+                     for row in attempts_for(session, application.id)],
         "approvals": [
             {"action": row.action, "decision": row.decision, "created_at": row.created_at.isoformat(),
              "content_matches": row.content_sha256 == content_hash, "note": row.note}
@@ -1338,6 +1371,15 @@ def approve_application(application_id: int, request: ApprovalRequest, session: 
         result = dict(application.result or {})
         if request.decision != "approved" and application.status in in_flight_or_sent:
             return "withdraw"  # decided under the lock, so a racing reservation is never missed
+        attempt = active_attempt(session, application_id)
+        if attempt is not None and attempt.state in POST_HANDOFF_STATES:
+            return HTTPException(status_code=409, detail=(
+                f"The form was handed to you (attempt {attempt.state}); it may have been submitted. Record "
+                "whether you submitted it in the decision queue first."))
+        if attempt is not None and request.decision != "approved":
+            return "withdraw"  # a reservation not yet handed over is cancelled by the withdrawal
+        if attempt is not None:
+            return HTTPException(status_code=409, detail="An application attempt is in progress for this packet.")
         if application.status == "DISMISSED" or result.get("withdrawn_by_system"):
             return HTTPException(
                 status_code=409,
@@ -1348,6 +1390,10 @@ def approve_application(application_id: int, request: ApprovalRequest, session: 
         gates = dict((application.job.metadata_json or {}).get("application_gates") or {}) if application.job else {}
         if request.decision == "approved" and gates.get("decision") == "reject":
             return HTTPException(status_code=409, detail="The job now fails a hard application gate; it cannot be approved.")
+        if request.decision == "approved" and (blocking := ats_blocking(application)):
+            return HTTPException(status_code=409, detail=(
+                "Answer the employer's required questions first (decision queue → missing answers): "
+                + "; ".join(blocking[:10])))
         content_hash = _application_content_hash(application, session)
         try:
             if request.decision == "approved":
@@ -1409,25 +1455,16 @@ def record_form_result(application_id: int, session: SessionDep, result: dict = 
         "captcha_detected", "submitted", "confirmation_evidence", "blocked_reasons", "manual_completion_url",
         "started_at", "completed_at",
     )}
+    if status == "submitted_confirmed" or result.get("submitted"):
+        # The assistant never submits, and a submission is never recorded from its report: the
+        # owner records it through the attempt ledger (decision queue → resolve).
+        raise HTTPException(status_code=409, detail=(
+            "Submissions are recorded only by the owner (decision queue). The form assistant stops before Submit."))
     data = dict(application.result or {})
     data.setdefault("form_runs", []).append(summary)
     application.result = data
-    kind = "contact_form" if application.channel not in {"official_application_url"} else "application"
-    action = OutboundAction.CONTACT_FORM_SUBMIT if kind == "contact_form" else OutboundAction.APPLICATION_SUBMIT
     try:
-        if status == "submitted_confirmed" and result.get("submitted"):
-            decision = PermissionGuard(get_settings(), session).check(
-                action, entity_type="application", entity_id=application.id,
-                content_hash=_application_content_hash(application, session),
-            )
-            if not decision.allowed:
-                raise HTTPException(status_code=403, detail={"blocked": decision.reasons})
-            transition_application(session, application, ApplicationStatus.SUBMITTED,
-                                   reason="Employer form confirmed the submission.", actor=kind)
-            application.submitted_at = datetime.now(UTC)
-            transition_job(session, application.job, PipelineStatus.SUBMITTED,
-                           reason="Application submitted through the official form.", actor=kind)
-        elif status in {"manual_action_required", "prefilled_awaiting_approval", "submit_unconfirmed"}:
+        if status in {"manual_action_required", "prefilled_awaiting_approval", "submit_unconfirmed"}:
             if application.status in {"AWAITING_APPROVAL", "APPROVED"} and status == "manual_action_required":
                 transition_application(session, application, ApplicationStatus.MANUAL_ACTION_REQUIRED,
                                        reason="Form needs manual completion (CAPTCHA, login or unresolved fields).",
@@ -1926,3 +1963,237 @@ async def recheck_job(job_id: int, session: SessionDep):
         "application_url": job.application_url,
         "applications": [{"id": a.id, "channel": a.channel, "status": a.status} for a in job.applications],
     }
+
+
+# --------------------------------------------------------------------------- Phase B
+def _actor(request: Request) -> str:
+    principal = current_principal(request)
+    return principal.actor if principal is not None else "local_user"
+
+
+def _attempt_http(exc: AttemptRefused) -> HTTPException:
+    status = 404 if exc.code == "not_found" else 409
+    return HTTPException(status_code=status, detail={"code": exc.code, "reasons": exc.reasons})
+
+
+@app.get("/api/v1/decisions")
+def decision_queue(session: SessionDep):
+    """Everything waiting for the owner, with evidence and blocking reasons (read-only)."""
+    return build_decision_queue(session)
+
+
+@app.get("/api/v1/funnel")
+def eligibility_funnel(session: SessionDep, days: int | None = Query(default=None, ge=1, le=3650)):
+    """Where discovered jobs stop, from the recorded gate evidence, plus decision counts only."""
+    funnel = build_funnel(session, days=days)
+    funnel["decisions"] = build_decision_queue(session)["counts"]
+    return funnel
+
+
+@app.post("/api/v1/jobs/{job_id}/decision")
+def record_job_decision(job_id: int, request: JobDecisionRequest, session: SessionDep):
+    """Dismiss or snooze a job in the decision queue. No gate, score or eligibility changes."""
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    now = datetime.now(UTC)
+    metadata = dict(job.metadata_json or {})
+    if request.decision == "clear":
+        metadata.pop("owner_decision", None)
+    else:
+        metadata["owner_decision"] = {
+            "decision": request.decision, "note": request.note, "at": now.isoformat(timespec="seconds"),
+            "until": (now + timedelta(days=request.days)).isoformat(timespec="seconds")
+            if request.decision == "snooze" else "",
+        }
+    job.metadata_json = metadata
+    session.add(AuditEvent(event_type="job_decision_recorded", entity_type="job", entity_id=str(job_id),
+                           details={"decision": request.decision, "note": request.note[:200]}))
+    session.commit()
+    return {"id": job_id, "owner_decision": metadata.get("owner_decision") or {}}
+
+
+@app.post("/api/v1/applications/{application_id}/answers")
+def answer_packet_questions(application_id: int, request: PacketAnswersUpdate, session: SessionDep):
+    """The owner answers a packet's employer questions (only questions the form actually asks).
+
+    The answers become part of the packet's content hash: an approved packet whose answers change
+    returns to AWAITING_APPROVAL and needs a fresh approval. ``remember`` also saves an answer for
+    reuse on later packets (never for demographic or consent questions).
+    """
+    application = _application_or_404(session, application_id)
+    if application.channel != "official_application_url":
+        raise HTTPException(status_code=409, detail="Only official application packets have employer questions.")
+    form = dict((application.answers or {}).get("_ats_form") or {})
+    questions = {str(item.get("field")): item for item in form.get("questions") or [] if isinstance(item, dict)}
+    if not questions:
+        raise HTTPException(status_code=409, detail="This packet has no fetched employer questions to answer.")
+    unknown = sorted(set(request.answers) - set(questions))
+    if unknown:
+        raise HTTPException(status_code=422, detail=f"Not questions on this form: {', '.join(unknown[:10])}.")
+    if set(request.remember) - set(request.answers):
+        raise HTTPException(status_code=422, detail="Only answers given in this request can be remembered.")
+    cleaned: dict[str, str] = {}
+    for field, value in request.answers.items():
+        value = " ".join(str(value).split()) if questions[field].get("type") != "textarea" else str(value).strip()
+        if len(value) > 4000:
+            raise HTTPException(status_code=422, detail=f"The answer to {field} is too long.")
+        options = list(questions[field].get("options") or [])
+        if value and options:
+            option = match_option(value, options)
+            if option is None:
+                raise HTTPException(status_code=422, detail=f"{field} must be one of: {', '.join(options[:20])}.")
+            value = option
+        cleaned[field] = value
+    personal = sorted(field for field in cleaned if questions[field].get("concept") in {"demographic", "consent"})
+    if personal:
+        raise HTTPException(status_code=422, detail=(
+            "Demographic and consent questions are answered only by you, on the employer's form: "
+            + ", ".join(personal[:10])))
+
+    def work():
+        locked = locked_application(session, application_id)
+        if locked.status not in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
+            return HTTPException(status_code=409, detail=f"The packet is {locked.status}; its answers cannot change.")
+        if active_attempt(session, application_id) is not None:
+            return HTTPException(status_code=409, detail="An application attempt is in progress for this packet.")
+        before = _application_content_hash(locked, session)
+        answers = dict(locked.answers or {})
+        owner = {**dict(answers.get("_ats_owner_answers") or {}), **cleaned}
+        owner = {field: value for field, value in owner.items() if value}
+        record = session.get(CandidateProfile, 1)
+        profile = dict(record.payload or {}) if record else {}
+        if request.remember and record is not None:
+            confirmed = dict(profile.get("candidate_confirmed") or {})
+            saved = dict(confirmed.get("answers") or {})
+            for field in request.remember:
+                key = saved_answer_key(str(questions[field].get("concept") or ""), str(questions[field].get("label") or ""))
+                if cleaned[field]:
+                    saved[key] = cleaned[field]
+                else:
+                    saved.pop(key, None)
+            confirmed["answers"] = saved
+            confirmed["confirmed_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+            confirmed["confirmed_by"] = "local_user"
+            profile["candidate_confirmed"] = confirmed
+            record.payload = profile
+        if owner:
+            answers["_ats_owner_answers"] = owner
+        else:
+            answers.pop("_ats_owner_answers", None)
+        answers["_ats_form"] = refresh_ats_form(
+            form, profile, url=locked.application_url, owner_answers=owner, cover_letter=locked.cover_letter,
+            has_approved_cv=locked.tailored_cv_id is not None,
+        )
+        locked.answers = answers
+        changed = _application_content_hash(locked, session) != before
+        if changed and locked.status == "APPROVED":
+            transition_application(session, locked, ApplicationStatus.AWAITING_APPROVAL,
+                                   reason="Answers changed after approval; review and approve again.",
+                                   actor="local_user")
+            locked.authorized_at = None
+        session.add(AuditEvent(event_type="packet_answers_recorded", entity_type="application",
+                               entity_id=str(application_id),
+                               details={"fields": sorted(cleaned), "remembered": sorted(request.remember),
+                                        "content_changed": changed, "transmitted": False}))
+        return {"id": application_id, "status": locked.status, "ats_form": answers["_ats_form"],
+                "content_changed": changed}
+
+    outcome = run_locked(session, work)
+    if isinstance(outcome, HTTPException):
+        raise outcome
+    return outcome
+
+
+async def _recheck_vacancy(url: str) -> dict[str, str]:
+    """The posting's status from the provider's public API, immediately before an attempt."""
+    ats = detect_ats(url) if url else None
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    if not ats:
+        return {"status": "unknown", "checked_url": url, "checked_at": now,
+                "evidence": "No public ATS API for this application URL; the vacancy cannot be re-checked."}
+    try:
+        result = await verify_vacancy(ats[0], ats[1], url, extract_posting_id(ats[0], url))
+    except Exception as exc:  # noqa: BLE001 - an inconclusive check is "unknown", never "open"
+        result = {"status": "unknown", "checked_url": url, "evidence": type(exc).__name__}
+    return {**{key: str(value) for key, value in dict(result).items()}, "checked_at": now}
+
+
+@app.post("/api/v1/applications/{application_id}/attempts")
+async def reserve_application_attempt(application_id: int, request: AttemptReserveRequest, http: Request,
+                                      session: SessionDep):
+    """Reserve the packet's single owner-assisted attempt (form assistant, ``--assist``).
+
+    The vacancy is re-checked on the provider's public API first; the reservation then verifies
+    the approval of exactly ``content_sha256``, the switches and every ledger rule under a write
+    lock. Nothing is filled, uploaded or submitted by this call.
+    """
+    application = _application_or_404(session, application_id)
+    if application.channel != "official_application_url" or application.status != "APPROVED":
+        raise HTTPException(status_code=409, detail={"code": "not_approved", "reasons": [
+            f"The packet is {application.status}; only an approved official application can be filled."]})
+    vacancy = await _recheck_vacancy(application.application_url)
+    try:
+        return reserve_attempt(session, application_id, content_sha256=request.content_sha256, vacancy=vacancy,
+                               content_fn=_application_content_hash, actor=_actor(http))
+    except AttemptRefused as exc:
+        raise _attempt_http(exc) from exc
+
+
+@app.post("/api/v1/applications/{application_id}/attempts/handoff")
+async def handoff_application_attempt(application_id: int, request: AttemptTokenRequest, http: Request,
+                                      session: SessionDep):
+    """Commit the point of no return before the CV upload and the owner hand-off.
+
+    The vacancy is re-checked again here, immediately before the owner can submit."""
+    application = _application_or_404(session, application_id)
+    vacancy = await _recheck_vacancy(application.application_url)
+    try:
+        return handoff_attempt(session, application_id, request.reservation_token,
+                               content_sha256=request.content_sha256, vacancy=vacancy,
+                               content_fn=_application_content_hash, actor=_actor(http))
+    except AttemptRefused as exc:
+        raise _attempt_http(exc) from exc
+
+
+@app.post("/api/v1/applications/{application_id}/attempts/release")
+def release_application_attempt(application_id: int, request: AttemptTokenRequest, http: Request,
+                                session: SessionDep):
+    """Cancel a reservation that was never handed off (the assistant stopped before filling)."""
+    try:
+        return release_attempt(session, application_id, request.reservation_token,
+                               reason=request.reason or "Released by the form assistant.", actor=_actor(http))
+    except AttemptRefused as exc:
+        raise _attempt_http(exc) from exc
+
+
+@app.post("/api/v1/applications/{application_id}/attempts/outcome")
+def report_application_attempt_outcome(application_id: int, request: AttemptOutcomeRequest, http: Request,
+                                       session: SessionDep):
+    """What the assistant saw after the owner acted. Never records a submission."""
+    evidence = request.model_dump(exclude={"reservation_token", "confirmation_detected"})
+    try:
+        return record_attempt_outcome(session, application_id, request.reservation_token,
+                                      confirmation_detected=request.confirmation_detected,
+                                      evidence={key: value for key, value in evidence.items() if value},
+                                      actor=_actor(http))
+    except AttemptRefused as exc:
+        raise _attempt_http(exc) from exc
+
+
+@app.post("/api/v1/applications/{application_id}/attempts/resolve")
+def resolve_application_attempt(application_id: int, request: AttemptResolveRequest, http: Request,
+                                session: SessionDep):
+    """The owner records whether they submitted the handed-over form (owner-only)."""
+    _application_or_404(session, application_id)
+    try:
+        return resolve_attempt(session, application_id, outcome=request.outcome, note=request.note,
+                               actor=_actor(http))
+    except AttemptRefused as exc:
+        raise _attempt_http(exc) from exc
+
+
+@app.post("/api/v1/application-attempts/recover")
+def recover_application_attempts(session: SessionDep):
+    """Expire stale reservations; mark stale hand-offs uncertain (never retried)."""
+    return recover_stale_attempts(session)

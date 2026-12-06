@@ -4,7 +4,7 @@ The job hunter runs in Docker (OrbStack) on your Mac. It does **not** need Claud
 
 ## Primary: n8n (already active)
 
-Workflow **YUVRAJ AI JOB HUNTER — Daily Discovery** in local n8n (<http://localhost:5678>), cron `0 8 * * 1-5` in `Asia/Kolkata`. Verified: it ran on 2 Dec 2026 at 08:00 IST. Steps: authenticated API status → safety preflight (refuses to run if any outbound switch is on) → `POST /api/v1/scan` → stats → summary.
+Workflow **YUVRAJ AI JOB HUNTER — Daily Discovery** in local n8n (<http://localhost:5678>), cron `0 8 * * 1-5` in `Asia/Kolkata`. Verified: it ran on 2 Dec 2026 at 08:00 IST. Steps: authenticated API status → safety preflight (refuses to run if any outbound switch is on, including `ASSISTED_SUBMIT_ENABLED`) → `POST /api/v1/scan` → stats → decision funnel (`GET /api/v1/funnel?days=1`) → summary. n8n only schedules and reports: every eligibility, identity, packet and ledger decision is made by the API, and the summary points you to the dashboard **Decision queue**.
 
 The API adds every source in `DISCOVERY_DEFAULT_SOURCES` to the request, so the already-imported workflow uses the new sources without re-importing.
 
@@ -17,13 +17,35 @@ The API adds every source in `DISCOVERY_DEFAULT_SOURCES` to the request, so the 
 2. In n8n, open **Credentials → New → Header Auth** and name it exactly **Job Hunter API token**.
    * Name: `Authorization`
    * Value: `Bearer <token>`
-3. Import `n8n/workflows/daily-discovery.json` and publish it. Its three HTTP nodes refer to that
+3. Import `n8n/workflows/daily-discovery.json` and publish it. Its four HTTP nodes refer to that
    credential by name; the token is stored only in n8n's encrypted credential store, never in the
    workflow file.
 
 The preflight reads the safety switches from the authenticated `GET /api/v1/system/status`. The
 public `/api/v1/health` is now liveness only. A missing or revoked token makes the run fail at
 the first node, so nothing is scanned.
+
+### Re-importing after Phase B (decision queue and funnel)
+
+The Phase B workflow adds the **Read decision funnel** node and the `assistedSubmissionOff`
+preflight check. The existing credential keeps working; no new token or scope is needed (the
+funnel route needs `read`, which the n8n token already has).
+
+1. In n8n, open **YUVRAJ AI JOB HUNTER — Daily Discovery** and deactivate it.
+2. **⋯ → Import from File…** and choose `n8n/workflows/daily-discovery.json`, replacing the
+   workflow (same name and ID).
+3. Open each HTTP node (four) and check that **Credential for Header Auth** shows
+   **Job Hunter API token**. If n8n shows "Credential not found", select it from the list: an
+   import maps credentials by name, and a renamed credential is not matched.
+4. Save, run it once with **Run manually**, and check the last node's output: `preflight.status`
+   is `passed`, `safety.assisted_submit_enabled` is `false`, and `waiting_for_owner` shows the
+   decision-queue counts.
+5. Activate the workflow again.
+
+The token never needs the owner-only scopes. The workflow only calls `GET /system/status`,
+`POST /scan`, `GET /stats` and `GET /funnel` (`read` and `pipeline`); the tests assert that every
+HTTP node maps to a non-owner scope in `ROUTE_POLICY`. A token with more scopes than
+`read,pipeline` is not needed: rotate it if you created one.
 
 ## Recovery: launchd (optional, recommended)
 

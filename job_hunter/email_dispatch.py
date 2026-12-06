@@ -982,6 +982,18 @@ def withdraw_application(
                     "detail": f"The packet is {status}; it cannot be changed here."}
         if result_update:
             application.result = {**(application.result or {}), **result_update}
+        if application.channel not in EMAIL_CHANNELS:
+            # Owner-assisted application attempts: a reservation is cancelled; once the form was
+            # handed to the owner it may have been submitted, so the packet is left for the owner.
+            from job_hunter.application_attempts import withdraw_attempt_locked
+
+            attempt = withdraw_attempt_locked(session, application_id, reason=reason, actor=actor, now=now)
+            if attempt is not None and not attempt["prevented"]:
+                revoke(application)
+                application.authorized_at = None
+                _audit(session, "withdrawal_after_handoff", application_id, prevented=False, state=status,
+                       attempt_state=attempt["state"], actor=actor, reason=reason[:500])
+                return {"prevented": False, "state": status, "detail": attempt["detail"]}
         if status in PRE_DISPATCH_STATUSES and not application.sent_at:
             result = dict(application.result or {})
             if "human_review" in result:
@@ -1089,6 +1101,11 @@ def set_emergency_stop(
             for dispatch in session.scalars(select(EmailDispatch).where(EmailDispatch.state == "uncertain")).all():
                 if dispatch.application_id not in report["not_prevented"]:
                     report["not_prevented"].append(dispatch.application_id)
+            from job_hunter.application_attempts import stop_attempts_locked
+
+            stopped, handed_off = stop_attempts_locked(session, actor=actor, now=now)
+            report["prevented"].extend(stopped)
+            report["not_prevented"].extend(item for item in handed_off if item not in report["not_prevented"])
         session.add(AuditEvent(event_type="emergency_stop_changed", entity_type="setting", entity_id="emergency_stop",
                                details={"enabled": enabled, "actor": actor, "prevented": report["prevented"],
                                         "not_prevented": report["not_prevented"]}))
@@ -1096,8 +1113,9 @@ def set_emergency_stop(
 
     report = _locked(session, work)
     report["detail"] = (
-        "Emergency stop is on. Dispatches never handed to Gmail were cancelled; anything listed under "
-        "not_prevented may already be with Gmail (or has an unknown outcome) and cannot be recalled."
+        "Emergency stop is on. Dispatches never handed to Gmail and application attempts never handed to "
+        "you were cancelled; anything listed under not_prevented may already be with Gmail or submitted on "
+        "an employer form (or has an unknown outcome) and cannot be recalled."
         if enabled else "Emergency stop is off."
     )
     return report

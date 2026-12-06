@@ -133,6 +133,7 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("GET", "/api/v1/scheduler/status"): "read",
     ("GET", "/api/v1/llm/status"): "read",
     ("GET", "/api/v1/employers/identity"): "read",
+    ("GET", "/api/v1/funnel"): "read",  # counts only, no private data
     # The candidate's private data (and third parties' personal data).
     ("GET", "/api/v1/jobs/{job_id}"): "read_private",
     ("GET", "/api/v1/profile"): "read_private",
@@ -143,6 +144,7 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("GET", "/api/v1/contacts"): "read_private",
     ("GET", "/api/v1/follow-ups"): "read_private",
     ("GET", "/api/v1/workbook"): "read_private",
+    ("GET", "/api/v1/decisions"): "read_private",
     # Pipeline automation (never transmits anything outside the machine except permitted
     # public source fetches; sending is not reachable from these).
     ("POST", "/api/v1/scan"): "pipeline",
@@ -152,9 +154,16 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("POST", "/api/v1/follow-ups/run"): "pipeline",
     ("POST", "/api/v1/gmail/sync-replies"): "pipeline",
     ("POST", "/api/v1/email-dispatches/recover"): "pipeline",
+    ("POST", "/api/v1/application-attempts/recover"): "pipeline",
     # Form assistant.
     ("POST", "/api/v1/permissions/check"): "form_assist",
     ("POST", "/api/v1/applications/{application_id}/form-result"): "form_assist",
+    # Owner-assisted attempts: the assistant reserves, hands off, releases and reports what it
+    # saw. It can never record a submission; only the owner resolves an attempt.
+    ("POST", "/api/v1/applications/{application_id}/attempts"): "form_assist",
+    ("POST", "/api/v1/applications/{application_id}/attempts/handoff"): "form_assist",
+    ("POST", "/api/v1/applications/{application_id}/attempts/release"): "form_assist",
+    ("POST", "/api/v1/applications/{application_id}/attempts/outcome"): "form_assist",
     # Emergency stop: ON with safety:stop, OFF only with the owner's safety:resume.
     ("POST", "/api/v1/safety/emergency-stop"): _emergency_stop_scope,
     # Owner-only actions.
@@ -165,6 +174,9 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("POST", "/api/v1/applications/{application_id}/withdraw"): "review",
     ("POST", "/api/v1/jobs/{job_id}/status"): "review",
     ("POST", "/api/v1/jobs/{job_id}/official-url"): "review",
+    ("POST", "/api/v1/jobs/{job_id}/decision"): "review",
+    ("POST", "/api/v1/applications/{application_id}/answers"): "review",
+    ("POST", "/api/v1/applications/{application_id}/attempts/resolve"): "review",
     ("POST", "/api/v1/applications/{application_id}/approve"): "approve",
     ("POST", "/api/v1/applications/{application_id}/send-email"): "send",
     ("POST", "/api/v1/applications/{application_id}/reconcile-send"): "send",

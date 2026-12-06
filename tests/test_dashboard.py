@@ -45,6 +45,41 @@ RESPONSES = {
     "/api/v1/contacts": [], "/api/v1/contact-forms": [], "/api/v1/ats-boards": [],
     "/api/v1/sources/health": {"sources": [], "registry": {}, "not_implemented": {}},
     "/api/v1/tasks": [], "/api/v1/follow-ups": [],
+    "/api/v1/decisions": {
+        "counts": {"identity": 1, "eligibility": 1, "packets": 1, "missing_answers": 1, "awaiting_submission": 1,
+                   "attempts": 1},
+        "sections": {
+            "identity": [{"kind": "employer_identity", "company": "Example AI", "company_key": "exampleai",
+                          "jobs": [{"job_id": 1, "title": "AI Engineer", "score": 88, "company": "Example AI"}],
+                          "claimed_domains": ["example.ai"], "candidate_urls": ["https://example.ai"],
+                          "reasons": ["The employer's identity is not independently verified."],
+                          "identity": {"status": "unverified"}, "other_blockers": [], "note": "Check it."}],
+            "eligibility": [{"kind": "eligibility_review", "job_id": 1, "title": "AI Engineer", "company": "Example AI",
+                             "score": 88, "eligibility_status": "UNKNOWN_REQUIRES_REVIEW",
+                             "eligibility_confidence": 0.4, "eligibility_reason": "No India statement.",
+                             "eligibility_evidence": [], "india_check": {}, "reasons": ["India unknown"],
+                             "application_url": "https://jobs.ashbyhq.com/x/1", "note": "Never marked by hand."}],
+            "packets": [{"kind": "packet_review", "application_id": 5, "job_id": 1, "channel": "official_application_url",
+                         "status": "AWAITING_APPROVAL", "company": "Example AI", "title": "AI Engineer",
+                         "blocking_questions": [{"field": "question_1", "label": "Notice period?", "status": "missing"}]}],
+            "missing_answers": [{"kind": "missing_answers", "application_id": 5, "job_id": 1,
+                                 "channel": "official_application_url", "status": "AWAITING_APPROVAL",
+                                 "company": "Example AI", "title": "AI Engineer",
+                                 "blocking_questions": [{"field": "question_1", "label": "Notice period?",
+                                                         "status": "missing"}]}],
+            "awaiting_submission": [{"kind": "awaiting_submission", "application_id": 6, "company": "Example AI",
+                                     "title": "AI Engineer", "note": "Approved."}],
+            "attempts": [{"kind": "application_attempt", "application_id": 7, "company": "Example AI",
+                          "title": "AI Engineer", "note": "It may have been submitted.",
+                          "attempt": {"attempt": 1, "state": "uncertain", "handed_off_at": "2026-12-07T10:00:00+00:00",
+                                      "outcome": "no_confirmation", "evidence": {}, "vacancy_evidence": {},
+                                      "events": []}}],
+        },
+        "verified_employers": [],
+    },
+    "/api/v1/funnel": {"counts": {"discovered": 10, "duplicate": 1, "strong_match": 2}, "note": "Overlapping.",
+                       "detail": {"top_blocked_reasons": [["India work eligibility is not explicitly confirmed.", 4]]},
+                       "decisions": {}},
 }
 
 
@@ -117,3 +152,40 @@ def test_dashboard_signs_in_and_drops_an_expired_session(monkeypatch):
     assert not app.exception, app.exception
     assert logins and "api_token" not in app.session_state  # the 401 discarded the token
     assert any("expired" in item.value for item in app.warning)
+
+
+def _fake_get(url, params=None, timeout=None, headers=None):
+    path = "/" + url.split("/", 3)[3]
+    return httpx.Response(200, json=RESPONSES[path], request=httpx.Request("GET", url))
+
+
+def test_decision_queue_renders_and_owner_controls_use_the_owner_session(monkeypatch):
+    posts = []
+
+    def fake_post(url, json=None, params=None, headers=None, timeout=None):
+        posts.append((url.split("/api/v1", 1)[1], json, headers))
+        return httpx.Response(200, json={"resolved": True}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
+    app = streamlit_testing.AppTest.from_file(str(DASHBOARD), default_timeout=30)
+    app.session_state["api_token"] = TOKEN
+    app.run()
+    assert not app.exception, app.exception
+    labels = {metric.label for metric in app.metric}
+    for label in ("Employer identity", "Eligibility review", "Packets to review", "Missing answers",
+                  "Awaiting submission", "Failed / uncertain attempts", "Unverified employer", "Strong matches"):
+        assert label in labels
+    assert posts == []  # rendering never acts
+    # Confirming an employer stays disabled until the owner ticks their own confirmation.
+    confirm = next(button for button in app.button if button.label == "Confirm identity and re-check these jobs")
+    assert confirm.disabled
+    # Approval stays disabled while a required employer question is unanswered.
+    approve = next(button for button in app.button if button.key == "queue_approve_5")
+    assert approve.disabled
+    next(button for button in app.button if button.label == "I submitted it").click()
+    app.run()
+    assert not app.exception, app.exception
+    path, body, headers = posts[0]
+    assert path == "/applications/7/attempts/resolve" and body["outcome"] == "submitted"
+    assert headers == {"Authorization": f"Bearer {TOKEN}"}

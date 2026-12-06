@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `DRY_RUN` | true | Blocks every external action |
 | `AUTO_SUBMIT_ENABLED` | false | Employer application submission |
+| `ASSISTED_SUBMIT_ENABLED` | false | Reserving an owner-assisted attempt: the form assistant fills an approved packet, uploads the approved CV after the hand-off is recorded and hands the form to you. **The system never clicks Submit**; only your dashboard confirmation records a submission |
 | `EMAIL_SEND_ENABLED` | false | Sending approved emails (the app's own validated message; the Gmail draft is a preview) |
 | `CONTACT_FORM_SUBMIT_ENABLED` | false | Submitting employer contact/careers forms |
 | `FOLLOW_UP_SEND_ENABLED` | false | Sending follow-ups (also needs email sending) |
@@ -34,7 +35,8 @@ assert that every registered route is mapped.
 Owner-only scopes can never be given to a service token, and a tampered token row is filtered
 too:
 
-* `review` (edit/withdraw packets, profile, job outcomes);
+* `review` (edit/withdraw packets, profile, job outcomes, decision-queue answers and job
+  decisions, resolving an application attempt);
 * `approve`;
 * `send` (send, reconcile, resolve);
 * `identity` (confirm or revoke an employer);

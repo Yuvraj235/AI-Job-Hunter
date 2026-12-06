@@ -119,10 +119,10 @@ def test_approval_records_decision_but_submission_stays_blocked(db):
     assert result["status"] == "APPROVED"
     assert result["permission_now"]["allowed"] is False  # DRY_RUN / AUTO_SUBMIT still off
     assert any("DRY_RUN" in reason for reason in result["permission_now"]["reasons"])
-    # A confirmed form result is refused while the guard blocks submission.
+    # The form assistant can never record a submission (only the owner, through the attempt ledger).
     with pytest.raises(HTTPException) as error:
         api.record_form_result(packet.id, session, {"status": "submitted_confirmed", "submitted": True})
-    assert error.value.status_code == 403
+    assert error.value.status_code == 409
     session.refresh(packet)
     assert packet.submitted_at is None and packet.status == "APPROVED"
 

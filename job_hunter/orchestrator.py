@@ -36,6 +36,13 @@ from sqlalchemy.orm import Session, object_session
 from job_hunter.agents import AGENT_SERVICES
 from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.agents.contracts import CONTRACTS
+from job_hunter.application_attempts import active_claim, ensure_posting_claim
+from job_hunter.ats_adapters import (
+    adapter_for,
+    build_ats_form,
+    fetch_application_questions,
+    questions_from_form,
+)
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
 from job_hunter.domains import employer_key
@@ -65,6 +72,7 @@ from job_hunter.models import (
 from job_hunter.outreach_policy import outreach_block_reasons
 from job_hunter.permissions import PermissionGuard, active_approval_count
 from job_hunter.policy import is_confirmed_eligible
+from job_hunter.postings import canonical_posting_key
 from job_hunter.schemas import (
     AgentOutcome,
     AgentTaskMessage,
@@ -843,15 +851,17 @@ class PersistentOrchestrator:
                 "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
             },
         }
+        duplicate_posting = False
         if app.data.get("ready"):
             packet = await self._prepare_packet(job, profile, research, correlation_id)
+            duplicate_posting = packet.get("kept") == "duplicate_posting"
             if not packet.get("ready"):
                 # The packet itself failed (e.g. an unsupported claim): never leave one approvable.
                 app = AgentOutcome(status=TaskStatus.NEEDS_RESEARCH, data=packet, reason="Packet blocked.")
                 self._withdraw_stale_packets(job, list(packet.get("blocked_reasons") or ["Packet blocked."]))
         else:
             self._withdraw_stale_packets(job, app.data.get("blocked_reasons") or [])
-        if app.data.get("ready"):
+        if app.data.get("ready") or duplicate_posting:
             pass
         elif job.eligibility_status == "INELIGIBLE":
             job.status = "rejected"
@@ -899,6 +909,7 @@ class PersistentOrchestrator:
         if (
             eligible
             and app.data.get("ready")
+            and not duplicate_posting
             and app.data.get("application_status") != "daily_limit_reached"
             and capacity
             and not self._outreach_block_reasons(job, mode="vacancy")
@@ -964,6 +975,12 @@ class PersistentOrchestrator:
         existing = self.session.scalar(
             select(Application).where(Application.job_id == job.id, Application.channel == "official_application_url")
         )
+        posting_key = canonical_posting_key(job.application_url)
+        holder = active_claim(self.session, posting_key)
+        if holder is not None and (existing is None or holder.application_id != existing.id):
+            return self._mark_duplicate_posting(job, existing, holder, posting_key)
+        if existing is not None and job.metadata_json and (job.metadata_json or {}).get("duplicate_posting"):
+            job.metadata_json = {k: v for k, v in (job.metadata_json or {}).items() if k != "duplicate_posting"}
         system_withdrawn = existing is not None and existing.status == "DISMISSED" and bool(
             (existing.result or {}).get("withdrawn_by_system")
         )
@@ -980,6 +997,8 @@ class PersistentOrchestrator:
             job.status = "application_ready"
             if existing.status in {"AWAITING_APPROVAL", "APPROVED", "MANUAL_ACTION_REQUIRED"}:
                 self._set_pipeline(job, PipelineStatus.AWAITING_APPROVAL, "Packet still awaiting approval.", run_id)
+            if posting_key and existing.application_url == job.application_url:
+                ensure_posting_claim(self.session, existing, posting_key)  # packets prepared before claims existed
             return {"ready": True, "kept": existing.status}  # Never overwrite a packet awaiting approval.
         self._set_pipeline(job, PipelineStatus.PREPARATION_PENDING, "All preparation gates passed.", run_id)
         tailor = await self.run_agent(
@@ -1052,9 +1071,20 @@ class PersistentOrchestrator:
                 self.session, entity_type="application", entity_id=existing.id, from_status="",
                 to_status="DRAFT_READY", reason="Packet prepared.", actor="ApplicationAgent",
             )
+        previous_answers = dict(existing.answers or {})
         existing.application_url = job.application_url
         existing.cover_letter = str(packet.data.get("cover_letter") or "")
-        existing.answers = dict(packet.data.get("answers") or {})
+        answers = dict(packet.data.get("answers") or {})
+        owner_answers = dict(previous_answers.get("_ats_owner_answers") or {})
+        if owner_answers:
+            answers["_ats_owner_answers"] = owner_answers  # the owner's answers survive re-preparation
+        ats_form = await self._ats_form(job, profile, previous_answers, owner_answers=owner_answers,
+                                        cover_letter=existing.cover_letter, has_approved_cv=tailored_row is not None)
+        if ats_form:
+            answers["_ats_form"] = ats_form
+        existing.answers = answers
+        if posting_key:
+            ensure_posting_claim(self.session, existing, posting_key)
         existing.tailored_cv_id = tailored_row.id if tailored_row else None
         existing.resume_variant = (tailored_row.pdf_path or tailored_row.docx_path) if tailored_row else "original_cv"
         existing.next_action = "Review the packet, then approve submission or complete it manually."
@@ -1083,6 +1113,49 @@ class PersistentOrchestrator:
         job.rejection_reason = ""
         self.session.commit()
         return {"ready": True}
+
+    def _mark_duplicate_posting(
+        self, job: Job, existing: Application | None, holder: Any, posting_key: str
+    ) -> dict[str, Any]:
+        """Another packet already owns this employer posting: never prepare a second one."""
+        job.status = "duplicate"
+        job.rejection_reason = (
+            f"Same employer posting as job {holder.job_id} (packet {holder.application_id}); "
+            "only one application per posting."
+        )[:2000]
+        job.metadata_json = {
+            **(job.metadata_json or {}),
+            "duplicate_posting": {"posting_key": posting_key, "application_id": holder.application_id,
+                                  "job_id": holder.job_id},
+        }
+        if existing is not None:
+            withdraw_application(self.session, existing.id, reason=job.rejection_reason, actor="orchestrator",
+                                 only_if_status={"DRAFT_READY", "AWAITING_APPROVAL", "prepared", "draft_only"})
+        self.session.commit()
+        return {"ready": True, "kept": "duplicate_posting", "duplicate_of": holder.application_id}
+
+    async def _ats_form(self, job: Job, profile: dict[str, Any], previous_answers: dict[str, Any], *,
+                        owner_answers: dict[str, str], cover_letter: str, has_approved_cv: bool) -> dict[str, Any]:
+        """The employer's application questions (provider API) mapped to verified answers."""
+        url = job.application_url or ""
+        if adapter_for(url) is None:
+            return {}
+        previous = dict(previous_answers.get("_ats_form") or {})
+        try:
+            fetched = await fetch_application_questions(url)
+            status, questions, detail = fetched.status, fetched.questions, fetched.detail
+        except Exception as exc:  # noqa: BLE001 - a fetch failure must never break the scan
+            status, questions, detail = "unavailable", [], type(exc).__name__
+        fetched_at = ""
+        if status != "fetched" and previous.get("fetch_status") == "fetched":
+            # Keep the questions fetched earlier rather than forgetting them on a transient failure.
+            status, questions, fetched_at = "fetched", questions_from_form(previous), str(previous.get("fetched_at"))
+        form = build_ats_form(url, questions, profile, fetch_status=status, fetched_at=fetched_at,
+                              owner_answers=owner_answers, cover_letter=cover_letter,
+                              has_approved_cv=has_approved_cv)
+        if status != "fetched":
+            form["detail"] = detail or "The application questions could not be fetched; the form is checked live."
+        return form
 
     async def _prepare_outreach(
         self, job: Job, profile: dict[str, Any], research: dict[str, Any], correlation_id: UUID, *, mode: str

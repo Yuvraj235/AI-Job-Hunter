@@ -213,7 +213,8 @@ with st.sidebar:
         "\n".join(
             [
                 f"- Dry run: **{safety['dry_run']}**",
-                f"- Application submission: **{'enabled' if safety['auto_submit_enabled'] else 'off'}**",
+                f"- Automatic submission: **{'enabled' if safety['auto_submit_enabled'] else 'off'}**",
+                f"- Owner-assisted submission: **{'enabled' if safety.get('assisted_submit_enabled') else 'off'}**",
                 f"- Email sending: **{'enabled' if safety['email_send_enabled'] else 'off'}**",
                 f"- Contact-form submission: **{'enabled' if safety['contact_form_submit_enabled'] else 'off'}**",
                 f"- Follow-up sending: **{'enabled' if safety['follow_up_send_enabled'] else 'off'}**",
@@ -310,9 +311,314 @@ for start in range(0, len(metric_rows), 8):
         column.metric(label, value)
 
 tabs = st.tabs(
-    ["Jobs", "Applications & outreach", "Company research", "Contacts & forms", "Source health", "Agents", "Follow-ups"]
+    ["Decision queue", "Funnel", "Jobs", "Applications & outreach", "Company research", "Contacts & forms",
+     "Source health", "Agents", "Follow-ups"]
 )
-tab_jobs, tab_applications, tab_companies, tab_contacts, tab_sources, tab_agents, tab_followups = tabs
+(tab_decisions, tab_funnel, tab_jobs, tab_applications, tab_companies, tab_contacts, tab_sources, tab_agents,
+ tab_followups) = tabs
+
+
+def act(label: str, key: str, path: str, body: dict | None = None, *, success: str = "",
+        timeout: float = TIMEOUT, disabled: bool = False, button_type: str = "secondary") -> dict | None:
+    """One owner action button: POST to the authenticated API, show the outcome, refresh."""
+    if not st.button(label, key=key, disabled=disabled, type=button_type, use_container_width=True):
+        return None
+    try:
+        result = post(path, body, timeout=timeout)
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        st.error(error_detail(exc))
+        return None
+    st.session_state["decision_flash"] = success or "Done."
+    st.rerun()
+    return result
+
+
+def render_identity(item: dict, index: int) -> None:
+    jobs_text = ", ".join(f"#{job['job_id']} {job['title']} ({job['score']})" for job in item["jobs"][:5])
+    with st.expander(f"{item['company']} — {len(item['jobs'])} strong job(s): {jobs_text}"):
+        st.caption(item.get("note", ""))
+        for reason in item.get("reasons", []):
+            st.warning(reason)
+        if item.get("other_blockers"):
+            st.caption("Other open checks: " + "; ".join(item["other_blockers"]))
+        st.markdown("**Claimed by the job sources (not proof):** " + (", ".join(item["claimed_domains"]) or "—"))
+        for url in item.get("candidate_urls", [])[:6]:
+            st.link_button(f"Open {url[:80]}", url)
+        url = st.text_input("Employer domain or ATS board URL to confirm", key=f"identity_url_{index}",
+                            value=(item.get("candidate_urls") or [""])[0])
+        confirmed = st.checkbox(f"I checked this myself: it belongs to {item['company']}", key=f"identity_ok_{index}")
+        if st.button("Confirm identity and re-check these jobs", key=f"identity_confirm_{index}",
+                     disabled=not (confirmed and url), type="primary", use_container_width=True):
+            try:
+                post("/api/v1/employers/identity/confirm",
+                     {"company": item["company"], "url": url, "confirmed": True, "note": "Confirmed in the decision queue."})
+                outcomes = [post(f"/api/v1/jobs/{job['job_id']}/recheck", timeout=SCAN_TIMEOUT) for job in item["jobs"]]
+                ready = sum(1 for row in outcomes if any(a.get("channel") == "official_application_url"
+                                                         for a in row.get("applications", [])))
+                st.session_state["decision_flash"] = (
+                    f"Identity confirmed for {item['company']}; re-checked {len(outcomes)} job(s), {ready} with a packet.")
+                st.rerun()
+            except LoginRequired:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                st.error(error_detail(exc))
+        st.dataframe(pd.DataFrame(item["jobs"]), use_container_width=True, hide_index=True)
+
+
+def render_revocable(employer: dict, index: int) -> None:
+    identity = employer.get("identity") or {}
+    links = [("domain", row["domain"]) for row in identity.get("domains", [])] + [
+        ("ats_board", f"{row['provider']}:{row['slug']}") for row in identity.get("boards", [])]
+    with st.expander(f"{employer['company']} — verified ({len(links)} link(s)); {len(employer['packets'])} open packet(s)"):
+        st.json({"domains": identity.get("domains", []), "boards": identity.get("boards", [])})
+        reason = st.text_input("Reason for revoking", key=f"revoke_reason_{index}")
+        for position, (kind, value) in enumerate(links):
+            act(f"Revoke {kind} {value}", f"revoke_{index}_{position}", "/api/v1/employers/identity/revoke",
+                {"company": employer["company"], "kind": kind, "value": value, "reason": reason or "Revoked by the owner."},
+                success=f"Revoked {value}; dependent packets were withdrawn.", disabled=not reason)
+
+
+def render_eligibility(item: dict) -> None:
+    job_id = item["job_id"]
+    with st.expander(f"#{job_id} {item['title']} — {item['company']} · score {item['score']} · "
+                     f"{item['eligibility_status']} ({item['eligibility_confidence']:.2f})"):
+        st.caption(item.get("note", ""))
+        st.write(item.get("eligibility_reason") or "")
+        if item.get("india_check"):
+            st.caption(f"India check: {item['india_check'].get('decision')} — {item['india_check'].get('reason')}")
+        for reason in item.get("reasons", [])[:8]:
+            st.caption(f"• {reason}")
+        with st.popover("Evidence"):
+            st.json(item.get("eligibility_evidence") or [])
+        if item.get("application_url"):
+            st.link_button("Open employer posting", item["application_url"])
+        elif item.get("source_url"):
+            st.link_button("Open source listing", item["source_url"])
+        cols = st.columns(3)
+        with cols[0]:
+            act("Re-check on the employer posting", f"elig_recheck_{job_id}", f"/api/v1/jobs/{job_id}/recheck",
+                success="Re-checked.", timeout=SCAN_TIMEOUT)
+        with cols[1]:
+            act("Snooze 7 days", f"elig_snooze_{job_id}", f"/api/v1/jobs/{job_id}/decision",
+                {"decision": "snooze", "days": 7}, success="Snoozed.")
+        with cols[2]:
+            act("Dismiss", f"elig_dismiss_{job_id}", f"/api/v1/jobs/{job_id}/decision",
+                {"decision": "dismiss"}, success="Dismissed.")
+
+
+def render_packet(item: dict, section: str) -> None:
+    application_id = item["application_id"]
+    action = "application_submit" if item["channel"] == "official_application_url" else "email_send"
+    with st.expander(f"#{application_id} {item['company']} · {item['title']} · {item['channel']} · {item['status']}"):
+        packet_detail = get(f"/api/v1/applications/{application_id}")
+        if packet_detail.get("application_url"):
+            st.link_button("Open employer application page", packet_detail["application_url"])
+        if item["channel"] == "official_application_url":
+            st.text_area("Cover letter", value=packet_detail.get("cover_letter", ""), height=180, disabled=True,
+                         key=f"{section}_cover_{application_id}")
+        else:
+            st.text_input("To", value=packet_detail.get("recipient", ""), disabled=True, key=f"{section}_to_{application_id}")
+            st.text_area("Email", value=packet_detail.get("body", ""), height=180, disabled=True,
+                         key=f"{section}_body_{application_id}")
+        form = packet_detail.get("ats_form") or {}
+        if form.get("questions"):
+            st.markdown(f"**Employer questions** ({form.get('provider')}, fetch: {form.get('fetch_status')})")
+            st.dataframe(pd.DataFrame([{k: q.get(k) for k in ("label", "required", "status", "value", "source", "note")}
+                                       for q in form["questions"]]), use_container_width=True, hide_index=True)
+        if packet_detail.get("tailored_cv"):
+            offer_download("Download tailored CV (PDF)", f"/api/v1/applications/{application_id}/cv",
+                           f"tailored_cv_{application_id}.pdf", f"{section}_cv_{application_id}", {"format": "pdf"})
+        permission = packet_detail.get("permission", {})
+        st.caption(f"{action}: {'ALLOWED' if permission.get('allowed') else 'blocked'} — "
+                   + "; ".join(permission.get("reasons", [])))
+        cols = st.columns(3)
+        with cols[0]:
+            act("Approve this exact content", f"{section}_approve_{application_id}",
+                f"/api/v1/applications/{application_id}/approve", {"action": action},
+                success="Approved (nothing was sent or submitted).", button_type="primary",
+                disabled=bool(item.get("blocking_questions")))
+        with cols[1]:
+            act("Revoke approval", f"{section}_revoke_{application_id}", f"/api/v1/applications/{application_id}/approve",
+                {"action": action, "decision": "revoked"}, success="Approval revoked.")
+        with cols[2]:
+            act("Dismiss", f"{section}_dismiss_{application_id}", f"/api/v1/applications/{application_id}/review",
+                {"decision": "dismissed"}, success="Dismissed.")
+        if item.get("blocking_questions"):
+            st.caption("Answer the required employer questions (Missing answers) before approving.")
+
+
+def render_answers(item: dict) -> None:
+    application_id = item["application_id"]
+    packet_detail = get(f"/api/v1/applications/{application_id}")
+    questions = {q["field"]: q for q in (packet_detail.get("ats_form") or {}).get("questions", [])}
+    with st.expander(f"#{application_id} {item['company']} · {item['title']} — {len(item['blocking_questions'])} "
+                     "required question(s) unanswered"):
+        st.caption("Only your own, true answers. They become part of the approved packet; changing them after "
+                   "approval needs a fresh approval.")
+        with st.form(f"answers_{application_id}"):
+            values: dict[str, str] = {}
+            remember: list[str] = []
+            for blocked in item["blocking_questions"]:
+                question = questions.get(blocked["field"], blocked)
+                label = f"{question.get('label')} ({blocked['status']})"
+                if question.get("note"):
+                    st.caption(question["note"])
+                if question.get("options"):
+                    choice = st.selectbox(label, ["—", *question["options"]], key=f"ans_{application_id}_{blocked['field']}")
+                    values[blocked["field"]] = "" if choice == "—" else choice
+                else:
+                    values[blocked["field"]] = st.text_input(label, value=question.get("value") or "",
+                                                             key=f"ans_{application_id}_{blocked['field']}")
+                if st.checkbox("Save for later applications", key=f"rem_{application_id}_{blocked['field']}"):
+                    remember.append(blocked["field"])
+            if st.form_submit_button("Save answers"):
+                answers = {field: value for field, value in values.items() if value}
+                try:
+                    result = post(f"/api/v1/applications/{application_id}/answers",
+                                  {"answers": answers, "remember": [field for field in remember if field in answers]})
+                    st.session_state["decision_flash"] = (
+                        f"Saved. {len(result['ats_form'].get('blocking', []))} required question(s) still open.")
+                    st.rerun()
+                except LoginRequired:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    st.error(error_detail(exc))
+        owner_on_form = (packet_detail.get("ats_form") or {}).get("owner_on_form") or []
+        if owner_on_form:
+            st.caption("You answer these yourself on the employer's form: "
+                       + ", ".join(entry["label"] for entry in owner_on_form))
+
+
+def render_attempt(item: dict) -> None:
+    application_id = item.get("application_id")
+    if item["kind"] == "manual_completion":
+        with st.expander(f"#{application_id} {item['company']} · {item['title']} — {item['status']}"):
+            st.write(item.get("next_action") or "")
+            if item.get("application_url"):
+                st.link_button("Open employer application page", item["application_url"])
+            st.json(item.get("form_runs") or [])
+        return
+    attempt = item["attempt"]
+    with st.expander(f"#{application_id} {item.get('company', '')} · {item.get('title', '')} — attempt "
+                     f"{attempt['attempt']} {attempt['state'].upper()}", expanded=True):
+        st.warning(item.get("note", ""))
+        st.write(f"Handed to you at {attempt['handed_off_at'] or '—'}; observed: {attempt['outcome'] or 'nothing yet'}.")
+        evidence = attempt.get("evidence") or {}
+        if evidence.get("confirmation_evidence"):
+            st.success(f"Confirmation seen: {evidence['confirmation_evidence'][:300]}")
+        if evidence.get("final_url"):
+            st.caption(f"Last page: {evidence['final_url']}")
+        with st.popover("Attempt evidence"):
+            st.json({"evidence": evidence, "vacancy": attempt.get("vacancy_evidence"), "events": attempt.get("events")})
+        note = st.text_input("Note (what you checked)", key=f"attempt_note_{application_id}")
+        cols = st.columns(2)
+        with cols[0]:
+            act("I submitted it", f"attempt_submitted_{application_id}",
+                f"/api/v1/applications/{application_id}/attempts/resolve",
+                {"outcome": "submitted", "note": note}, success="Recorded as submitted by you.", button_type="primary")
+        with cols[1]:
+            act("I did not submit it", f"attempt_not_{application_id}",
+                f"/api/v1/applications/{application_id}/attempts/resolve",
+                {"outcome": "not_submitted", "note": note},
+                success="Recorded as not submitted; approve again before another attempt.")
+
+
+with tab_decisions:
+    if st.session_state.get("decision_flash"):
+        st.success(st.session_state.pop("decision_flash"))
+    try:
+        queue = get("/api/v1/decisions")
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        queue = None
+        st.warning(f"Decision queue unavailable: {error_detail(exc)}")
+    if queue is not None:
+        counts = queue.get("counts", {})
+        labels = {
+            "identity": "Employer identity", "eligibility": "Eligibility review", "packets": "Packets to review",
+            "missing_answers": "Missing answers", "awaiting_submission": "Awaiting submission",
+            "attempts": "Failed / uncertain attempts",
+        }
+        columns = st.columns(len(labels))
+        for column, (key, label) in zip(columns, labels.items(), strict=True):
+            column.metric(label, counts.get(key, 0))
+        sections = queue.get("sections", {})
+        if sections.get("attempts"):
+            st.subheader("Failed and uncertain application attempts")
+            for item in sections["attempts"]:
+                render_attempt(item)
+        st.subheader("Employers requiring identity confirmation")
+        for index, item in enumerate(sections.get("identity", [])):
+            render_identity(item, index)
+        if not sections.get("identity"):
+            st.caption("No strong job is waiting on an employer identity.")
+        if queue.get("verified_employers"):
+            with st.expander("Verified employers behind open packets (review or revoke)"):
+                for index, employer in enumerate(queue["verified_employers"]):
+                    render_revocable(employer, index)
+        st.subheader("Jobs requiring eligibility review")
+        for item in sections.get("eligibility", [])[:50]:
+            render_eligibility(item)
+        if not sections.get("eligibility"):
+            st.caption("No strong job is waiting on an eligibility review.")
+        st.subheader("Missing candidate answers")
+        for item in sections.get("missing_answers", []):
+            render_answers(item)
+        if not sections.get("missing_answers"):
+            st.caption("No packet is missing a required answer.")
+        st.subheader("Packets ready for review")
+        for item in sections.get("packets", []):
+            render_packet(item, "queue")
+        if not sections.get("packets"):
+            st.caption("No packet is waiting for review.")
+        st.subheader("Applications awaiting submission")
+        for item in sections.get("awaiting_submission", []):
+            with st.expander(f"#{item['application_id']} {item['company']} · {item['title']}"):
+                st.caption(item.get("note", ""))
+                st.code(f".venv/bin/python scripts/form_assist.py --application-id {item['application_id']}",
+                        language="bash")
+                st.caption("Preview: fills verified fields; every submission is blocked and no file is uploaded.")
+                st.code(f".venv/bin/python scripts/form_assist.py --application-id {item['application_id']} --assist",
+                        language="bash")
+                st.caption("Assisted attempt (needs ASSISTED_SUBMIT_ENABLED=true and DRY_RUN=false): the vacancy is "
+                           "re-checked, the approved CV uploaded and the form handed to you. You click Submit.")
+        if not sections.get("awaiting_submission"):
+            st.caption("No approved packet is waiting for submission.")
+
+with tab_funnel:
+    window = st.selectbox("Window", ["All time", "Last 1 day", "Last 7 days", "Last 30 days"], key="funnel_window")
+    days = {"All time": None, "Last 1 day": 1, "Last 7 days": 7, "Last 30 days": 30}[window]
+    try:
+        funnel = get("/api/v1/funnel", {"days": days} if days else None)
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        funnel = None
+        st.warning(f"Funnel unavailable: {error_detail(exc)}")
+    if funnel is not None:
+        names = {
+            "discovered": "Discovered", "duplicate": "Duplicate", "closed": "Closed",
+            "unverified_employer": "Unverified employer", "india_ineligible": "India-ineligible",
+            "unknown_eligibility": "Unknown eligibility", "experience_policy_failure": "Experience policy",
+            "strong_match": "Strong matches", "packets_prepared": "Packets prepared",
+            "packets_awaiting_approval": "Awaiting approval",
+        }
+        funnel_counts = funnel.get("counts", {})
+        for start in range(0, len(names), 5):
+            columns = st.columns(5)
+            for column, (key, label) in zip(columns, list(names.items())[start:start + 5], strict=False):
+                column.metric(label, funnel_counts.get(key, 0))
+        st.caption(funnel.get("note", ""))
+        detail = funnel.get("detail", {})
+        reasons = detail.get("top_blocked_reasons") or []
+        if reasons:
+            st.markdown("**Most common blocking reasons**")
+            st.dataframe(pd.DataFrame(reasons, columns=["reason", "jobs"]), use_container_width=True, hide_index=True)
+        with st.expander("Detail"):
+            st.json({key: value for key, value in detail.items() if key != "top_blocked_reasons"})
 
 with tab_jobs:
     row1 = st.columns([2, 2, 1.4, 1.8, 1.8, 1])
@@ -522,7 +828,12 @@ with tab_applications:
                 f".venv/bin/python scripts/form_assist.py --application-id {packet['id']}",
                 language="bash",
             )
-            st.caption("Runs on your Mac in a visible browser, pre-fills verified fields, stops at CAPTCHA/login, never submits unless permitted.")
+            st.caption("Runs on your Mac in a visible browser and pre-fills verified fields only (preview: every "
+                       "submission is blocked). Add --assist on an approved packet to have the form handed to you; "
+                       "the assistant never clicks Submit.")
+            if packet.get("attempts"):
+                with st.expander("Application attempts"):
+                    st.json(packet["attempts"])
         tailored = packet.get("tailored_cv")
         if tailored:
             st.markdown(

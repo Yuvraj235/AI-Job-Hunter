@@ -27,6 +27,9 @@ class OutboundAction(StrEnum):
     DRAFT_PREPARATION = "draft_preparation"
     FORM_PREFILL = "form_prefill"
     APPLICATION_SUBMIT = "application_submit"
+    #: Owner-assisted submission: the assistant uploads the approved CV and hands the filled form
+    #: to the owner, who submits it. The system never clicks Submit.
+    ASSISTED_SUBMIT = "assisted_submit"
     EMAIL_SEND = "email_send"
     FOLLOW_UP_SEND = "follow_up_send"
     CONTACT_FORM_SUBMIT = "contact_form_submit"
@@ -36,6 +39,7 @@ class OutboundAction(StrEnum):
 EXTERNAL_ACTIONS = frozenset(
     {
         OutboundAction.APPLICATION_SUBMIT,
+        OutboundAction.ASSISTED_SUBMIT,
         OutboundAction.EMAIL_SEND,
         OutboundAction.FOLLOW_UP_SEND,
         OutboundAction.CONTACT_FORM_SUBMIT,
@@ -46,11 +50,17 @@ EXTERNAL_ACTIONS = frozenset(
 CAPPED_ACTIONS = frozenset(
     {
         OutboundAction.APPLICATION_SUBMIT,
+        OutboundAction.ASSISTED_SUBMIT,
         OutboundAction.EMAIL_SEND,
         OutboundAction.FOLLOW_UP_SEND,
         OutboundAction.CONTACT_FORM_SUBMIT,
     }
 )
+
+#: The approval an action needs. The owner approves *submitting this exact packet*
+#: ("application_submit"); whether the submit is owner-assisted is a system setting, not a
+#: second approval.
+APPROVAL_ACTION = {OutboundAction.ASSISTED_SUBMIT: OutboundAction.APPLICATION_SUBMIT}
 
 
 @dataclass(frozen=True)
@@ -107,6 +117,8 @@ class PermissionGuard:
         s = self.settings
         if action == OutboundAction.APPLICATION_SUBMIT:
             return s.auto_submit_enabled, "AUTO_SUBMIT_ENABLED is false."
+        if action == OutboundAction.ASSISTED_SUBMIT:
+            return s.assisted_submit_enabled, "ASSISTED_SUBMIT_ENABLED is false."
         if action == OutboundAction.EMAIL_SEND:
             return s.email_send_enabled, "EMAIL_SEND_ENABLED is false."
         if action == OutboundAction.FOLLOW_UP_SEND:
@@ -117,10 +129,15 @@ class PermissionGuard:
         return True, ""
 
     def external_actions_today(self) -> int:
-        """Count external actions recorded since local midnight (submissions, sends, forms)."""
+        """Count external actions recorded since local midnight (submissions, sends, forms).
+
+        An owner-assisted attempt that was handed to the owner counts as soon as it is handed
+        over (it may have been submitted), unless it was later recorded as SUBMITTED, which is
+        already counted by its transition.
+        """
         if self.session is None:
             return 0
-        from job_hunter.models import FollowUp, StatusTransition
+        from job_hunter.models import ApplicationAttempt, FollowUp, StatusTransition
 
         local_now = datetime.now(ZoneInfo(self.settings.timezone))
         cutoff = (
@@ -142,6 +159,13 @@ class PermissionGuard:
                 select(func.count(FollowUp.id)).where(FollowUp.sent_at >= cutoff)
             )
             or 0
+        ) + int(
+            self.session.scalar(
+                select(func.count(ApplicationAttempt.id)).where(
+                    ApplicationAttempt.handed_off_at >= cutoff, ApplicationAttempt.state != "submitted"
+                )
+            )
+            or 0
         )
 
     def has_valid_approval(
@@ -151,10 +175,11 @@ class PermissionGuard:
             return False
         from job_hunter.models import Approval
 
+        approval_action = APPROVAL_ACTION.get(action, action)
         row = self.session.scalar(
             select(Approval)
             .where(
-                Approval.action == action.value,
+                Approval.action == approval_action.value,
                 Approval.entity_type == entity_type,
                 Approval.entity_id == str(entity_id),
             )
@@ -251,6 +276,7 @@ class PermissionGuard:
         return {
             "dry_run": s.dry_run,
             "auto_submit_enabled": s.auto_submit_enabled,
+            "assisted_submit_enabled": s.assisted_submit_enabled,
             "email_send_enabled": s.email_send_enabled,
             "contact_form_submit_enabled": s.contact_form_submit_enabled,
             "follow_up_send_enabled": s.follow_up_send_enabled,
@@ -304,7 +330,10 @@ def revoke_approvals(
 
     active = active_approval_count(session, entity_type, entity_id)
     now = datetime.now(UTC)
-    for action in sorted(EXTERNAL_ACTIONS, key=lambda item: item.value):
+    # One row per action an approval can be recorded for (assisted submission is approved as
+    # application_submit, so revoking that revokes both).
+    approval_actions = {APPROVAL_ACTION.get(action, action) for action in EXTERNAL_ACTIONS}
+    for action in sorted(approval_actions, key=lambda item: item.value):
         session.add(
             Approval(
                 entity_type=entity_type,

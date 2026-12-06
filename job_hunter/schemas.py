@@ -189,6 +189,7 @@ class ScanResponse(BaseModel):
 class SafetyControls(BaseModel):
     dry_run: bool = True
     auto_submit_enabled: bool = False
+    assisted_submit_enabled: bool = False
     email_send_enabled: bool = False
     contact_form_submit_enabled: bool = False
     follow_up_send_enabled: bool = False
@@ -221,3 +222,66 @@ class PipelineStatusUpdate(BaseModel):
 
     status: Literal["INTERVIEW", "OFFER", "REJECTED", "CLOSED", "SUBMITTED"]
     note: str = Field(default="", max_length=1000)
+
+
+# ----------------------------------------------------------------------------- Phase B
+class PacketAnswersUpdate(BaseModel):
+    """The owner's answers to a packet's employer questions (``_ats_form`` field names)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answers: dict[str, str] = Field(default_factory=dict, max_length=100)
+    #: Field names whose answer is also saved for reuse on later packets.
+    remember: list[str] = Field(default_factory=list, max_length=100)
+
+
+class AttemptReserveRequest(BaseModel):
+    """Reserve the packet's single attempt slot for exactly the content the assistant loaded."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content_sha256: str = Field(min_length=64, max_length=64)
+
+
+class AttemptTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reservation_token: str = Field(min_length=8, max_length=64)
+    content_sha256: str = Field(default="", max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+class AttemptOutcomeRequest(BaseModel):
+    """What the form assistant observed after the owner acted. It never records a submission."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reservation_token: str = Field(min_length=8, max_length=64)
+    confirmation_detected: bool = False
+    final_url: str = Field(default="", max_length=1000)
+    confirmation_evidence: str = Field(default="", max_length=1000)
+    post_submit_screenshot_path: str = Field(default="", max_length=500)
+    screenshot_path: str = Field(default="", max_length=500)
+    started_at: str = Field(default="", max_length=40)
+    completed_at: str = Field(default="", max_length=40)
+    #: Non-GET requests the page made after the hand-off (e.g. the owner's submission), method and path only.
+    requests_after_handoff: list[str] = Field(default_factory=list, max_length=20)
+
+
+class AttemptResolveRequest(BaseModel):
+    """The owner's record of what happened after the form was handed over."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["submitted", "not_submitted"]
+    note: str = Field(default="", max_length=500)
+
+
+class JobDecisionRequest(BaseModel):
+    """Set a job aside in the decision queue (it changes no gate and no eligibility)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["dismiss", "snooze", "clear"]
+    note: str = Field(default="", max_length=500)
+    days: int = Field(default=7, ge=1, le=90)

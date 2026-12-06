@@ -2,8 +2,16 @@
 
 The form assistant opens one official employer page in a local Chromium window, finds the
 application or careers-contact form, fills it with verified information only, saves
-evidence, and then stops. It is a *pre-filling* tool. Submission exists but is blocked by
-default and only runs when every permission gate passes.
+evidence, and then stops. It is a *pre-filling* tool: **it never clicks Submit and never records
+a submission.** Phase B replaced the old `--submit` path with two modes:
+
+* **Preview** (default): fills a copy of the form with verified values, blocks every non-GET
+  request and navigation, disables the submit buttons and uploads nothing. Nothing can leave
+  the browser.
+* **Assist** (`--assist`): for an approved packet only. It reserves an attempt in the
+  submission ledger, fills the form, uploads the approved CV after the hand-off is recorded,
+  and gives the window to you. **You** review and click Submit, then tell the dashboard
+  whether you submitted.
 
 Code: `job_hunter/browser/form_assistant.py` · CLI: `scripts/form_assist.py` ·
 Form classification: `job_hunter/forms.py` · Tests: `tests/test_form_assistant.py`.
@@ -41,21 +49,37 @@ Form classification: `job_hunter/forms.py` · Tests: `tests/test_form_assistant.
    returns `manual_action_required` with `manual_completion_url` — the human finishes in
    the open window. The assistant never tries to solve or bypass CAPTCHA, OTP, MFA or
    anti-bot checks and uses no stealth tooling.
-7. **Submission (off by default).** With `submit=True` the assistant calls
-   `PermissionGuard.require()` for `application_submit` (or `contact_form_submit`) before
-   filling personal data, then checks again immediately before the click. That
-   requires: emergency stop off, `DRY_RUN=false`, `AUTO_SUBMIT_ENABLED=true` (or
-   `CONTACT_FORM_SUBMIT_ENABLED=true`), a current human approval for this exact packet
-   content (approvals are invalidated when content changes), and the daily cap not reached.
-   If any gate fails the run returns `blocked` and the submit button is **not** clicked.
-8. **Confirmation.** After a permitted click, the result is `submitted_confirmed` only when
-   the employer page shows evidence: a new URL containing `thank`, `success`,
-   `submitted` or `confirmation`, or page text such as "thank you" or "application
-   received". Otherwise it is `submit_unconfirmed` and must be checked manually; it is never
-   reported as a success.
+7. **ATS questions (Greenhouse first).** When the packet has an `_ats_form` (the employer's
+   questions fetched from the provider's public API and mapped to verified facts or your
+   approved answers), each field is matched on its name, `job_application[...]` name, id or a
+   unique label. Answered fields are filled with the approved value; a question that is
+   missing, ambiguous or unsupported stops the run before anything is reserved. Consent and
+   demographic questions are never answered by the assistant: they are listed as *owner
+   fields* for you to complete on the form.
+8. **Assist mode: the submission ledger.** `--assist` runs, in order:
+   1. `POST /applications/{id}/attempts`: reserve. The API re-checks the exact approval and
+      content hash, `ASSISTED_SUBMIT_ENABLED`, `DRY_RUN`, the emergency stop and daily cap, the
+      canonical posting (no other packet or earlier attempt for it) and a vacancy check made
+      seconds earlier. An unresolved or *uncertain* earlier attempt blocks a new one.
+   2. Fill. Any stop condition (CAPTCHA, login, unknown question, emergency stop) releases
+      the reservation; nothing was handed off.
+   3. `POST .../attempts/handoff`: the API re-checks everything and durably records the
+      hand-off **before** the CV is uploaded. If it refuses, nothing is uploaded.
+   4. Upload the approved CV (bytes must match the packet's tailored attachment), show a
+      banner, and wait for you (45 minutes by default).
+   5. After you act, the page is inspected for a confirmation (a URL containing `thank`,
+      `success`, `submitted` or `confirmation`, or text such as "application received") and
+      `POST .../attempts/outcome` stores it as `awaiting_owner_confirmation` or `uncertain`.
+   6. You resolve the attempt in the dashboard (**Decision queue → Attempts**): *I submitted
+      it* marks the packet SUBMITTED with an auditable record; *I did not submit it* revokes
+      the approval and returns the packet to review.
+   A crash after the hand-off leaves the attempt `uncertain` once its lease expires; an
+   uncertain attempt is never retried automatically and must be resolved first.
 
-Result statuses: `prefilled_awaiting_approval`, `manual_action_required`, `blocked`,
-`submitted_confirmed`, `submit_unconfirmed`, `failed`.
+Result statuses: `prefilled_awaiting_approval` (preview finished), `manual_action_required`,
+`blocked`, `owner_confirmation_detected` and `owner_outcome_unknown` (assist: what the page
+showed after you acted; never a submission record by itself), `failed`. The API refuses a
+form result claiming `submitted_confirmed` or `submitted`.
 
 ## Running it
 
@@ -69,10 +93,17 @@ Playwright runs on the Mac host (not inside Docker) so you can watch the browser
 .venv/bin/python -m playwright install chromium
 ```
 
-Pre-fill a prepared application packet (headed window, no submission):
+Preview a prepared application packet (headed window; requests and navigation are blocked):
 
 ```bash
 .venv/bin/python scripts/form_assist.py --application-id 12
+```
+
+Owner-assisted attempt for an **approved** packet (needs `ASSISTED_SUBMIT_ENABLED=true` and
+`DRY_RUN=false`, both off by default; the assistant still never clicks Submit):
+
+```bash
+.venv/bin/python scripts/form_assist.py --application-id 12 --assist --cv data/private/tailored_cvs/<file>.pdf
 ```
 
 List a page's fields without filling anything:
@@ -83,14 +114,15 @@ List a page's fields without filling anything:
 
 Options: `--cv PATH` selects a specific CV (it must be under `data/private/`; for an
 application packet, its bytes must match the exact approved tailored attachment); `--kind
-contact_form` for a careers-contact form; `--headless`; `--submit` (still subject to every
-gate above).
+contact_form` for a careers-contact form (preview only); `--headless` (preview only);
+`--assist` (approved application packets only, visible browser only).
 
 The CLI reads the packet from `GET /api/v1/applications/{id}` and the profile from
 `GET /api/v1/profile`, and posts its result to `POST /api/v1/applications/{id}/form-result`
-(if that endpoint is unavailable it prints a warning and only prints the result). The API
-guard is used for prefill and submission; if the API is unreachable or the emergency stop
-is on, the assistant refuses to fill the page.
+(if that endpoint is unavailable it prints a warning and only prints the result). In assist
+mode it also calls the attempt routes above with a service token holding the `form_assist`
+scope; resolving an attempt needs the owner session (dashboard). If the API is unreachable or
+the emergency stop is on, the assistant refuses to fill the page.
 
 ## Limitations
 
@@ -98,15 +130,19 @@ is on, the assistant refuses to fill the page.
   approved attachment, the CLI stops; it never substitutes the original resume. Place an
   exact copy of the approved tailored attachment under `data/private/` or let the human
   finish the form manually.
-- Host-side approvals: with `--submit`, the CLI asks the local API
-  (`POST /api/v1/permissions/check`) for every decision, so approvals recorded in the
-  dashboard apply. Any API error is treated as a denial. While `DRY_RUN=true` or
-  `AUTO_SUBMIT_ENABLED=false` the API always refuses, so no click happens.
+- Host-side approvals: the CLI asks the local API for every decision (prefill guard,
+  reserve, hand-off), so approvals recorded in the dashboard apply. Any API error is treated
+  as a denial. While `DRY_RUN=true` or `ASSISTED_SUBMIT_ENABLED=false` the API refuses to
+  reserve an attempt, so only preview runs.
+- Preview blocks requests the page itself makes after load; it cannot stop a page that
+  submits data during the initial load, which an employer application page does not do.
 - Field matching is label/name based. Unusual widgets (custom dropdowns, multi-step
   wizards, iframes from embedded ATS widgets, rich-text editors) may be left unfilled and
   will show as unresolved or need manual completion.
-- Only the first identified submit control is used; multi-page applications stop after
-  the first page for manual completion.
-- Confirmation detection is heuristic. `submit_unconfirmed` always needs a manual check.
+- Multi-page applications are filled on the first page only; you complete the rest.
+- Confirmation detection is heuristic and only informs your resolution: the packet is
+  marked SUBMITTED only when you say so in the dashboard.
+- Only Greenhouse has an ATS question adapter. Other providers fall back to label matching
+  and stop on unanswered required fields.
 - Tests use local fixture pages only; the assistant has not been run against a real
   employer form in this phase.

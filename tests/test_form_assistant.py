@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pytest
 
+from job_hunter.ats_adapters import build_ats_form
 from job_hunter.browser.form_assistant import (
     FormAssistant,
     FormInspection,
     InspectedField,
+    LedgerRefused,
     plan_fill,
 )
 from job_hunter.config import Settings
@@ -72,6 +74,56 @@ PAGES = {
     "thank-you.html": "<html><body><h1>Thank you</h1><p>Your application has been received.</p>"
     "</body></html>",
     "clicked": "ok",
+    # A real POST form: in preview the browser must never send it, even if Submit is pressed.
+    "careers-post.html": """<!doctype html><html><head><title>Careers - Apply</title></head><body>
+<h1>Apply for Machine Learning Engineer</h1><p>Join our team. Submit your application.</p>
+<form id="application" method="post" action="/apply">""" + _FORM_FIELDS + """
+<button type="submit" id="submit-btn">Submit application</button></form></body></html>""",
+    # Greenhouse-style hosted form: classic field names, a custom question, a choice question,
+    # an optional demographic question and a required consent checkbox.
+    "greenhouse.html": """<!doctype html><html><head><title>Apply - Example AI</title></head><body>
+<h1>Apply for Junior AI Engineer at Example AI</h1><p>Submit your application.</p>
+<form id="application_form" method="post" action="/apply">
+<label for="first_name">First Name</label><input id="first_name" name="job_application[first_name]" required>
+<label for="last_name">Last Name</label><input id="last_name" name="job_application[last_name]" required>
+<label for="email">Email</label><input id="email" name="job_application[email]" type="email" required>
+<label for="phone">Phone</label><input id="phone" name="job_application[phone]" type="tel">
+<label for="resume">Resume/CV</label><input id="resume" name="job_application[resume]" type="file" required>
+<input type="hidden" name="job_application[answers_attributes][0][question_id]" value="111">
+<label for="q111">What is your notice period?</label>
+<input id="q111" name="job_application[answers_attributes][0][text_value]" required>
+<label for="q222">Will you now or in the future require visa sponsorship?</label>
+<select id="q222" name="job_application[answers_attributes][1][boolean_value]" required>
+<option value="">Select</option><option value="1">Yes</option><option value="0">No</option></select>
+<label for="gender">Gender</label>
+<select id="gender" name="job_application[gender]"><option value="">Select</option><option>Male</option>
+<option>Female</option><option>Decline to self identify</option></select>
+<label><input type="checkbox" id="consent" name="consent" required> I consent to the privacy policy</label>
+EXTRA
+<button type="submit" id="submit_app">Submit Application</button></form></body></html>""",
+}
+PAGES["greenhouse-unknown.html"] = PAGES["greenhouse.html"].replace(
+    "EXTRA", '<label for="q333">Describe your favourite paper</label><textarea id="q333" name="q333" required></textarea>'
+)
+PAGES["greenhouse.html"] = PAGES["greenhouse.html"].replace("EXTRA", "")
+
+GREENHOUSE_QUESTIONS = [
+    {"name": "first_name", "label": "First Name", "type": "input_text", "required": True, "group": "questions"},
+    {"name": "last_name", "label": "Last Name", "type": "input_text", "required": True, "group": "questions"},
+    {"name": "email", "label": "Email", "type": "input_text", "required": True, "group": "questions"},
+    {"name": "phone", "label": "Phone", "type": "input_text", "required": False, "group": "questions"},
+    {"name": "resume", "label": "Resume/CV", "type": "input_file", "required": True, "group": "questions"},
+    {"name": "question_111", "label": "What is your notice period?", "type": "input_text", "required": True,
+     "group": "questions"},
+    {"name": "question_222", "label": "Will you now or in the future require visa sponsorship?",
+     "type": "multi_value_single_select", "required": True, "options": ["Yes", "No"], "group": "questions"},
+    {"name": "gender", "label": "Gender", "type": "multi_value_single_select", "required": False,
+     "options": ["Male", "Female", "Decline to self identify"], "group": "compliance"},
+]
+GREENHOUSE_PROFILE = {
+    "full_name": "Test Candidate", "email": "candidate@example.test", "phone": "+91 99999 00000",
+    "field_provenance": {"full_name": "cv", "email": "cv", "phone": "cv"},
+    "candidate_policy": {"physical_base_country": "India", "relocation_enabled": False},
 }
 
 
@@ -87,6 +139,12 @@ class _Server:
             def do_GET(self):  # noqa: N802
                 server_ref.requests.append(self.path)
                 super().do_GET()
+
+            def do_POST(self):  # noqa: N802
+                server_ref.requests.append(f"POST {self.path}")
+                self.send_response(303)
+                self.send_header("Location", "/thank-you.html")
+                self.end_headers()
 
             def log_message(self, *_args):
                 return
@@ -292,24 +350,77 @@ def test_url_safety_blocks_restricted_platforms_and_local_hosts(settings):
     assert local.url_block_reasons("https://www.linkedin.com/jobs/view/1")
 
 
+class FakeLedger:
+    """Stands in for the API attempt ledger; records the order of every step."""
+
+    def __init__(self, calls: list | None = None, refuse_reserve: list[str] | None = None,
+                 refuse_handoff: list[str] | None = None):
+        self.calls = calls if calls is not None else []
+        self.refuse_reserve = refuse_reserve
+        self.refuse_handoff = refuse_handoff
+
+    def reserve(self, content_hash):
+        self.calls.append(("reserve", content_hash))
+        if self.refuse_reserve:
+            raise LedgerRefused(self.refuse_reserve)
+        return {"id": 1, "reservation_token": "tok-123456"}
+
+    def handoff(self, token, content_hash):
+        self.calls.append(("handoff", token))
+        if self.refuse_handoff:
+            raise LedgerRefused(self.refuse_handoff)
+        return {"state": "handed_off"}
+
+    def release(self, token, reason):
+        self.calls.append(("release", reason))
+
+    def outcome(self, token, *, confirmation_detected, evidence):
+        self.calls.append(("outcome", confirmation_detected, evidence.get("final_url", "")))
+        return {}
+
+
+async def _no_owner(_page) -> None:
+    return None
+
+
+async def _owner_clicks_submit(page) -> None:
+    async with page.expect_navigation(timeout=10_000):
+        await page.click("#submit-btn")
+
+
 async def test_linkedin_is_blocked_without_launching_a_browser(settings, tmp_path, monkeypatch):
     async def never_launch(self):
         raise AssertionError("browser must not be launched")
 
     monkeypatch.setattr(FormAssistant, "_launch", never_launch)
-    result = await FormAssistant(settings, allow_local_test_hosts=True).run(
-        "https://www.linkedin.com/jobs/view/123",
-        CANDIDATE,
-        {},
-        kind="application",
-        entity_id=1,
-        content_hash="x",
-        evidence_dir=tmp_path / "evidence",
-        submit=True,
+    for mode in ("preview", "assist"):
+        ledger = FakeLedger()
+        result = await FormAssistant(settings, allow_local_test_hosts=True).run(
+            "https://www.linkedin.com/jobs/view/123", CANDIDATE, {}, kind="application", entity_id=1,
+            content_hash="x", evidence_dir=tmp_path / "evidence", mode=mode, ledger=ledger, owner_action=_no_owner,
+        )
+        assert result.status == "blocked"
+        assert result.submitted is False
+        assert "LinkedIn" in result.blocked_reasons[0]
+        assert ledger.calls == []  # nothing was reserved
+
+
+async def test_assist_mode_refuses_contact_forms_and_headless_runs(settings, tmp_path):
+    contact = await _assistant(settings).run(
+        "http://127.0.0.1:9/contact", CANDIDATE, {}, kind="contact_form", entity_id=1, content_hash="x",
+        evidence_dir=tmp_path, mode="assist", ledger=FakeLedger(), owner_action=_no_owner,
     )
-    assert result.status == "blocked"
-    assert result.submitted is False
-    assert "LinkedIn" in result.blocked_reasons[0]
+    assert contact.status == "blocked" and "contact forms are never submitted" in contact.blocked_reasons[0]
+    headless = await _assistant(settings).run(
+        "http://127.0.0.1:9/apply", CANDIDATE, {}, kind="application", entity_id=1, content_hash="x",
+        evidence_dir=tmp_path, mode="assist", ledger=FakeLedger(),
+    )
+    assert headless.status == "blocked" and "visible browser" in headless.blocked_reasons[0]
+    no_ledger = await _assistant(settings).run(
+        "http://127.0.0.1:9/apply", CANDIDATE, {}, kind="application", entity_id=1, content_hash="x",
+        evidence_dir=tmp_path, mode="assist", owner_action=_no_owner,
+    )
+    assert no_ledger.status == "blocked" and "ledger" in no_ledger.blocked_reasons[0]
 
 
 # ------------------------------------------------------------- browser tests
@@ -347,10 +458,11 @@ async def test_dry_run_prefills_with_unresolved_question(
     assert result.submitted is False
     assert "Do you hold a valid work permit for Germany?" in result.unresolved_required
     assert "I agree to the privacy policy" in result.unresolved_required
+    assert "I agree to the privacy policy" in result.owner_fields  # never ticked automatically
     assert "LinkedIn profile" not in result.filled
     assert {"First name", "Email", "Cover letter"} <= set(result.filled)
     assert "Resume/CV" not in result.filled
-    assert "Resume/CV" in result.unresolved_required
+    assert result.deferred_uploads == ["Resume/CV"]
     assert any("upload deferred" in note for note in result.notes)
     screenshot = Path(result.screenshot_path)
     assert screenshot.is_file()
@@ -362,7 +474,7 @@ async def test_dry_run_prefills_with_unresolved_question(
     assert "/clicked" not in site.requests
 
 
-async def test_clean_form_waits_for_approval_without_submit(
+async def test_clean_form_preview_is_ready_for_an_assisted_attempt_without_upload(
     chromium_available, site, settings, packet, tmp_path
 ):
     result = await _assistant(settings).run(
@@ -374,31 +486,29 @@ async def test_clean_form_waits_for_approval_without_submit(
         content_hash="abc",
         evidence_dir=tmp_path / "evidence",
     )
-    assert result.status == "manual_action_required"
-    assert result.submitted is False
-    assert result.unresolved_required == ["Resume/CV"]
-    assert "Resume/CV" not in result.filled
+    assert result.status == "prefilled_awaiting_approval"
+    assert result.submitted is False and result.handed_off is False
+    assert result.unresolved_required == []
+    assert result.deferred_uploads == ["Resume/CV"] and "Resume/CV" not in result.filled
     assert "/clicked" not in site.requests
 
 
-async def test_submit_is_blocked_by_permission_guard_by_default(
+async def test_preview_blocks_every_submission_even_if_submit_is_pressed(
     chromium_available, site, settings, packet, tmp_path
 ):
+    async def owner_presses_submit(page) -> None:
+        # The submit button is disabled in preview; force a submission from the page itself.
+        assert await page.locator("#submit-btn").is_disabled()
+        await page.evaluate("document.getElementById('application').submit()")
+        await page.wait_for_timeout(500)
+
     result = await _assistant(settings).run(
-        f"{site.base}/careers-clean.html",
-        CANDIDATE,
-        packet,
-        kind="application",
-        entity_id=9,
-        content_hash="abc",
-        evidence_dir=tmp_path / "evidence",
-        submit=True,
+        f"{site.base}/careers-post.html", CANDIDATE, packet, kind="application", entity_id=15,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", owner_action=owner_presses_submit,
     )
-    assert result.status == "blocked"
-    assert result.submitted is False
-    assert any("DRY_RUN" in reason for reason in result.blocked_reasons)
-    assert result.filled == []
-    assert "/clicked" not in site.requests  # the submit button was never clicked
+    assert result.status == "prefilled_awaiting_approval"
+    assert result.blocked_requests == ["POST /apply"]
+    assert not any(request.startswith("POST") for request in site.requests)
 
 
 async def test_emergency_stop_blocks_form_prefill_before_candidate_data_is_filled(
@@ -411,6 +521,7 @@ async def test_emergency_stop_blocks_form_prefill_before_candidate_data_is_fille
         emergency_stop=True,
         form_assist_headless=True,
     )
+    ledger = FakeLedger()
     result = await _assistant(stopped).run(
         f"{site.base}/careers-clean.html",
         CANDIDATE,
@@ -419,27 +530,47 @@ async def test_emergency_stop_blocks_form_prefill_before_candidate_data_is_fille
         entity_id=14,
         content_hash="abc",
         evidence_dir=tmp_path / "evidence",
+        mode="assist",
+        ledger=ledger,
+        owner_action=_no_owner,
     )
     assert result.status == "blocked"
     assert result.filled == []
     assert "Emergency stop is active." in result.blocked_reasons
+    assert ledger.calls == []
 
 
-async def test_captcha_stops_for_a_human(chromium_available, site, settings, packet, tmp_path):
-    result = await _assistant(settings, AllowAllGuard(settings)).run(
-        f"{site.base}/careers-captcha.html",
-        CANDIDATE,
-        packet,
-        kind="contact_form",
-        entity_id=10,
-        content_hash="abc",
-        evidence_dir=tmp_path / "evidence",
-        submit=True,
+async def test_assist_is_refused_by_the_ledger_with_safe_defaults(
+    chromium_available, site, settings, packet, tmp_path
+):
+    ledger = FakeLedger(refuse_reserve=["DRY_RUN is true; nothing may be transmitted.",
+                                        "ASSISTED_SUBMIT_ENABLED is false."])
+    result = await _assistant(settings).run(
+        f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=9,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_owner_clicks_submit,
+    )
+    assert result.status == "blocked"
+    assert any("DRY_RUN" in reason for reason in result.blocked_reasons)
+    assert result.filled == [] and result.handed_off is False
+    assert ledger.calls == [("reserve", "abc")]
+    assert site.requests == []  # the page was never even opened
+
+
+async def test_captcha_stops_for_a_human_and_releases_the_reservation(
+    chromium_available, site, settings, packet, tmp_path
+):
+    ledger = FakeLedger()
+    result = await _assistant(settings).run(
+        f"{site.base}/careers-captcha.html", CANDIDATE, packet, kind="application", entity_id=10,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_owner_clicks_submit,
     )
     assert result.status == "manual_action_required"
     assert result.captcha_detected is True
-    assert result.submitted is False
+    assert result.submitted is False and result.handed_off is False
     assert result.manual_completion_url.endswith("/careers-captcha.html")
+    assert [call[0] for call in ledger.calls] == ["reserve", "release"]
     assert "/clicked" not in site.requests
 
 
@@ -454,7 +585,6 @@ async def test_sales_form_is_never_used_for_recruitment(
         entity_id=11,
         content_hash="abc",
         evidence_dir=tmp_path / "evidence",
-        submit=True,
     )
     assert result.status == "blocked"
     assert result.purpose == "sales"
@@ -462,36 +592,135 @@ async def test_sales_form_is_never_used_for_recruitment(
     assert "/clicked" not in site.requests
 
 
-async def test_permitted_submit_requires_confirmation_evidence(
+async def test_assist_hands_off_before_the_cv_upload_and_never_clicks_submit(
+    chromium_available, site, settings, packet, tmp_path, monkeypatch
+):
+    calls: list = []
+    original_apply = FormAssistant._apply
+
+    async def recording_apply(page, entry, errors):
+        calls.append(("apply", entry["action"], entry["field_label"]))
+        return await original_apply(page, entry, errors)
+
+    monkeypatch.setattr(FormAssistant, "_apply", staticmethod(recording_apply))
+    ledger = FakeLedger(calls)
+    result = await _assistant(settings).run(
+        f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=12,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_no_owner,
+    )
+    kinds = [call[0] if call[0] != "apply" else f"apply:{call[1]}" for call in calls]
+    assert kinds.index("handoff") < kinds.index("apply:upload")  # the point of no return comes first
+    assert kinds.index("apply:fill") < kinds.index("handoff")  # verified fields are filled before it
+    assert result.handed_off is True and "Resume/CV" in result.filled
+    # The owner did nothing: no confirmation, the outcome is unknown, the assistant never clicked.
+    assert result.status == "owner_outcome_unknown"
+    assert result.submitted is False
+    assert calls[-1][0] == "outcome" and calls[-1][1] is False
+    assert "/clicked" not in site.requests
+
+
+async def test_assist_captures_the_confirmation_only_after_the_owner_submits(
     chromium_available, site, settings, packet, tmp_path
 ):
-    assistant = _assistant(settings, AllowAllGuard(settings))
-    confirmed = await assistant.run(
-        f"{site.base}/careers-clean.html",
-        CANDIDATE,
-        packet,
-        kind="application",
-        entity_id=12,
-        content_hash="abc",
-        evidence_dir=tmp_path / "evidence",
-        submit=True,
+    ledger = FakeLedger()
+    confirmed = await _assistant(settings).run(
+        f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=13,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_owner_clicks_submit,
     )
-    assert confirmed.status == "submitted_confirmed"
-    assert confirmed.submitted is True
-    assert "Resume/CV" in confirmed.filled
+    assert confirmed.status == "owner_confirmation_detected"
+    assert confirmed.submitted is False  # the owner submitted; the assistant never records it as its own
     assert "thank" in confirmed.final_url
     assert Path(confirmed.post_submit_screenshot_path).is_file()
+    assert ledger.calls[-1][0] == "outcome" and ledger.calls[-1][1] is True
+    assert "/clicked" in site.requests
 
-    unconfirmed = await assistant.run(
-        f"{site.base}/careers-unconfirmed.html",
-        CANDIDATE,
-        packet,
-        kind="application",
-        entity_id=13,
-        content_hash="abc",
-        evidence_dir=tmp_path / "evidence",
-        submit=True,
+    async def owner_clicks_without_confirmation(page) -> None:
+        await page.click("#submit-btn")
+        await page.wait_for_timeout(300)
+
+    unconfirmed_ledger = FakeLedger()
+    unconfirmed = await _assistant(settings).run(
+        f"{site.base}/careers-unconfirmed.html", CANDIDATE, packet, kind="application", entity_id=16,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=unconfirmed_ledger,
+        owner_action=owner_clicks_without_confirmation,
     )
-    assert unconfirmed.status == "submit_unconfirmed"
-    assert unconfirmed.submitted is True
+    assert unconfirmed.status == "owner_outcome_unknown"
     assert unconfirmed.confirmation_evidence == ""
+    assert unconfirmed_ledger.calls[-1][0] == "outcome" and unconfirmed_ledger.calls[-1][1] is False
+
+
+async def test_refused_handoff_uploads_nothing(chromium_available, site, settings, packet, tmp_path):
+    ledger = FakeLedger(refuse_handoff=["The packet changed after the reservation."])
+    result = await _assistant(settings).run(
+        f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=17,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_owner_clicks_submit,
+    )
+    assert result.status == "blocked" and result.handed_off is False
+    assert "Resume/CV" not in result.filled
+    assert [call[0] for call in ledger.calls] == ["reserve", "handoff"]
+    assert "/clicked" not in site.requests
+
+
+# ------------------------------------------------------------- Greenhouse (local fixture)
+
+
+def _greenhouse_packet(cv_path: str, owner_answers: dict[str, str] | None = None) -> dict:
+    form = build_ats_form("https://boards.greenhouse.io/exampleai/jobs/4012345", GREENHOUSE_QUESTIONS,
+                          GREENHOUSE_PROFILE, fetch_status="fetched", owner_answers=owner_answers or {},
+                          has_approved_cv=True)
+    return {"cover_letter": "", "cv_path": cv_path, "answers": {}, "ats_form": form}
+
+
+async def test_greenhouse_form_is_filled_only_from_mapped_answers(
+    chromium_available, site, settings, packet, tmp_path
+):
+    gh = _greenhouse_packet(packet["cv_path"], {"question_111": "30 days", "question_222": "No"})
+    assert gh["ats_form"]["complete"] is True
+    ledger = FakeLedger()
+    seen: dict = {}
+
+    async def owner_reviews(page) -> None:
+        seen["notice"] = await page.input_value("#q111")
+        seen["sponsorship"] = await page.locator("#q222 option:checked").inner_text()
+        seen["gender"] = await page.input_value("#gender")
+        seen["consent"] = await page.is_checked("#consent")
+        seen["resume"] = await page.evaluate("document.getElementById('resume').files.length")
+
+    result = await _assistant(settings).run(
+        f"{site.base}/greenhouse.html", CANDIDATE, gh, kind="application", entity_id=20, content_hash="abc",
+        evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger, owner_action=owner_reviews,
+    )
+    assert result.handed_off is True and result.status == "owner_outcome_unknown"
+    assert seen == {"notice": "30 days", "sponsorship": "No", "gender": "", "consent": False, "resume": 1}
+    assert result.owner_fields == ["I consent to the privacy policy"]  # left for the owner, not a stop
+    assert not any(request.startswith("POST") for request in site.requests)
+
+
+async def test_greenhouse_unanswered_or_unknown_questions_stop_before_the_handoff(
+    chromium_available, site, settings, packet, tmp_path
+):
+    unanswered = _greenhouse_packet(packet["cv_path"])  # notice period and sponsorship are unanswered
+    assert {item["field"] for item in unanswered["ats_form"]["blocking"]} == {"question_111", "question_222"}
+    ledger = FakeLedger()
+    result = await _assistant(settings).run(
+        f"{site.base}/greenhouse.html", CANDIDATE, unanswered, kind="application", entity_id=21,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_no_owner,
+    )
+    assert result.status == "manual_action_required" and result.handed_off is False
+    assert "What is your notice period?" in result.unresolved_required
+    assert [call[0] for call in ledger.calls] == ["reserve", "release"]
+
+    answered = _greenhouse_packet(packet["cv_path"], {"question_111": "30 days", "question_222": "No"})
+    ledger = FakeLedger()
+    unknown = await _assistant(settings).run(
+        f"{site.base}/greenhouse-unknown.html", CANDIDATE, answered, kind="application", entity_id=22,
+        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
+        owner_action=_no_owner,
+    )
+    assert unknown.status == "manual_action_required" and unknown.handed_off is False
+    assert "Describe your favourite paper" in unknown.unresolved_required
+    assert [call[0] for call in ledger.calls] == ["reserve", "release"]

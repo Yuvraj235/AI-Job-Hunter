@@ -36,7 +36,8 @@ def main() -> int:
     print(f"API: {health.get('status')}  profile imported: {health.get('profile_imported')}")
     unsafe = [
         key
-        for key in ("auto_submit_enabled", "email_send_enabled", "contact_form_submit_enabled", "follow_up_send_enabled")
+        for key in ("auto_submit_enabled", "assisted_submit_enabled", "email_send_enabled", "contact_form_submit_enabled",
+                    "follow_up_send_enabled")
         if health.get(key)
     ]
     print(f"DRY_RUN={health.get('dry_run')}  enabled outbound switches: {unsafe or 'none'}")

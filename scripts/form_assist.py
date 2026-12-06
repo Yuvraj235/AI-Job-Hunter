@@ -1,10 +1,19 @@
-"""Host-side employer-form assistant.
+"""Host-side employer-form assistant. It never clicks Submit.
 
 Examples (run from the project root on the Mac, not inside Docker):
 
+    # Preview (default): fill verified fields in a visible browser; every request that could
+    # submit anything is blocked and no file is uploaded. Close the window when done.
     .venv/bin/python scripts/form_assist.py --application-id 12
-    .venv/bin/python scripts/form_assist.py --application-id 12 --cv data/private/tailored_cvs/job_12/cv.pdf
-    .venv/bin/python scripts/form_assist.py --url https://careers.example.com/contact --kind contact_form
+
+    # Owner-assisted attempt for an APPROVED packet (needs ASSISTED_SUBMIT_ENABLED=true and
+    # DRY_RUN=false on the API): the API re-checks the vacancy and reserves the attempt, the
+    # form is filled, the hand-off is recorded, the approved CV is uploaded and the browser is
+    # handed to you. You review and click Submit yourself; then record the outcome in the
+    # dashboard (decision queue).
+    .venv/bin/python scripts/form_assist.py --application-id 12 --assist
+
+    .venv/bin/python scripts/form_assist.py --url https://careers.example.com/apply --inspect-only
 
 The API requires a credential. Create a scoped service token once on the host (it is printed
 once) and keep it in an owner-only file or the environment, never in the repository:
@@ -13,10 +22,8 @@ once) and keep it in an owner-only file or the environment, never in the reposit
     # store it in data/private/form_assist.token (chmod 600) and pass --token-file, or export
     # JOB_HUNTER_API_TOKEN for this shell only.
 
-The browser opens headed by default so you can watch, review and finish the form yourself.
-Nothing is submitted unless --submit is given AND the central permission guard allows it
-(emergency stop off, DRY_RUN=false, the per-action switch on, a current human approval for
-this exact content, daily cap not reached). With the safe defaults it will always refuse.
+The token can reserve, hand off and report an attempt, but it can never record a submission:
+only you can, in the dashboard.
 """
 
 from __future__ import annotations
@@ -36,7 +43,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from job_hunter.browser.form_assistant import FormAssistant  # noqa: E402
+from job_hunter.browser.form_assistant import FormAssistant, LedgerRefused  # noqa: E402
 from job_hunter.config import get_settings  # noqa: E402
 from job_hunter.permissions import (  # noqa: E402
     OutboundAction,
@@ -195,10 +202,46 @@ def _host_guard(api: str, application_id: int | None = None):
     return RemotePermissionGuard(api, application_id)
 
 
+class ApiAttemptLedger:
+    """The attempt ledger through the local API (form_assist scope). Refusals carry the reasons;
+    a transport error is raised as is (an attempt that may have been handed off then becomes
+    uncertain after its lease and the owner resolves it)."""
+
+    def __init__(self, api: str, application_id: int):
+        self.base = f"{api}/api/v1/applications/{application_id}/attempts"
+
+    def _post(self, path: str, payload: dict) -> dict:
+        response = httpx.post(f"{self.base}{path}", json=payload, headers=_headers(), timeout=60)
+        _refuse_auth(response)
+        if response.status_code in {404, 409, 422}:
+            detail = response.json().get("detail") if response.headers.get("content-type", "").startswith(
+                "application/json") else response.text
+            reasons = detail.get("reasons") if isinstance(detail, dict) else [str(detail)]
+            raise LedgerRefused([str(reason) for reason in reasons or ["Refused."]])
+        response.raise_for_status()
+        return response.json()
+
+    def reserve(self, content_hash: str) -> dict:
+        return self._post("", {"content_sha256": content_hash})
+
+    def handoff(self, token: str, content_hash: str) -> dict:
+        return self._post("/handoff", {"reservation_token": token, "content_sha256": content_hash})
+
+    def release(self, token: str, reason: str) -> None:
+        self._post("/release", {"reservation_token": token, "reason": reason[:500]})
+
+    def outcome(self, token: str, *, confirmation_detected: bool, evidence: dict) -> dict:
+        return self._post("/outcome", {"reservation_token": token, "confirmation_detected": confirmation_detected,
+                                       **{key: value for key, value in evidence.items() if value}})
+
+
 def _flatten_answers(answers: dict) -> dict[str, str]:
-    """API answers look like {"email": {"value": ..., "source": ...}}; keep verified values only."""
+    """API answers look like {"email": {"value": ..., "source": ...}}; keep verified values only.
+    Keys starting with "_" (the ATS form, the owner's answers) are structured data, not answers."""
     flat: dict[str, str] = {}
     for key, value in (answers or {}).items():
+        if str(key).startswith("_"):
+            continue
         if isinstance(value, dict):
             if value.get("value") and value.get("source") != "manual_required":
                 flat[key.replace("_", " ")] = str(value["value"])
@@ -219,11 +262,16 @@ def main() -> None:
     parser.add_argument("--headless", action="store_true", help="Run without a visible window.")
     parser.add_argument("--inspect-only", action="store_true", help="Only list fields; no filling.")
     parser.add_argument(
-        "--submit",
+        "--assist",
         action="store_true",
-        help="Attempt submission (still requires every permission gate to pass).",
+        help="Owner-assisted attempt for an approved packet: fill, upload the approved CV and hand the form "
+        "to you. You click Submit yourself; the assistant never does.",
     )
     args = parser.parse_args()
+    if args.assist and args.application_id is None:
+        raise SystemExit("--assist needs --application-id (an approved packet).")
+    if args.assist and args.headless:
+        raise SystemExit("--assist needs a visible browser so you can review and submit the form yourself.")
 
     settings = get_settings()
     api = args.api.rstrip("/")
@@ -259,6 +307,7 @@ def main() -> None:
     packet = {
         "cover_letter": (application or {}).get("cover_letter", ""),
         "answers": _flatten_answers((application or {}).get("answers") or {}),
+        "ats_form": (application or {}).get("ats_form") or {},
         "cv_path": _resolve_cv(args, application),
         "candidate_snapshot": ((application or {}).get("result") or {}).get("candidate_snapshot") or {},
         "freeze_candidate": application is not None,
@@ -273,7 +322,9 @@ def main() -> None:
             entity_id=entity_id,
             content_hash=str((application or {}).get("content_sha256") or ""),
             evidence_dir=Path(settings.evidence_dir) / "forms",
-            submit=args.submit,
+            mode="assist" if args.assist else "preview",
+            ledger=ApiAttemptLedger(api, args.application_id) if args.assist else None,
+            keep_open_for_review=not args.headless,
         )
     )
     payload = result.as_dict()
@@ -282,6 +333,8 @@ def main() -> None:
         _post_result(api, args.application_id, payload)
     if result.manual_completion_url:
         print(f"\nFinish manually here: {result.manual_completion_url}")
+    if result.handed_off:
+        print("\nRecord whether you submitted it in the dashboard: Decision queue → Attempts.")
 
 
 if __name__ == "__main__":
