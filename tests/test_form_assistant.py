@@ -43,7 +43,6 @@ _CLICK_THEN_THANKS = (
     "event.preventDefault(); window.__submitted = true; "
     "fetch('/clicked').then(() => { location.href = '/thank-you.html'; });"
 )
-_CLICK_ONLY = "event.preventDefault(); window.__submitted = true; fetch('/clicked');"
 
 
 def _page(form_body: str, onsubmit: str = _CLICK_THEN_THANKS, extra: str = "") -> str:
@@ -61,7 +60,6 @@ PAGES = {
 <label><input type="checkbox" name="privacy" required> I agree to the privacy policy</label>"""
     ),
     "careers-clean.html": _page(_FORM_FIELDS),
-    "careers-unconfirmed.html": _page(_FORM_FIELDS, onsubmit=_CLICK_ONLY),
     "careers-captcha.html": _page(
         _FORM_FIELDS, extra='<div class="g-recaptcha" data-sitekey="test"></div>'
     ),
@@ -205,7 +203,7 @@ def packet(tmp_path: Path) -> dict:
 
 
 class AllowAllGuard(PermissionGuard):
-    """Test-only guard that permits everything, to exercise the confirmation logic."""
+    """Test-only guard that permits everything, to exercise the form logic."""
 
     def check(self, action, **_kwargs):  # type: ignore[override]
         return PermissionDecision(action=action, allowed=True, reasons=[])
@@ -383,16 +381,23 @@ async def _no_owner(_page) -> None:
     return None
 
 
-async def _owner_clicks_submit(page) -> None:
-    async with page.expect_navigation(timeout=10_000):
-        await page.click("#submit-btn")
+async def _owner_presses_submit(page) -> None:
+    """The worst case: the owner re-enables Submit in the assistant browser and presses it."""
+    await page.evaluate("for (const b of document.querySelectorAll('button')) b.disabled = false")
+    await page.click("#submit-btn")
+    await page.wait_for_timeout(500)
+
+
+def _only_the_page_was_fetched(site, page: str) -> bool:
+    """The fixture server saw the page itself (and maybe a favicon) and nothing else."""
+    return [request for request in site.requests if request != "/favicon.ico"] == [f"/{page}"]
 
 
 async def test_linkedin_is_blocked_without_launching_a_browser(settings, tmp_path, monkeypatch):
-    async def never_launch(self):
+    def never_launch(self):
         raise AssertionError("browser must not be launched")
 
-    monkeypatch.setattr(FormAssistant, "_launch", never_launch)
+    monkeypatch.setattr(FormAssistant, "_browser", never_launch)
     for mode in ("preview", "assist"):
         ledger = FakeLedger()
         result = await FormAssistant(settings, allow_local_test_hosts=True).run(
@@ -507,8 +512,9 @@ async def test_preview_blocks_every_submission_even_if_submit_is_pressed(
         content_hash="abc", evidence_dir=tmp_path / "evidence", owner_action=owner_presses_submit,
     )
     assert result.status == "prefilled_awaiting_approval"
-    assert result.blocked_requests == ["POST /apply"]
-    assert not any(request.startswith("POST") for request in site.requests)
+    host = site.base.removeprefix("http://")
+    assert f"POST {host}/apply" in result.blocked_requests
+    assert _only_the_page_was_fetched(site, "careers-post.html")
 
 
 async def test_emergency_stop_blocks_form_prefill_before_candidate_data_is_filled(
@@ -548,7 +554,7 @@ async def test_assist_is_refused_by_the_ledger_with_safe_defaults(
     result = await _assistant(settings).run(
         f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=9,
         content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
-        owner_action=_owner_clicks_submit,
+        owner_action=_owner_presses_submit,
     )
     assert result.status == "blocked"
     assert any("DRY_RUN" in reason for reason in result.blocked_reasons)
@@ -564,7 +570,7 @@ async def test_captcha_stops_for_a_human_and_releases_the_reservation(
     result = await _assistant(settings).run(
         f"{site.base}/careers-captcha.html", CANDIDATE, packet, kind="application", entity_id=10,
         content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
-        owner_action=_owner_clicks_submit,
+        owner_action=_owner_presses_submit,
     )
     assert result.status == "manual_action_required"
     assert result.captcha_detected is True
@@ -620,35 +626,26 @@ async def test_assist_hands_off_before_the_cv_upload_and_never_clicks_submit(
     assert "/clicked" not in site.requests
 
 
-async def test_assist_captures_the_confirmation_only_after_the_owner_submits(
+async def test_owner_pressing_submit_in_the_assistant_browser_sends_nothing(
     chromium_available, site, settings, packet, tmp_path
 ):
+    """The final submission happens only in the owner's own browser: even a deliberate click on
+    Submit inside the assistant browser cannot reach the employer's server."""
     ledger = FakeLedger()
-    confirmed = await _assistant(settings).run(
+    result = await _assistant(settings).run(
         f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=13,
         content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
-        owner_action=_owner_clicks_submit,
+        owner_action=_owner_presses_submit,
     )
-    assert confirmed.status == "owner_confirmation_detected"
-    assert confirmed.submitted is False  # the owner submitted; the assistant never records it as its own
-    assert "thank" in confirmed.final_url
-    assert Path(confirmed.post_submit_screenshot_path).is_file()
-    assert ledger.calls[-1][0] == "outcome" and ledger.calls[-1][1] is True
-    assert "/clicked" in site.requests
-
-    async def owner_clicks_without_confirmation(page) -> None:
-        await page.click("#submit-btn")
-        await page.wait_for_timeout(300)
-
-    unconfirmed_ledger = FakeLedger()
-    unconfirmed = await _assistant(settings).run(
-        f"{site.base}/careers-unconfirmed.html", CANDIDATE, packet, kind="application", entity_id=16,
-        content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=unconfirmed_ledger,
-        owner_action=owner_clicks_without_confirmation,
-    )
-    assert unconfirmed.status == "owner_outcome_unknown"
-    assert unconfirmed.confirmation_evidence == ""
-    assert unconfirmed_ledger.calls[-1][0] == "outcome" and unconfirmed_ledger.calls[-1][1] is False
+    assert result.handed_off is True
+    assert result.status == "owner_outcome_unknown"
+    assert result.submitted is False
+    assert "thank" not in result.final_url  # the page could not leave the form
+    host = site.base.removeprefix("http://")
+    assert f"GET {host}/clicked" in result.blocked_requests  # the page's submit handler was refused
+    assert ledger.calls[-1][0] == "outcome" and ledger.calls[-1][1] is False
+    assert any("your own browser" in note for note in result.notes)
+    assert _only_the_page_was_fetched(site, "careers-clean.html")
 
 
 async def test_refused_handoff_uploads_nothing(chromium_available, site, settings, packet, tmp_path):
@@ -656,7 +653,7 @@ async def test_refused_handoff_uploads_nothing(chromium_available, site, setting
     result = await _assistant(settings).run(
         f"{site.base}/careers-clean.html", CANDIDATE, packet, kind="application", entity_id=17,
         content_hash="abc", evidence_dir=tmp_path / "evidence", mode="assist", ledger=ledger,
-        owner_action=_owner_clicks_submit,
+        owner_action=_owner_presses_submit,
     )
     assert result.status == "blocked" and result.handed_off is False
     assert "Resume/CV" not in result.filled
@@ -696,7 +693,7 @@ async def test_greenhouse_form_is_filled_only_from_mapped_answers(
     assert result.handed_off is True and result.status == "owner_outcome_unknown"
     assert seen == {"notice": "30 days", "sponsorship": "No", "gender": "", "consent": False, "resume": 1}
     assert result.owner_fields == ["I consent to the privacy policy"]  # left for the owner, not a stop
-    assert not any(request.startswith("POST") for request in site.requests)
+    assert _only_the_page_was_fetched(site, "greenhouse.html")
 
 
 async def test_greenhouse_unanswered_or_unknown_questions_stop_before_the_handoff(

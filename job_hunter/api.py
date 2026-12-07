@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from job_hunter.application_attempts import (
+    OFFICIAL_CHANNELS,
     POST_HANDOFF_STATES,
     AttemptRefused,
     active_attempt,
@@ -26,6 +27,7 @@ from job_hunter.application_attempts import (
     attempt_events,
     attempt_payload,
     attempts_for,
+    current_identity_problems,
     handoff_attempt,
     record_attempt_outcome,
     recover_stale_attempts,
@@ -1321,6 +1323,10 @@ def get_application(application_id: int, session: SessionDep):
             else None
         ),
         "content_sha256": content_hash,
+        # Live from the identity registry (never the saved gates): non-empty means the packet cannot
+        # be approved, reserved or handed off until the employer's identity is verified again.
+        "identity_problems": (current_identity_problems(session, application)
+                              if application.channel in OFFICIAL_CHANNELS else []),
         "ats_form": dict((application.answers or {}).get("_ats_form") or {}),
         "attempts": [attempt_payload(row, events=attempt_events(session, row.id))
                      for row in attempts_for(session, application.id)],
@@ -1390,6 +1396,11 @@ def approve_application(application_id: int, request: ApprovalRequest, session: 
         gates = dict((application.job.metadata_json or {}).get("application_gates") or {}) if application.job else {}
         if request.decision == "approved" and gates.get("decision") == "reject":
             return HTTPException(status_code=409, detail="The job now fails a hard application gate; it cannot be approved.")
+        if (request.decision == "approved" and application.channel in OFFICIAL_CHANNELS
+                and (identity := current_identity_problems(session, application))):
+            return HTTPException(status_code=409, detail=(
+                "The employer's identity is not verified now, so this packet cannot be approved: "
+                + "; ".join(identity)))
         if request.decision == "approved" and (blocking := ats_blocking(application)):
             return HTTPException(status_code=409, detail=(
                 "Answer the employer's required questions first (decision queue → missing answers): "

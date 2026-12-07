@@ -343,6 +343,9 @@ def render_identity(item: dict, index: int) -> None:
             st.warning(reason)
         if item.get("other_blockers"):
             st.caption("Other open checks: " + "; ".join(item["other_blockers"]))
+        for stale in item.get("stale_packets", []):
+            st.error(f"Packet #{stale['application_id']} ({stale['status']}) can no longer be approved or submitted: "
+                     "its employer identity does not hold now. Re-confirm the identity or dismiss the packet.")
         st.markdown("**Claimed by the job sources (not proof):** " + (", ".join(item["claimed_domains"]) or "—"))
         for url in item.get("candidate_urls", [])[:6]:
             st.link_button(f"Open {url[:80]}", url)
@@ -433,12 +436,15 @@ def render_packet(item: dict, section: str) -> None:
         permission = packet_detail.get("permission", {})
         st.caption(f"{action}: {'ALLOWED' if permission.get('allowed') else 'blocked'} — "
                    + "; ".join(permission.get("reasons", [])))
+        identity_problems = item.get("identity_problems") or packet_detail.get("identity_problems") or []
+        for problem in identity_problems:
+            st.error(problem)
         cols = st.columns(3)
         with cols[0]:
             act("Approve this exact content", f"{section}_approve_{application_id}",
                 f"/api/v1/applications/{application_id}/approve", {"action": action},
                 success="Approved (nothing was sent or submitted).", button_type="primary",
-                disabled=bool(item.get("blocking_questions")))
+                disabled=bool(item.get("blocking_questions") or identity_problems))
         with cols[1]:
             act("Revoke approval", f"{section}_revoke_{application_id}", f"/api/v1/applications/{application_id}/approve",
                 {"action": action, "decision": "revoked"}, success="Approval revoked.")
@@ -447,6 +453,8 @@ def render_packet(item: dict, section: str) -> None:
                 {"decision": "dismissed"}, success="Dismissed.")
         if item.get("blocking_questions"):
             st.caption("Answer the required employer questions (Missing answers) before approving.")
+        if identity_problems:
+            st.caption("The employer's identity must be verified again (Employer identity) before approving.")
 
 
 def render_answers(item: dict) -> None:
@@ -583,8 +591,9 @@ with tab_decisions:
                 st.caption("Preview: fills verified fields; every submission is blocked and no file is uploaded.")
                 st.code(f".venv/bin/python scripts/form_assist.py --application-id {item['application_id']} --assist",
                         language="bash")
-                st.caption("Assisted attempt (needs ASSISTED_SUBMIT_ENABLED=true and DRY_RUN=false): the vacancy is "
-                           "re-checked, the approved CV uploaded and the form handed to you. You click Submit.")
+                st.caption("Assisted attempt (needs ASSISTED_SUBMIT_ENABLED=true and DRY_RUN=false): identity and "
+                           "vacancy are re-checked and an offline filled copy is shown for reference (it cannot "
+                           "send anything). You submit in your own browser at the official URL, then record it here.")
         if not sections.get("awaiting_submission"):
             st.caption("No approved packet is waiting for submission.")
 
@@ -802,6 +811,8 @@ with tab_applications:
         is_email = packet["channel"] in {"local_email_draft", "speculative_email"}
         action = "email_send" if is_email else "application_submit"
         st.write(f"Status: **{packet['status']}** · Next: {packet.get('next_action') or '—'}")
+        for problem in packet.get("identity_problems") or []:
+            st.error(problem)
         permission = packet.get("permission", {})
         st.caption(
             f"{action}: {'ALLOWED' if permission.get('allowed') else 'blocked'} — "
@@ -828,9 +839,9 @@ with tab_applications:
                 f".venv/bin/python scripts/form_assist.py --application-id {packet['id']}",
                 language="bash",
             )
-            st.caption("Runs on your Mac in a visible browser and pre-fills verified fields only (preview: every "
-                       "submission is blocked). Add --assist on an approved packet to have the form handed to you; "
-                       "the assistant never clicks Submit.")
+            st.caption("Runs on your Mac in a visible browser that is cut off from the network before anything "
+                       "is filled: nothing in it can be sent. Add --assist on an approved packet to reserve the "
+                       "attempt; you then submit in your own browser and record the outcome here.")
             if packet.get("attempts"):
                 with st.expander("Application attempts"):
                     st.json(packet["attempts"])
@@ -849,7 +860,8 @@ with tab_applications:
             with st.expander("What changed vs. the original CV"):
                 st.json(tailored.get("changes", {}))
         buttons = st.columns(4)
-        if buttons[0].button("Approve this exact content", key=f"approve_{packet['id']}", use_container_width=True):
+        if buttons[0].button("Approve this exact content", key=f"approve_{packet['id']}", use_container_width=True,
+                             disabled=bool(packet.get("identity_problems"))):
             try:
                 result = post(f"/api/v1/applications/{packet['id']}/approve", {"action": action})
                 st.success(f"Approved. External action now: {'allowed' if result['permission_now']['allowed'] else 'still blocked'}.")

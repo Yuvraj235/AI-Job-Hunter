@@ -252,7 +252,9 @@ class AttemptTokenRequest(BaseModel):
 
 
 class AttemptOutcomeRequest(BaseModel):
-    """What the form assistant observed after the owner acted. It never records a submission."""
+    """The form assistant's report after the hand-off. It never records a submission: the
+    assistant browser cannot send one (the owner submits in their own browser), so the current
+    assistant always reports ``confirmation_detected=False``."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -264,7 +266,8 @@ class AttemptOutcomeRequest(BaseModel):
     screenshot_path: str = Field(default="", max_length=500)
     started_at: str = Field(default="", max_length=40)
     completed_at: str = Field(default="", max_length=40)
-    #: Non-GET requests the page made after the hand-off (e.g. the owner's submission), method and path only.
+    #: Requests the page attempted after the hand-off, every one refused by the network guard
+    #: (method, host and path only; never the query string).
     requests_after_handoff: list[str] = Field(default_factory=list, max_length=20)
 
 

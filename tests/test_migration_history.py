@@ -507,18 +507,22 @@ def test_the_entrypoint_migrates_only_after_a_verified_backup(tmp_path):
 PHASE_B_TABLES = ("posting_claims", "application_attempts", "application_attempt_events")
 
 
-def _attempt_history(db: Path, state: str = "submitted", ids: dict[str, int] | None = None) -> dict[str, int]:
-    """A submitted owner-assisted attempt with its claim and append-only evidence."""
+def _attempt_history(db: Path, state: str = "submitted", ids: dict[str, int] | None = None, *,
+                     claim_released: bool = False, token: str = "att-1") -> dict[str, int]:
+    """An owner-assisted attempt in ``state`` with its posting claim and append-only evidence."""
     ids = ids or _security_history(db)
     handed = state in {"handed_off", "awaiting_owner_confirmation", "uncertain", "submitted", "not_submitted"}
     with _connect(db) as con:
-        packet = _insert(con, "applications", job_id=ids["job"], channel="official_application_url",
+        channel = "official_application_url" if token == "att-1" else f"official_application_url_{token}"
+        packet = _insert(con, "applications", job_id=ids["job"], channel=channel,
                          status="SUBMITTED" if state == "submitted" else "APPROVED")
-        _insert(con, "posting_claims", posting_key="ats:greenhouse:acme:1", application_id=packet,
-                job_id=ids["job"], created_at=NOW)
+        _insert(con, "posting_claims", posting_key=f"ats:greenhouse:acme:{token}", application_id=packet,
+                job_id=ids["job"], created_at=NOW, released_at=NOW if claim_released else None,
+                release_reason="Withdrawn." if claim_released else "")
         attempt = _insert(con, "application_attempts", application_id=packet, job_id=ids["job"], state=state,
-                          reservation_token="att-1", posting_key="ats:greenhouse:acme:1", content_sha256="b" * 64,
-                          reserved_at=NOW, lease_expires_at=NOW, handed_off_at=NOW if handed else None)
+                          reservation_token=token, posting_key=f"ats:greenhouse:acme:{token}",
+                          content_sha256="b" * 64, reserved_at=NOW, lease_expires_at=NOW,
+                          handed_off_at=NOW if handed else None)
         for kind in ("reservation", "handoff") if handed else ("reservation",):
             _insert(con, "application_attempt_events", attempt_id=attempt, application_id=packet, kind=kind,
                     details='{"content_sha256": "bbbb"}', created_at=NOW)
@@ -543,7 +547,7 @@ def test_07_is_additive_and_protects_the_attempt_evidence(alembic_db):
             _insert(con, "application_attempt_events", attempt_id=ids["attempt"], application_id=ids["packet"],
                     kind="handoff", created_at=NOW)
         with pytest.raises(sqlite3.IntegrityError):  # a second active claim on the same posting
-            _insert(con, "posting_claims", posting_key="ats:greenhouse:acme:1", application_id=ids["application"],
+            _insert(con, "posting_claims", posting_key="ats:greenhouse:acme:att-1", application_id=ids["application"],
                     job_id=ids["job"], created_at=NOW)
         with pytest.raises(sqlite3.IntegrityError):  # a hand-off state without a recorded hand-off time
             _insert(con, "application_attempts", application_id=ids["application"], job_id=ids["job"],
@@ -552,28 +556,57 @@ def test_07_is_additive_and_protects_the_attempt_evidence(alembic_db):
             con.execute("DELETE FROM application_attempts WHERE id = ?", (ids["attempt"],))
     with _connect(db) as con:
         _insert(con, "application_attempts", application_id=ids["packet"], job_id=ids["job"], attempt=2,
-                state="reserved", reservation_token="att-3", posting_key="ats:greenhouse:acme:1",
+                state="reserved", reservation_token="att-3", posting_key="ats:greenhouse:acme:att-1",
                 reserved_at=NOW, lease_expires_at=NOW)
         with pytest.raises(sqlite3.IntegrityError):  # one active attempt per posting
             _insert(con, "application_attempts", application_id=ids["application"], job_id=ids["job"],
-                    state="reserved", reservation_token="att-4", posting_key="ats:greenhouse:acme:1",
+                    state="reserved", reservation_token="att-4", posting_key="ats:greenhouse:acme:att-1",
                     reserved_at=NOW, lease_expires_at=NOW)
 
 
-@pytest.mark.parametrize("state", ["reserved", "handed_off", "awaiting_owner_confirmation", "uncertain"])
-def test_07_rollback_refuses_while_an_attempt_is_unresolved(alembic_db, state):
-    config, db = alembic_db
-    command.upgrade(config, "head")
-    _attempt_history(db, state)
-    with pytest.raises(RuntimeError, match="application attempt"):
+def _assert_unchanged_after_refusal(config, db: Path, match: str) -> None:
+    history = {table: _rows(db, table) for table in PHASE_B_TABLES}
+    with pytest.raises(RuntimeError, match=match) as refused:
         command.downgrade(config, "20261206_06")
+    assert "Nothing was changed" in str(refused.value) and "Rolling back Phase B" in str(refused.value)
     assert _revision(db) == SCHEMA_HEAD and set(PHASE_B_TABLES) <= _tables(db)
+    assert {table: _rows(db, table) for table in PHASE_B_TABLES} == history  # all audit history intact
+    assert not {name for name in _tables(db) if name.startswith("archived_20261207_07_")}
 
 
-def test_07_rollback_archives_the_ledger_and_re_upgrade_restores_it(alembic_db):
+@pytest.mark.parametrize("state", ["reserved", "handed_off", "awaiting_owner_confirmation", "uncertain",
+                                   "submitted", "not_submitted"])
+def test_07_rollback_refuses_while_an_attempt_needs_enforcement(alembic_db, state):
+    """Open attempts and every attempt that was ever handed to the owner (including the completed
+    ``submitted`` and ``not_submitted`` ones) would lose their duplicate prevention under older code."""
     config, db = alembic_db
     command.upgrade(config, "head")
-    _attempt_history(db, "submitted")
+    _attempt_history(db, state, claim_released=True)  # the attempt alone must be enough to refuse
+    _assert_unchanged_after_refusal(config, db, f"application attempt.*1 {state}")
+
+
+def test_07_rollback_refuses_while_a_posting_claim_is_active(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    _attempt_history(db, "cancelled")  # a harmless attempt, but its packet still owns the posting
+    _assert_unchanged_after_refusal(config, db, "1 active posting claim")
+
+
+def test_07_rollback_refuses_a_mixed_ledger_and_names_every_reason(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    ids = _attempt_history(db, "submitted", claim_released=True, token="att-1")
+    _attempt_history(db, "uncertain", ids, token="att-2")
+    _attempt_history(db, "expired", ids, claim_released=True, token="att-3")
+    _assert_unchanged_after_refusal(config, db, r"1 submitted, 1 uncertain.*1 active posting claim")
+
+
+def test_07_rollback_archives_a_ledger_with_nothing_to_enforce_and_re_upgrade_restores_it(alembic_db):
+    """Attempts closed before any hand-off and released claims: nothing for older code to enforce."""
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    ids = _attempt_history(db, "cancelled", claim_released=True, token="att-1")
+    _attempt_history(db, "expired", ids, claim_released=True, token="att-2")
     history = {table: _rows(db, table) for table in PHASE_B_TABLES}
     command.downgrade(config, "20261206_06")
     assert _revision(db) == "20261206_06"

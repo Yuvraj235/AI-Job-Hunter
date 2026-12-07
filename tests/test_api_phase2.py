@@ -14,7 +14,7 @@ from job_hunter import api
 from job_hunter.config import Settings
 from job_hunter.database import Base, build_engine
 from job_hunter.email_dispatch import HandoffTicket
-from job_hunter.employer_identity import confirm_employer_domain
+from job_hunter.employer_identity import confirm_employer_board, confirm_employer_domain
 from job_hunter.gmail import (
     GMAIL_COMPOSE_SCOPE,
     GMAIL_READONLY_SCOPE,
@@ -50,8 +50,11 @@ def db(tmp_path: Path, monkeypatch):
                             subject="Hello", body="Body", recipient="careers@example.ai",
                             result={"recipient": "careers@example.ai", "evidence_url": "https://example.ai/careers"})
         session.add_all([packet, email])
-        # The user confirmed Example AI's domain, so careers@example.ai is the verified employer's.
+        # The user confirmed Example AI's domain, so careers@example.ai is the verified employer's,
+        # and its Greenhouse board, which the official packet's URL is on (identity is re-read live
+        # at approval).
         confirm_employer_domain(session, "Example AI", "https://example.ai")
+        confirm_employer_board(session, "Example AI", "https://boards.greenhouse.io/exampleai")
         session.commit()
         yield session, settings, job, packet, email
     engine.dispose()

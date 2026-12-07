@@ -552,10 +552,11 @@ class ApplicationAttempt(Base):
     """Durable ledger of one owner-assisted application attempt (``job_hunter.application_attempts``).
 
     ``reserved`` (approval, content and a fresh OPEN vacancy check verified; nothing sent) →
-    ``handed_off`` (committed *before* the CV is uploaded and the filled form is handed to the
-    owner: the point after which the application may have been submitted) →
-    ``awaiting_owner_confirmation`` (the assistant saw a confirmation page) or ``uncertain``
-    (no outcome) → the owner records ``submitted`` or ``not_submitted``. Before the hand-off a
+    ``handed_off`` (committed *before* the CV is attached and the attempt is handed to the
+    owner: the point after which the owner may submit, in their own browser) →
+    ``uncertain`` (the assistant's report: it cannot see a submission; older clients could report
+    ``awaiting_owner_confirmation`` for a confirmation page) → the owner records ``submitted`` or
+    ``not_submitted``. Before the hand-off a
     reservation can only end ``cancelled`` (stopped, withdrawn) or ``expired`` (process stopped).
     At most one active attempt per packet and per posting (partial unique indexes); rows are
     audit history and are never deleted.

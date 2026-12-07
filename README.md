@@ -38,7 +38,7 @@ directly only while the API is stopped. Set up the n8n credential as described i
 | Eligibility | `ELIGIBLE_CONFIRMED`, `ELIGIBLE_CONTRACTOR`, `ELIGIBLE_EOR`, `INELIGIBLE`, `UNKNOWN_REQUIRES_REVIEW` with quote, URL, confidence, date; packets need confidence ≥ 0.8 |
 | Matching | Fit-only score (role, required/preferred skills, experience & seniority, domain, education, arrangement, startup); missing requirements and disqualifiers; ≥70 to prepare. Eligibility is a separate hard gate |
 | Preparation | Tailored CV (MD/DOCX/PDF, truth-checked, original untouched), cover letter, truthful answers, company-specific outreach draft → `AWAITING_APPROVAL` |
-| Your action | Dashboard **Decision queue**: confirm employers, review eligibility, answer employer questions, approve packets; apply yourself or preview with the Playwright form assistant (owner-assisted attempts are off by default and never click Submit); create Gmail drafts; record outcomes |
+| Your action | Dashboard **Decision queue**: confirm employers, review eligibility, answer employer questions, approve packets; apply yourself or preview with the Playwright form assistant (its browser is offline before anything is filled and cannot submit; owner-assisted attempts are off by default and end with you submitting in your own browser); create Gmail drafts; record outcomes |
 | Tracking | Pipeline statuses with full history, follow-up drafts, reply detection, dashboard, 11-sheet Excel workbook |
 
 ## Documentation

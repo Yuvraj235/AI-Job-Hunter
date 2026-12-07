@@ -21,9 +21,10 @@ class Settings(BaseSettings):
     # centrally by job_hunter.permissions.PermissionGuard.
     dry_run: bool = True
     auto_submit_enabled: bool = False
-    # Owner-assisted submission (Phase B): the form assistant reserves a durable attempt, fills
-    # the approved packet, uploads the approved CV and hands the form to the owner, who clicks
-    # Submit. The system never clicks Submit. Separate from AUTO_SUBMIT_ENABLED; OFF by default.
+    # Owner-assisted submission (Phase B): the form assistant reserves a durable attempt, fills an
+    # offline reference copy of the approved packet (its browser cannot send anything) and hands
+    # the attempt to the owner, who submits in their own browser. The system never submits.
+    # Separate from AUTO_SUBMIT_ENABLED; OFF by default.
     assisted_submit_enabled: bool = False
     email_send_enabled: bool = False
     contact_form_submit_enabled: bool = False

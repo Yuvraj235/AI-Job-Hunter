@@ -27,8 +27,8 @@ class OutboundAction(StrEnum):
     DRAFT_PREPARATION = "draft_preparation"
     FORM_PREFILL = "form_prefill"
     APPLICATION_SUBMIT = "application_submit"
-    #: Owner-assisted submission: the assistant uploads the approved CV and hands the filled form
-    #: to the owner, who submits it. The system never clicks Submit.
+    #: Owner-assisted submission: the assistant fills an offline reference copy (its browser cannot
+    #: send anything) and hands the attempt to the owner, who submits in their own browser.
     ASSISTED_SUBMIT = "assisted_submit"
     EMAIL_SEND = "email_send"
     FOLLOW_UP_SEND = "follow_up_send"

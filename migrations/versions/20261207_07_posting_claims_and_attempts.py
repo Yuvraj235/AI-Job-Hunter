@@ -16,10 +16,19 @@ Existing data: packets prepared by older code have no claim; the new code claims
 next time a packet is prepared or an attempt is reserved, and refuses either when another packet
 already holds the posting.
 
-* ``downgrade`` refuses while any attempt is unresolved (reserved, handed_off,
-  awaiting_owner_confirmation or uncertain): older code has no record that the owner may have
-  submitted. Otherwise it renames the three tables to ``archived_20261207_07_*``. Nothing is
-  dropped.
+* ``downgrade`` refuses whenever the ledger holds a record whose duplicate prevention older code
+  (schema 06) cannot enforce, because it has no posting claims and no attempt ledger:
+
+  - any attempt that is open (reserved, handed_off, awaiting_owner_confirmation, uncertain) or
+    was ever handed to the owner (submitted, not_submitted, or any row with ``handed_off_at``):
+    the application may have reached the employer, and only this ledger says so;
+  - any active posting claim (``released_at IS NULL``): older code could prepare a second packet
+    for a posting that a packet already owns.
+
+  It changes nothing when it refuses; fix forward instead (docs/DEPLOYMENT.md, "Rolling back
+  Phase B"). Only a ledger holding nothing enforceable (attempts cancelled or expired before any
+  hand-off, released claims) is archived: the three tables are renamed to
+  ``archived_20261207_07_*`` with their rows and triggers. Nothing is ever dropped.
 * ``upgrade`` restores those archives when present (forward recovery) and creates the tables
   otherwise. If a table and its archive both exist, it stops for a manual decision.
 
@@ -39,6 +48,9 @@ depends_on = None
 TABLES = ("posting_claims", "application_attempts", "application_attempt_events")
 ARCHIVES = {name: f"archived_20261207_07_{name}" for name in TABLES}
 ACTIVE = "state IN ('reserved', 'handed_off', 'awaiting_owner_confirmation', 'uncertain')"
+#: Attempts older code cannot represent: anything not closed before a hand-off.
+ENFORCED_ATTEMPTS = "state NOT IN ('cancelled', 'expired') OR handed_off_at IS NOT NULL"
+ACTIVE_CLAIMS = "released_at IS NULL"
 # Frozen copy of job_hunter.models.ATTEMPT_EVENT_TRIGGERS (a migration never imports app code).
 TRIGGERS = (
     "CREATE TRIGGER IF NOT EXISTS application_attempt_events_no_update BEFORE UPDATE ON application_attempt_events "
@@ -166,14 +178,32 @@ def upgrade() -> None:
             op.execute(statement)
 
 
+def _enforced_history(bind: sa.engine.Connection) -> list[str]:
+    """What the ledger enforces that schema 06 code could not ([] when nothing would be lost)."""
+    found = []
+    states = bind.execute(sa.text(
+        f"SELECT state, COUNT(*) FROM application_attempts WHERE {ENFORCED_ATTEMPTS} GROUP BY state ORDER BY state"
+    )).all()
+    if states:
+        found.append("application attempts that are open or were handed to the owner ("
+                     + ", ".join(f"{count} {state}" for state, count in states)
+                     + "): the application may have reached the employer, and only this ledger records it")
+    claims = bind.execute(sa.text(f"SELECT COUNT(*) FROM posting_claims WHERE {ACTIVE_CLAIMS}")).scalar_one()
+    if claims:
+        found.append(f"{claims} active posting claim(s): each keeps a second packet from being prepared for a "
+                     "posting another packet already owns")
+    return found
+
+
 def downgrade() -> None:
     bind = op.get_bind()
-    unresolved = bind.execute(sa.text(f"SELECT COUNT(*) FROM application_attempts WHERE {ACTIVE}")).scalar_one()
-    if unresolved:
+    if enforced := _enforced_history(bind):
         raise RuntimeError(
-            f"Refusing to downgrade: {unresolved} application attempt(s) are unresolved. The owner may already "
-            "have submitted them, and older code has no record of that. Resolve them first in the dashboard "
-            "(decision queue → failed and uncertain attempts)."
+            "Refusing to downgrade below 20261207_07. Code at schema 20261206_06 has no posting claims and no "
+            "application-attempt ledger, so it would silently stop enforcing: " + "; ".join(enforced) + ". "
+            "Nothing was changed. Do not restore an older backup over this database either (it would erase these "
+            "records). Fix forward instead, with DRY_RUN=true, ASSISTED_SUBMIT_ENABLED=false and the emergency "
+            "stop on in the meantime (docs/DEPLOYMENT.md, \"Rolling back Phase B\")."
         )
     for live in reversed(TABLES):
         op.rename_table(live, ARCHIVES[live])  # preserved with triggers and rows, never dropped

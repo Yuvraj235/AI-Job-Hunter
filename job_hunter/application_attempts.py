@@ -1,8 +1,10 @@
 """Durable ledger for owner-assisted application attempts (Phase B).
 
-The system never submits an application. The browser assistant fills an employer's form from
-an approved packet and hands it to the owner, who reviews it and clicks Submit. This ledger
-records every attempt so that nothing is ever submitted twice and nothing is ever assumed.
+The system never submits an application. The browser assistant fills an offline reference copy
+of an employer's form from an approved packet (its browser cannot send anything; see
+``job_hunter.browser.network_guard``) and hands the attempt to the owner, who submits it in
+their own browser. This ledger records every attempt so that nothing is ever submitted twice and
+nothing is ever assumed.
 
 States (``application_attempts.state``)::
 
@@ -13,17 +15,18 @@ States (``application_attempts.state``)::
 
 ``reserve``  One write-locked transaction checks, against the database: the packet is an
              approved official application, its content hash matches the hash the assistant is
-             about to fill (and the approval), ``ASSISTED_SUBMIT`` is permitted by the central
+             about to fill (and the approval), the employer's identity is verified *now* in the
+             identity registry (unexpired, unrevoked, and the application URL is on a verified
+             employer domain or ATS board), ``ASSISTED_SUBMIT`` is permitted by the central
              guard (switches, emergency stop, daily cap, gates), no attempt for this packet or
              this posting is active or uncertain, nothing was submitted for the posting before,
              every required ATS question has an approved answer, and the vacancy was re-checked
              OPEN moments ago. It then holds the posting claim and writes a ``reserved`` attempt.
-``handoff``  The point of no return. A second locked transaction re-runs the checks and commits
-             a ``handoff`` evidence row *before* the CV is uploaded or the form is handed to the
-             owner. After it, the application may have been submitted.
-``outcome``  The assistant reports what it saw after the owner acted: a confirmation page
-             (``awaiting_owner_confirmation``) or nothing conclusive (``uncertain``). It never
-             records a submission itself.
+``handoff``  The point of no return. A second locked transaction re-runs every check (identity
+             included) and commits a ``handoff`` evidence row *before* the CV is attached or the
+             attempt is handed to the owner. After it, the owner may submit in their own browser.
+``outcome``  The assistant reports that it handed over (``uncertain``: it cannot see whether the
+             owner submitted). It never records a submission itself.
 ``resolve``  Only the owner (dashboard, ``review`` scope) records ``submitted`` (the packet and
              job become SUBMITTED, an auditable record of the owner's confirmation) or
              ``not_submitted`` (approvals are revoked: a fresh approval is needed before another
@@ -46,6 +49,7 @@ from sqlalchemy.orm import Session
 
 from job_hunter.config import Settings, get_settings
 from job_hunter.email_dispatch import _application, _audit, _move, run_locked
+from job_hunter.employer_identity import company_key, identity_snapshot
 from job_hunter.models import (
     ACTIVE_ATTEMPT_STATES,
     Application,
@@ -62,6 +66,7 @@ from job_hunter.permissions import (
 )
 from job_hunter.postings import canonical_posting_key
 from job_hunter.statuses import ApplicationStatus, PipelineStatus, transition_job
+from job_hunter.vacancy import url_origin
 
 A = ApplicationStatus
 OFFICIAL_CHANNELS = frozenset({"official_application_url"})
@@ -263,6 +268,32 @@ def _vacancy_reasons(vacancy: dict[str, Any], now: datetime) -> list[str]:
     return []
 
 
+def current_identity_problems(session: Session, application: Application, *,
+                              now: datetime | None = None) -> list[str]:
+    """Why the employer's identity does not hold *right now* for this packet ([] when it does).
+
+    Read live from the identity registry rows: expired, revoked, replaced and registry-removed
+    links, and boards derived from a domain that is no longer verified, are excluded at read
+    time, before any sweep records them. Nothing saved earlier is trusted as proof of identity:
+    not the job's stored gates or identity snapshot, not the packet's approval, not an earlier
+    reservation. The packet's application URL must be on a domain or ATS board verified for
+    the employer now.
+    """
+    job = application.job
+    company = str(job.company if job is not None else "")
+    if not company_key(company):
+        return ["The employer is unknown, so its identity cannot be verified."]
+    snapshot = identity_snapshot(session, company, now=now)
+    if snapshot["status"] != "verified":
+        stale = "; ".join(f"{item['kind']} {item['value']}: {item['problem']}" for item in snapshot["stale"][:3])
+        return [f"{company}'s identity is not verified now ({stale or 'no verified domain or ATS board'})."]
+    url = str(application.application_url or "")
+    origin = url_origin(url, {"company": company, "employer_identity": snapshot})
+    if origin not in {"ats", "employer_domain"}:
+        return [f"The application URL is not on a domain or ATS board verified for {company} now ({origin})."]
+    return []
+
+
 def _attempt_reasons(session: Session, settings: Settings, application: Application, content_fn: ContentFn,
                      expected_hash: str) -> tuple[str, list[str], str]:
     """(code, reasons, server content hash) for the checks shared by reserve and hand-off."""
@@ -278,6 +309,8 @@ def _attempt_reasons(session: Session, settings: Settings, application: Applicat
         return "content_changed", [
             "The packet changed since the assistant loaded it (or since it was approved); reload and review it."
         ], content_hash
+    if identity := current_identity_problems(session, application):
+        return "identity_not_verified", identity, content_hash
     decision = PermissionGuard(settings, session).check(
         OutboundAction.ASSISTED_SUBMIT, entity_type="application", entity_id=application.id,
         content_hash=content_hash,

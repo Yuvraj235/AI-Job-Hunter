@@ -1,16 +1,17 @@
-"""Host-side employer-form assistant. It never clicks Submit.
+"""Host-side employer-form assistant. Its browser cannot submit anything.
 
 Examples (run from the project root on the Mac, not inside Docker):
 
-    # Preview (default): fill verified fields in a visible browser; every request that could
-    # submit anything is blocked and no file is uploaded. Close the window when done.
+    # Preview (default): fill verified fields in a visible browser that is cut off from the
+    # network before anything is entered; no file is attached. Close the window when done.
     .venv/bin/python scripts/form_assist.py --application-id 12
 
     # Owner-assisted attempt for an APPROVED packet (needs ASSISTED_SUBMIT_ENABLED=true and
-    # DRY_RUN=false on the API): the API re-checks the vacancy and reserves the attempt, the
-    # form is filled, the hand-off is recorded, the approved CV is uploaded and the browser is
-    # handed to you. You review and click Submit yourself; then record the outcome in the
-    # dashboard (decision queue).
+    # DRY_RUN=false on the API): the API re-checks the employer identity and the vacancy and
+    # reserves the attempt, an offline copy of the form is filled, the hand-off is recorded
+    # (identity and vacancy re-checked again) and the approved CV attached to the offline copy.
+    # Nothing can be sent from that window: you submit the application yourself in your own
+    # browser at the official URL, then record the outcome in the dashboard (decision queue).
     .venv/bin/python scripts/form_assist.py --application-id 12 --assist
 
     .venv/bin/python scripts/form_assist.py --url https://careers.example.com/apply --inspect-only
@@ -264,14 +265,15 @@ def main() -> None:
     parser.add_argument(
         "--assist",
         action="store_true",
-        help="Owner-assisted attempt for an approved packet: fill, upload the approved CV and hand the form "
-        "to you. You click Submit yourself; the assistant never does.",
+        help="Owner-assisted attempt for an approved packet: fill an offline reference copy of the form "
+        "(the assistant browser cannot send anything) and hand the attempt to you. You submit it yourself "
+        "in your own browser at the official URL, then record the outcome in the dashboard.",
     )
     args = parser.parse_args()
     if args.assist and args.application_id is None:
         raise SystemExit("--assist needs --application-id (an approved packet).")
     if args.assist and args.headless:
-        raise SystemExit("--assist needs a visible browser so you can review and submit the form yourself.")
+        raise SystemExit("--assist needs a visible browser so you can review the filled reference copy.")
 
     settings = get_settings()
     api = args.api.rstrip("/")
@@ -334,7 +336,8 @@ def main() -> None:
     if result.manual_completion_url:
         print(f"\nFinish manually here: {result.manual_completion_url}")
     if result.handed_off:
-        print("\nRecord whether you submitted it in the dashboard: Decision queue → Attempts.")
+        print(f"\nNothing was sent from the assistant browser. Submit the application yourself in your own browser "
+              f"at {url}, then record whether you submitted it in the dashboard: Decision queue → Attempts.")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | `DRY_RUN` | true | Blocks every external action |
 | `AUTO_SUBMIT_ENABLED` | false | Employer application submission |
-| `ASSISTED_SUBMIT_ENABLED` | false | Reserving an owner-assisted attempt: the form assistant fills an approved packet, uploads the approved CV after the hand-off is recorded and hands the form to you. **The system never clicks Submit**; only your dashboard confirmation records a submission |
+| `ASSISTED_SUBMIT_ENABLED` | false | Reserving an owner-assisted attempt: the form assistant fills an offline reference copy of an approved packet and hands the attempt to you. **Its browser cannot send anything**; you submit in your own browser, and only your dashboard confirmation records a submission |
 | `EMAIL_SEND_ENABLED` | false | Sending approved emails (the app's own validated message; the Gmail draft is a preview) |
 | `CONTACT_FORM_SUBMIT_ENABLED` | false | Submitting employer contact/careers forms |
 | `FOLLOW_UP_SEND_ENABLED` | false | Sending follow-ups (also needs email sending) |
@@ -16,6 +16,56 @@
 | Emergency stop | off | Dashboard toggle or `EMERGENCY_STOP=true`; blocks scans, preparation and all external actions |
 
 All checks live in `job_hunter/permissions.py` (`PermissionGuard`). Research, draft preparation and local form pre-filling are separate actions from submission, email sending, follow-up sending and contact-form submission. The host-side form assistant asks the API for decisions and treats any error as a denial. Every external action counts toward the daily cap (`APPLICATIONS_PER_DAY`, max 100).
+
+### Form assistant network isolation
+
+A disabled Submit button proves nothing. Page JavaScript, input handlers, timers, workers,
+service workers, prefetches and redirects can all send requests on their own. The assistant
+browser is therefore cut off below the page (`job_hunter/browser/network_guard.py`), by
+three independent layers:
+
+1. **Egress proxy.** Chromium runs with every connection, loopback included, forced through a
+   proxy owned by the assistant process. It forwards only:
+   * plain-HTTP GET/HEAD requests with no body and no upgrade, one request per connection;
+   * HTTPS tunnels to port 443 of public addresses. The proxy resolves the host and pins the
+     address.
+
+   Private and local destinations, LinkedIn and Indeed are refused. QUIC, DNS prefetch,
+   hyperlink pings and non-proxied WebRTC UDP are disabled.
+2. **Browser context.** Service workers and downloads are blocked. Every request of every
+   page, frame and dedicated worker is routed: GET/HEAD only, and a main-page navigation only
+   for the initial load. WebSockets are closed and pop-ups are closed. Shared workers, WebRTC
+   and WebTransport are removed from every page.
+3. **The freeze.** After the page has loaded, and **before** anything is read, typed, selected
+   or uploaded:
+   * the proxy aborts every open connection and tunnel and refuses every new one;
+   * the context refuses every request (a blocked navigation is answered locally with
+     `204 No Content`, so the page stays put);
+   * offline emulation is switched on.
+
+From then on nothing leaves the browser, not even a click on Submit by you. The final
+submission is your deliberate action in your own browser. A narrowly scoped "allow only the
+final submit" window was rejected: the request a click causes is made by page JavaScript.
+Uploads, bot checks and timers can fire in the same moment, so no rule can tell them apart
+reliably.
+
+`tests/test_browser_network_isolation.py` drives a hostile local page that tries to send the
+candidate's data in every way a page can. That includes fetch/XHR POST/PUT/GET, beacons,
+images, CSS, scripts, iframes, prefetch and speculation rules, EventSource, WebSockets,
+dedicated/shared/service workers, pop-ups, redirects, meta refresh, pings, native and scripted
+form submission and WebRTC. The attempts come from:
+
+* load, `input`/`change` handlers and `setTimeout` chains;
+* the CV upload and the submit handler;
+* the moments immediately before and after the hand-off.
+
+The fixture server must receive only the initial page load, and no byte of candidate data. A
+control test proves the same page leaks through an unprotected browser.
+
+**Residual limits.** Before the freeze, while the employer's page loads, the browser holds no
+candidate data. Within an HTTPS tunnel the proxy cannot see methods; requests from page code
+are still limited to GET/HEAD by the context router. A shared worker that escaped the
+init-script removal could still write during that load window; it is cut off at the freeze.
 
 ## API authentication
 
@@ -161,6 +211,10 @@ See [DEPLOYMENT.md](DEPLOYMENT.md). In summary:
   takes a verified backup (`python -m job_hunter.db_backup`).
 * The API refuses to start on a schema that is not the one its code needs.
 * Downgrades archive identity, dispatch, credential and hand-off evidence instead of deleting it.
+* The `20261207_07` downgrade **refuses** while the application-attempt ledger holds anything
+  older code would stop enforcing: open or handed-off attempts, including completed ones, and
+  active posting claims. Fix forward instead
+  ([DEPLOYMENT.md](DEPLOYMENT.md#rolling-back-phase-b)).
 * **A downgrade does not make older code safe.** `main` (5cc8236) and every commit before
   08fc5e6 have **no API authentication**. Never start their API on the real database. During
   a rollback the API stays stopped or isolated, and access reopens only with authenticated code

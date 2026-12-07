@@ -9,11 +9,14 @@ unblock which jobs, with the evidence and the blocking reasons.
 Queue sections:
 
 * ``identity``            employers whose identity is not independently verified, for strong,
-                          relevant jobs that fail nothing else that is hard;
+                          relevant jobs that fail nothing else that is hard, and official packets
+                          whose employer identity no longer holds *now* (expired, revoked or
+                          changed since the packet was gated or approved: ``stale_packets``);
 * ``eligibility``         strong, relevant jobs whose India eligibility needs review;
 * ``packets``             packets waiting for the owner's review and approval;
 * ``missing_answers``     official packets with required employer questions not yet answered;
-* ``awaiting_submission`` approved official packets with no attempt yet;
+* ``awaiting_submission`` approved official packets with no attempt yet whose employer identity is
+                          verified now (re-read from the registry, never from saved gates);
 * ``attempts``            attempts the owner must reconcile (handed off, awaiting confirmation,
                           uncertain) and packets that need manual completion.
 """
@@ -32,6 +35,7 @@ from job_hunter.application_attempts import (
     active_attempt,
     attempt_events,
     attempt_payload,
+    current_identity_problems,
     unresolved_attempts,
 )
 from job_hunter.config import Settings, get_settings
@@ -100,7 +104,8 @@ def _blocked(job: Job) -> list[str]:
 
 
 # --------------------------------------------------------------------------- queue
-def _identity_section(jobs: list[Job], session: Session, settings: Settings) -> list[dict[str, Any]]:
+def _identity_section(jobs: list[Job], session: Session, settings: Settings,
+                      stale_packets: list[tuple[Application, dict[str, Any]]]) -> list[dict[str, Any]]:
     by_company: dict[str, dict[str, Any]] = {}
     for job in jobs:
         gates = _gates(job)
@@ -118,6 +123,20 @@ def _identity_section(jobs: list[Job], session: Session, settings: Settings) -> 
             if url:
                 entry["candidate_urls"].add(url)
         entry["reasons"].update(reason for reason in _blocked(job) if reason.startswith(IDENTITY_REASON))
+    for application, ref in stale_packets:
+        # The packet was gated or approved while the identity held; it no longer does.
+        job = application.job
+        key = company_key(ref["company"])
+        entry = by_company.setdefault(key, {
+            "kind": "employer_identity", "company": ref["company"], "company_key": key, "jobs": [],
+            "claimed_domains": set(), "candidate_urls": set(), "reasons": set(),
+        })
+        if job is not None and all(item["job_id"] != job.id for item in entry["jobs"]):
+            entry["jobs"].append(_job_ref(job))
+        if application.application_url:
+            entry["candidate_urls"].add(application.application_url)
+        entry["reasons"].update(ref["identity_problems"])
+        entry.setdefault("stale_packets", []).append(ref)
     items = []
     for entry in by_company.values():
         items.append({
@@ -131,7 +150,7 @@ def _identity_section(jobs: list[Job], session: Session, settings: Settings) -> 
             "note": ("Confirm only after checking the employer yourself (its own website links this domain or "
                      "ATS board). A job listing's company URL is a claim, not proof."),
         })
-    return sorted(items, key=lambda item: -max(job["score"] for job in item["jobs"]))
+    return sorted(items, key=lambda item: -max((job["score"] or 0 for job in item["jobs"]), default=0))
 
 
 def _blocked_for(jobs: list[Job], job_id: int) -> list[str]:
@@ -182,7 +201,16 @@ def build_decision_queue(session: Session, settings: Settings | None = None,
             if not _owner_decision(job, now) and job.pipeline_status not in {"SUBMITTED", "INTERVIEW", "OFFER", "CLOSED"}]
     applications = session.scalars(select(Application).order_by(Application.id)).all()
     sections: dict[str, list[dict[str, Any]]] = {name: [] for name in SECTIONS}
-    sections["identity"] = _identity_section(jobs, session, settings)
+    stale_packets: list[tuple[Application, dict[str, Any]]] = []
+    refs: dict[int, dict[str, Any]] = {}
+    for application in applications:
+        ref = refs[application.id] = _packet_ref(application)
+        ref["identity_problems"] = []
+        if application.channel in OFFICIAL_CHANNELS and application.status in {"AWAITING_APPROVAL", "APPROVED"}:
+            ref["identity_problems"] = current_identity_problems(session, application, now=now)
+            if ref["identity_problems"]:
+                stale_packets.append((application, ref))
+    sections["identity"] = _identity_section(jobs, session, settings, stale_packets)
     sections["eligibility"] = _eligibility_section(jobs, settings)
     attempt_apps: set[int] = set()
     for attempt in unresolved_attempts(session):
@@ -195,19 +223,20 @@ def build_decision_queue(session: Session, settings: Settings | None = None,
                      "portal, then record whether you submitted it. Nothing is retried until you do."),
         })
     for application in applications:
-        ref = _packet_ref(application)
+        ref = refs[application.id]
         if application.status == "AWAITING_APPROVAL":
             sections["packets"].append({"kind": "packet_review", **ref})
         if application.channel not in OFFICIAL_CHANNELS:
             continue
         if application.status in {"AWAITING_APPROVAL", "APPROVED"} and ref["blocking_questions"]:
             sections["missing_answers"].append({"kind": "missing_answers", **ref})
-        if (application.status == "APPROVED" and not ref["blocking_questions"]
+        if (application.status == "APPROVED" and not ref["blocking_questions"] and not ref["identity_problems"]
                 and application.id not in attempt_apps and active_attempt(session, application.id) is None):
             sections["awaiting_submission"].append({
                 "kind": "awaiting_submission", **ref,
-                "note": ("Approved. Run the form assistant on your computer: it fills the form in a visible "
-                         "browser and stops before Submit; you review and submit yourself."),
+                "note": ("Approved. Run the form assistant on your computer: it re-checks the employer's identity "
+                         "and the vacancy, fills an offline copy for reference (it cannot send anything) and hands "
+                         "the attempt to you; you submit in your own browser and record it here."),
             })
         if application.status in {"MANUAL_ACTION_REQUIRED", "FAILED"} and application.id not in attempt_apps:
             sections["attempts"].append({

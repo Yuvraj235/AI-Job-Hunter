@@ -1,4 +1,4 @@
-"""Playwright assistant for official employer application forms. It never clicks Submit.
+"""Playwright assistant for official employer application forms. It cannot submit anything.
 
 What it does, in order:
 
@@ -14,17 +14,25 @@ What it does, in order:
 4. Stops for a human when a CAPTCHA, login wall, unsupported widget or unresolved required
    field appears.
 
+Network isolation (:mod:`job_hunter.browser.network_guard`): the browser runs behind an egress
+proxy owned by this process, in a context with service workers and downloads blocked and every
+request routed. The page is loaded read-only (GET/HEAD) and the network is then frozen — every
+connection aborted, every later request refused at the context, the proxy and offline
+emulation — **before** anything is inspected, typed, selected or uploaded. Nothing the page
+does afterwards (input handlers, timers, fetch/XHR, beacons, workers, service workers, forms,
+redirects, pop-ups, WebSockets) can reach any server, and neither can a click on Submit.
+
 Two modes (``mode``):
 
-``preview`` (default) — fills verified fields so the owner can inspect the form. Every request
-    that could submit anything (any non-GET request, any navigation after the page loaded) is
-    blocked in the browser, the submit controls are disabled, and no file is uploaded.
+``preview`` (default) — fills verified fields offline so the owner can inspect the form; the
+    submit controls are disabled and no file is attached.
 ``assist`` — the owner-assisted attempt, through the durable attempt ledger
-    (:class:`AttemptLedger`, the local API): reserve (approval of this exact content, a fresh
-    OPEN vacancy check, no earlier or uncertain attempt), fill, commit the hand-off, then
-    upload the approved CV and hand the form to the owner. The owner reviews it and clicks
-    Submit; the assistant only watches for the employer's confirmation page and reports what
-    it saw. Only the owner records the submission (dashboard).
+    (:class:`AttemptLedger`, the local API): reserve (approval of this exact content, current
+    employer identity, a fresh OPEN vacancy check, no earlier or uncertain attempt), fill
+    offline, commit the hand-off (all of it re-checked), attach the approved CV offline and
+    show the owner the filled reference copy. The assistant browser cannot send the
+    application: the owner submits it deliberately in their own browser at the official URL
+    and records the outcome in the dashboard. The assistant reports only that it handed over.
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
 
+from job_hunter.browser.network_guard import LockedBrowser
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import Settings, get_settings
 from job_hunter.forms import CAPTCHA_MARKERS, classify_form, extract_fields
@@ -54,26 +63,18 @@ FormStatus = Literal[
     "prefilled_awaiting_approval",  # preview finished; ready for an owner-assisted attempt
     "manual_action_required",
     "blocked",
-    "owner_confirmation_detected",  # assist: the owner submitted and a confirmation page appeared
-    "owner_outcome_unknown",  # assist: handed to the owner; no confirmation observed
+    "owner_outcome_unknown",  # assist: handed to the owner, who submits (or not) in their own browser
     "failed",
 ]
 FormMode = Literal["preview", "assist"]
-#: How long assist mode waits for the owner to review and submit.
+#: How long the reference window stays open for the owner (assist, or preview kept open).
 OWNER_WAIT_SECONDS = 45 * 60
 DEMOGRAPHIC_FIELD = re.compile(
     r"\b(?:gender|pronouns?|race|ethnicity|hispanic|latino|veteran|disability|sexual orientation)\b", re.I
 )
 
-NAVIGATION_TIMEOUT_MS = 30_000
-SETTLE_TIMEOUT_MS = 15_000
 _SKIPPED_INPUT_TYPES = {"hidden", "submit", "button", "image", "reset"}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
-CONFIRMATION_URL = re.compile(r"thank|success|submitted|confirmation", re.I)
-CONFIRMATION_TEXT = re.compile(
-    r"thank you|application (?:has been )?(?:received|submitted)|we(?:'ve| have) received",
-    re.I,
-)
 LOGIN_WALL = re.compile(
     r"\b(?:sign in|log in|login) to (?:apply|continue)\b|\bcreate an account to apply\b",
     re.I,
@@ -136,23 +137,22 @@ class FormRunResult:
     filled: list[str] = field(default_factory=list)
     unresolved_required: list[str] = field(default_factory=list)
     captcha_detected: bool = False
+    #: Always False: the assistant browser cannot transmit a submission.
     submitted: bool = False
-    confirmation_evidence: str = ""
     blocked_reasons: list[str] = field(default_factory=list)
     manual_completion_url: str = ""
     started_at: str = ""
     completed_at: str = ""
     purpose: str = "unknown"
     sidecar_path: str = ""
-    post_submit_screenshot_path: str = ""
     notes: list[str] = field(default_factory=list)
     mode: str = "preview"
     attempt_id: int | None = None
     handed_off: bool = False
     owner_fields: list[str] = field(default_factory=list)
     deferred_uploads: list[str] = field(default_factory=list)
+    #: Every request the page attempted that the network guard refused (method, host, path).
     blocked_requests: list[str] = field(default_factory=list)
-    owner_requests: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -568,7 +568,8 @@ def _plan_ats_field(item: InspectedField, proposal: dict[str, Any], plan: FillPl
 
 
 class FormAssistant:
-    """Inspect and pre-fill one official employer form, or hand it to the owner. Never submits."""
+    """Inspect and pre-fill one official employer form offline, or hand it to the owner. It
+    cannot submit: the network is frozen before anything is entered."""
 
     def __init__(
         self,
@@ -627,17 +628,9 @@ class FormAssistant:
         return resolved.is_relative_to(private_dir)
 
     # -------------------------------------------------------------- browser
-    async def _launch(self):
-        from playwright.async_api import async_playwright
-
-        manager = async_playwright()
-        playwright = await manager.start()
-        try:
-            browser = await playwright.chromium.launch(headless=self.headless)
-        except Exception:
-            await playwright.stop()
-            raise
-        return playwright, browser
+    def _browser(self) -> LockedBrowser:
+        """A locked-down browser (see :mod:`job_hunter.browser.network_guard`); not yet open."""
+        return LockedBrowser(headless=self.headless, allow_private_hosts=self.allow_local_test_hosts)
 
     async def _inspect_page(self, page, url: str) -> FormInspection:
         html = await page.content()
@@ -711,17 +704,13 @@ class FormAssistant:
         reasons = self.url_block_reasons(url)
         if reasons:
             return FormInspection(url=url, final_url="", reasons=reasons)
-        playwright, browser = await self._launch()
-        try:
-            page = await browser.new_page()
-            await page.goto(url, wait_until="load", timeout=NAVIGATION_TIMEOUT_MS)
-            final_reasons = self.url_block_reasons(page.url)
+        async with self._browser() as session:
+            await session.load(url)
+            await session.freeze()
+            final_reasons = self.url_block_reasons(session.page.url)
             if final_reasons:
-                return FormInspection(url=url, final_url=page.url, reasons=final_reasons)
-            return await self._inspect_page(page, url)
-        finally:
-            await browser.close()
-            await playwright.stop()
+                return FormInspection(url=url, final_url=session.page.url, reasons=final_reasons)
+            return await self._inspect_page(session.page, url)
 
     # ------------------------------------------------------------- evidence
     @staticmethod
@@ -784,11 +773,13 @@ class FormAssistant:
         owner_wait_seconds: float = OWNER_WAIT_SECONDS,
         keep_open_for_review: bool = False,
     ) -> FormRunResult:
-        """Fill the form (``preview``) or run one owner-assisted attempt (``assist``).
+        """Fill the form offline (``preview``) or run one owner-assisted attempt (``assist``).
 
-        ``owner_action`` stands in for the owner in tests (it receives the page after the
-        hand-off). Without it, assist mode waits up to ``owner_wait_seconds`` in a visible
-        browser for the owner to submit (a confirmation page) or close the window.
+        The network is frozen right after the page loads, before anything is inspected, typed or
+        uploaded, so no request the page makes afterwards can reach any server. ``owner_action``
+        stands in for the owner in tests (it receives the page after the hand-off). Without it,
+        assist mode keeps the offline reference window open for up to ``owner_wait_seconds`` or
+        until the owner closes it; the owner submits in their own browser.
         """
         result = FormRunResult(status="failed", url=url, started_at=_now(), mode=mode)
         reasons = self.url_block_reasons(url)
@@ -798,7 +789,7 @@ class FormAssistant:
             elif ledger is None:
                 reasons = ["Assist mode needs the attempt ledger (the local API)."]
             elif owner_action is None and self.headless:
-                reasons = ["Assist mode needs a visible browser so you can review and submit the form yourself."]
+                reasons = ["Assist mode needs a visible browser so you can review the filled form."]
         if reasons:
             result.status, result.blocked_reasons, result.completed_at = "blocked", reasons, _now()
             return result
@@ -837,26 +828,15 @@ class FormAssistant:
                     result.notes.append(f"Could not release the reservation ({type(exc).__name__}); it expires.")
                 token = ""
 
-        playwright = browser = None
-        loaded = {"done": False}
+        session = self._browser()
+        handoff_mark = 0
         try:
-            playwright, browser = await self._launch()
-            page = await browser.new_page()
-
-            async def guard_requests(route, request) -> None:
-                method = request.method.upper()
-                navigation = request.is_navigation_request() and loaded["done"]
-                if mode == "preview" and (method not in {"GET", "HEAD", "OPTIONS"} or navigation):
-                    result.blocked_requests.append(f"{method} {urlparse(request.url).path}"[:200])
-                    await route.abort()
-                    return
-                if mode == "assist" and result.handed_off and method not in {"GET", "HEAD", "OPTIONS"}:
-                    result.owner_requests.append(f"{method} {urlparse(request.url).path}"[:200])
-                await route.continue_()
-
-            await page.route("**/*", guard_requests)
-            await page.goto(url, wait_until="load", timeout=NAVIGATION_TIMEOUT_MS)
-            loaded["done"] = True
+            await session.open()
+            page = session.page
+            await session.load(url)
+            # The point after which nothing can leave the browser: before any field is read,
+            # typed, selected or uploaded.
+            await session.freeze()
             result.final_url = page.url
             final_reasons = self.url_block_reasons(page.url)
             if final_reasons:
@@ -937,10 +917,11 @@ class FormAssistant:
                 if owner_action is not None:
                     await owner_action(page)
                 elif keep_open_for_review and not self.headless:
-                    await self._wait_for_owner(page, owner_wait_seconds, watch_confirmation=False)
+                    await self._wait_for_close(page, owner_wait_seconds)
                 return result
 
-            # ---- assist: the point of no return is committed before any upload or hand-over.
+            # ---- assist: the point of no return is committed (and re-checked) before any upload
+            # or hand-over. The network stays frozen throughout.
             try:
                 ledger.handoff(token, content_hash)  # type: ignore[union-attr]
             except LedgerRefused as exc:
@@ -948,38 +929,35 @@ class FormAssistant:
                 result.status, result.blocked_reasons = "blocked", exc.reasons
                 return result
             result.handed_off = True
+            handoff_mark = len(session.blocked)
+            cv_names: list[str] = []
             for entry in uploads:
                 if await self._apply(page, entry, fill_errors):
                     result.filled.append(entry["field_label"])
+                    cv_names.append(Path(str(entry["file_path"])).name)
                 else:
-                    result.notes.append(f"{entry['field_label']}: attach the approved CV yourself before submitting.")
-            await self._banner(page, inspection, preview=False, owner_fields=plan.owner_fields)
-            before_url = page.url
+                    result.notes.append(f"{entry['field_label']}: attach the approved CV in your own browser.")
+            await self._banner(page, inspection, preview=False, owner_fields=plan.owner_fields, official_url=url,
+                               attachments=cv_names)
             if owner_action is not None:
                 await owner_action(page)
             else:
-                await self._wait_for_owner(page, owner_wait_seconds, watch_confirmation=True)
-            evidence_text = await self._confirmation(page, before_url, result)
+                await self._wait_for_close(page, owner_wait_seconds)
             if not page.is_closed():
-                post = evidence / f"{prefix}-after-owner.png"
-                try:
-                    await page.screenshot(path=str(post), full_page=True)
-                    self._secure_file(post)
-                    result.post_submit_screenshot_path = str(post)
-                except Exception:  # noqa: BLE001
-                    pass
-            result.status = "owner_confirmation_detected" if evidence_text else "owner_outcome_unknown"
-            if not evidence_text:
-                result.notes.append("No confirmation page was seen; record in the dashboard whether you submitted.")
+                result.final_url = page.url
+            result.status = "owner_outcome_unknown"
+            result.notes.append(
+                "Nothing was sent from the assistant browser. Submit the application yourself in your own browser "
+                f"at {url}, then record in the dashboard whether you submitted it."
+            )
             try:
-                ledger.outcome(token, confirmation_detected=bool(evidence_text), evidence={  # type: ignore[union-attr]
-                    "final_url": result.final_url, "confirmation_evidence": result.confirmation_evidence,
-                    "post_submit_screenshot_path": result.post_submit_screenshot_path,
-                    "screenshot_path": result.screenshot_path, "started_at": result.started_at,
-                    "completed_at": _now(), "requests_after_handoff": result.owner_requests[:20],
+                ledger.outcome(token, confirmation_detected=False, evidence={  # type: ignore[union-attr]
+                    "final_url": result.final_url, "screenshot_path": result.screenshot_path,
+                    "started_at": result.started_at, "completed_at": _now(),
+                    "requests_after_handoff": session.blocked[handoff_mark:][:20],
                 })
             except Exception as exc:  # noqa: BLE001 - the attempt stays handed off and becomes uncertain
-                result.notes.append(f"Could not report the outcome ({type(exc).__name__}); resolve it in the dashboard.")
+                result.notes.append(f"Could not report the hand-off ({type(exc).__name__}); resolve it in the dashboard.")
             return result
         except Exception as exc:  # noqa: BLE001
             release(f"Browser step failed: {type(exc).__name__}")
@@ -993,16 +971,8 @@ class FormAssistant:
                 result.manual_completion_url = url
             return result
         finally:
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            if playwright is not None:
-                try:
-                    await playwright.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+            await session.close()
+            result.blocked_requests = list(session.blocked)
             result.completed_at = _now()
 
     # ------------------------------------------------------------- run helpers
@@ -1024,66 +994,38 @@ class FormAssistant:
             return False
 
     @staticmethod
-    async def _banner(page, inspection: FormInspection, *, preview: bool, owner_fields: list[str] | None = None) -> None:
-        """Tell the owner what happens next; in preview the submit controls are also disabled."""
+    async def _banner(page, inspection: FormInspection, *, preview: bool, owner_fields: list[str] | None = None,
+                      official_url: str = "", attachments: list[str] | None = None) -> None:
+        """Tell the owner what happens next. The submit controls are disabled as a courtesy only:
+        the network guard, not the button, is what keeps anything from being sent."""
         if preview:
-            text = "PREVIEW ONLY - submission is disabled. Nothing on this page can be sent."
+            text = "PREVIEW ONLY - this window is offline. Nothing on this page can be sent."
         else:
-            text = "Review every field. Submitting is your decision: click Submit yourself. The assistant never will."
+            text = ("OFFLINE REFERENCE COPY - this window cannot send anything, and Submit here does nothing. "
+                    f"To apply, open {official_url} in your own browser, enter the same answers")
+            text += f", attach {', '.join(attachments)}" if attachments else ""
+            text += ", review it and submit it yourself. Then record the outcome in the dashboard."
             if owner_fields:
                 text += " Complete yourself: " + ", ".join(owner_fields[:6])
         try:
             await page.evaluate(
-                """([text, selectors, disable]) => {
+                """([text, selectors]) => {
                     const bar = document.createElement('div');
                     bar.setAttribute('data-job-hunter-banner', '1');
                     bar.textContent = text;
                     bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:8px;' +
                         'background:#111;color:#fff;font:14px sans-serif;text-align:center';
                     document.body.appendChild(bar);
-                    if (disable) for (const s of selectors) for (const el of document.querySelectorAll(s)) el.disabled = true;
+                    for (const s of selectors) for (const el of document.querySelectorAll(s)) el.disabled = true;
                 }""",
-                [text, inspection.submit_selectors, preview],
+                [text, inspection.submit_selectors],
             )
-        except Exception:  # noqa: BLE001 - the banner is a courtesy; request blocking is the control
+        except Exception:  # noqa: BLE001 - the banner is a courtesy; the network guard is the control
             pass
-
-    async def _wait_for_owner(self, page, seconds: float, *, watch_confirmation: bool) -> None:
-        start_url = page.url
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if page.is_closed():
-                return
-            if watch_confirmation:
-                try:
-                    if page.url != start_url and CONFIRMATION_URL.search(urlparse(page.url).path):
-                        return
-                    if CONFIRMATION_TEXT.search(await page.inner_text("body", timeout=2_000)):
-                        return
-                except Exception:  # noqa: BLE001 - navigating or closed; check again
-                    pass
-            await asyncio.sleep(1)
 
     @staticmethod
-    async def _confirmation(page, before_url: str, result: FormRunResult) -> str:
-        """The employer's confirmation, observed only after the owner acted ("" if none)."""
-        if page.is_closed():
-            return ""
-        try:
-            await page.wait_for_load_state("load", timeout=SETTLE_TIMEOUT_MS)
-        except Exception:  # noqa: BLE001
-            pass
-        result.final_url = page.url
-        landed = urlparse(page.url)
-        if page.url != before_url and CONFIRMATION_URL.search(f"{landed.path}?{landed.query}"):
-            result.confirmation_evidence = f"Confirmation URL: {page.url}"
-            return result.confirmation_evidence
-        try:
-            body_text = await page.inner_text("body", timeout=SETTLE_TIMEOUT_MS)
-        except Exception:  # noqa: BLE001
-            return ""
-        match = CONFIRMATION_TEXT.search(body_text)
-        if not match:
-            return ""
-        result.confirmation_evidence = body_text[max(0, match.start() - 80): match.end() + 120].strip()
-        return result.confirmation_evidence
+    async def _wait_for_close(page, seconds: float) -> None:
+        """Keep the offline window open until the owner closes it (or the time is up)."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not page.is_closed():
+            await asyncio.sleep(1)

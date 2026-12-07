@@ -138,20 +138,21 @@ If a strong, eligible job has no verified employer page, open the source listing
   ```bash
   .venv/bin/python scripts/form_assist.py --application-id <ID>
   ```
-  It opens the official page in a visible browser, fills verified values and approved answers, blocks every outgoing request, disables the submit buttons and uploads nothing. Owner-only fields (consent, demographics) are listed for you. See `docs/CONTACT_FORM_AUTOMATION.md`.
+  It opens the official page in a visible browser and cuts the browser off from the network before anything is filled. It then fills verified values and approved answers, disables the submit buttons and attaches nothing. Owner-only fields (consent, demographics) are listed for you. See `docs/CONTACT_FORM_AUTOMATION.md`.
 
 ## Owner-assisted submission (implemented, disabled)
 
-`scripts/form_assist.py --application-id <ID> --assist --cv <approved CV>` is the only path toward an employer form. **The system never clicks Submit**; you do. It needs `ASSISTED_SUBMIT_ENABLED=true`, `DRY_RUN=false`, the emergency stop off, the daily cap not reached and your approval of that exact packet. The submission ledger then enforces:
+`scripts/form_assist.py --application-id <ID> --assist --cv <approved CV>` reserves and hands over one attempt. **The assistant browser cannot submit anything**: its network is cut before any field is filled, even if you press Submit in it ([SECURITY.md](SECURITY.md#form-assistant-network-isolation)). It fills an offline reference copy and attaches the approved CV to it. You then open the official URL in **your own browser**, enter the same answers, attach the same CV and submit deliberately. Then record the outcome in the dashboard. It needs `ASSISTED_SUBMIT_ENABLED=true`, `DRY_RUN=false`, the emergency stop off, the daily cap not reached, your approval of that exact packet and a currently verified employer identity. The submission ledger then enforces:
 
 | Rule | How |
 |---|---|
 | Canonical posting | One active claim per posting key; a second packet for the same posting is refused (`duplicate_posting`). |
+| Live employer identity | At approval, at reservation and again at the hand-off, the employer's identity is re-read from the identity registry, never from saved gates or the approval. Expired, revoked, replaced or missing links fail closed (`identity_not_verified`), and so does an application URL that is not on a domain or ATS board verified for the employer now. Such packets leave **Applications awaiting submission** and appear under **Employer identity**. |
 | Reservation before any action | A durable attempt row (`reserved`) is written before the form is touched; any stop before the hand-off releases it. |
 | Vacancy re-check | The posting is re-verified as open within 15 minutes before the reservation and again at the hand-off. |
 | Exact content | The reservation and hand-off compare the packet's content hash with the approved hash. |
-| Hand-off before upload | The hand-off is committed before the CV is uploaded or the form is given to you. |
-| Uncertain is terminal for retries | A hand-off whose lease expires (crash, closed window) becomes `uncertain`. It blocks any new attempt for that packet and posting until you resolve it. |
+| Hand-off before upload | The hand-off is committed before the CV is attached to the offline copy or the attempt is handed to you. |
+| Uncertain is terminal for retries | After the hand-off the assistant reports `uncertain`: it cannot see whether you submitted. A hand-off whose lease expires (crash) becomes `uncertain` too. It blocks any new attempt for that packet and posting until you resolve it. |
 | Owner confirmation | Only **I submitted it** in the dashboard marks the packet SUBMITTED, with an audit record of who confirmed it, when, the attempt and the page evidence. **I did not submit it** revokes the approval. |
 | Emergency stop / withdrawal | Release a reserved attempt; a handed-off attempt is marked for your resolution (it may already have been submitted). |
 
