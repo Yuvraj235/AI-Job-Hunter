@@ -1,28 +1,38 @@
-"""Provider-specific ATS application adapters (see ``base.py``). Greenhouse first."""
+"""Provider-specific ATS application adapters (see ``base.py``)."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
 
+from job_hunter.ats_adapters.ashby import ADAPTER as ASHBY
+from job_hunter.ats_adapters.ashby import AshbyAdapter
 from job_hunter.ats_adapters.base import (
     BLOCKING_STATUSES,
     OWNER_ON_FORM_STATUSES,
     AtsAdapter,
     ProposedAnswer,
     QuestionFetch,
+    QuestionInput,
     blocking_items,
+    concept_for,
     match_option,
     normalize_label,
     saved_answer_key,
 )
 from job_hunter.ats_adapters.greenhouse import ADAPTER as GREENHOUSE
-from job_hunter.ats_adapters.greenhouse import GreenhouseAdapter, concept_for
+from job_hunter.ats_adapters.greenhouse import GreenhouseAdapter
+from job_hunter.ats_adapters.lever import ADAPTER as LEVER
+from job_hunter.ats_adapters.lever import LeverAdapter
 
-ADAPTERS: dict[str, Any] = {"greenhouse": GREENHOUSE}
+ADAPTERS: dict[str, AtsAdapter] = {
+    "greenhouse": GREENHOUSE,
+    "lever": LEVER,
+    "ashby": ASHBY,
+}
 
 
-def adapter_for(url: str) -> GreenhouseAdapter | None:
+def adapter_for(url: str) -> AtsAdapter | None:
     for adapter in ADAPTERS.values():
         if adapter.detects(url):
             return adapter
@@ -100,9 +110,12 @@ __all__ = [
     "BLOCKING_STATUSES",
     "OWNER_ON_FORM_STATUSES",
     "AtsAdapter",
+    "AshbyAdapter",
     "GreenhouseAdapter",
+    "LeverAdapter",
     "ProposedAnswer",
     "QuestionFetch",
+    "QuestionInput",
     "adapter_for",
     "blocking_items",
     "build_ats_form",
