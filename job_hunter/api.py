@@ -608,7 +608,12 @@ def list_jobs(
     if company_max_size is not None:
         query = query.where(Job.company_size <= company_max_size)
     query = query.order_by(Job.score.desc(), Job.posted_at.desc().nullslast()).limit(limit)
-    return [JobSummary.model_validate(row) for row in session.scalars(query).all()]
+    summaries = []
+    for row in session.scalars(query).all():
+        summary = JobSummary.model_validate(row)
+        summary.source_attribution_url = str((row.metadata_json or {}).get("attribution_url") or "")
+        summaries.append(summary)
+    return summaries
 
 
 @app.get("/api/v1/jobs/{job_id}")

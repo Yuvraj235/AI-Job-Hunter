@@ -73,6 +73,38 @@ def test_application_detail_and_tailored_cv_download(db):
         api.download_tailored_cv(packet.id, session, format="docx")
 
 
+def test_job_list_exposes_adzuna_attribution_link(db):
+    session, _settings, job, _packet, _email = db
+    job.source = "adzuna"
+    job.source_url = "https://www.adzuna.com/jobs/land/ad/9001"
+    job.metadata_json = {"attribution": "Jobs by Adzuna", "attribution_url": job.source_url}
+    session.commit()
+
+    rows = api.list_jobs(
+        session,
+        status=None,
+        eligibility=None,
+        source="adzuna",
+        country=None,
+        title=None,
+        company=None,
+        remote_type=None,
+        pipeline_status=None,
+        seniority=None,
+        max_years_required=None,
+        company_stage=None,
+        startup_only=False,
+        relevant_only=False,
+        company_min_size=None,
+        company_max_size=None,
+        min_score=0,
+        limit=100,
+    )
+
+    assert len(rows) == 1
+    assert rows[0].source_attribution_url == job.source_url
+
+
 def test_approval_is_invalidated_when_the_tailored_attachment_changes(db):
     session, settings, _job, packet, _email = db
     api.approve_application(packet.id, ApprovalRequest(action="application_submit"), session)

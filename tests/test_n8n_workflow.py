@@ -56,6 +56,7 @@ def test_daily_discovery_workflow_has_safety_and_reporting_steps():
             "hackernews",
             "jobicy",
             "remotive",
+            "adzuna",
             "arbeitnow",
             "himalayas",
             "remoteok",

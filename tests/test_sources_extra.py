@@ -411,8 +411,8 @@ def test_registry_covers_every_supported_source():
     from job_hunter.schemas import SUPPORTED_SOURCES
 
     assert set(SUPPORTED_SOURCES) == set(SOURCE_REGISTRY)
-    for meta in SOURCE_REGISTRY.values():
-        assert meta["requires_key"] is False
+    for source, meta in SOURCE_REGISTRY.items():
+        assert meta["requires_key"] is (source == "adzuna")
         assert str(meta["docs_url"]).startswith("https://")
         assert meta["kind"] in {"aggregator", "ats", "community"}
     assert {"wellfound", "ycombinator", "jobpin", "seoulstart", "recruitee"} <= set(

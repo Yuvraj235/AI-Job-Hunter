@@ -15,6 +15,7 @@ SOURCES = [
     "hackernews",
     "jobicy",
     "remotive",
+    "adzuna",
     "arbeitnow",
     "himalayas",
     "remoteok",
@@ -688,11 +689,16 @@ with tab_jobs:
             for c in [
                 "score", "title", "company", "location", "remote_type", "seniority", "min_years_required",
                 "company_size", "company_stage", "source", "eligibility_status", "eligibility_confidence",
-                "pipeline_status", "official_vacancy_status", "status",
+                "pipeline_status", "official_vacancy_status", "status", "source_attribution_url",
             ]
             if c in frame.columns
         ]
-        st.dataframe(frame[columns], use_container_width=True, hide_index=True, height=480)
+        column_config = {}
+        if "source_attribution_url" in columns:
+            column_config["source_attribution_url"] = st.column_config.LinkColumn(
+                "Attribution", display_text="Jobs by Adzuna"
+            )
+        st.dataframe(frame[columns], column_config=column_config, use_container_width=True, hide_index=True, height=480)
         selected_id = st.selectbox(
             "Inspect a job",
             [row["id"] for row in jobs],
