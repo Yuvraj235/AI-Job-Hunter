@@ -126,6 +126,7 @@ class JobSummary(BaseModel):
     min_years_required: int | None = None
     official_vacancy_status: str = "unknown"
     source_url: str
+    source_attribution_url: str = ""
     application_url: str
     posted_at: datetime | None = None
     created_at: datetime | None = None
@@ -136,6 +137,7 @@ SUPPORTED_SOURCES = (
     "hackernews",
     "jobicy",
     "remotive",
+    "adzuna",
     "arbeitnow",
     "himalayas",
     "remoteok",

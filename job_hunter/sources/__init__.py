@@ -1,4 +1,5 @@
 from job_hunter.sources.api_sources import (
+    AdzunaSource,
     ArbeitnowSource,
     AshbyBoardSource,
     GreenhouseBoardSource,
@@ -31,6 +32,7 @@ from job_hunter.sources.extra_sources import (
 from job_hunter.sources.registry import NOT_IMPLEMENTED_SOURCES, SOURCE_REGISTRY
 
 __all__ = [
+    "AdzunaSource",
     "ArbeitnowSource",
     "AshbyBoardSource",
     "GreenhouseBoardSource",

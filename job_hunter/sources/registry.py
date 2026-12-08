@@ -35,6 +35,16 @@ SOURCE_REGISTRY: dict[str, dict[str, object]] = {
         "requires_key": False,
         "kind": "aggregator",
     },
+    "adzuna": {
+        "method": "public Jobs Search API (one page per target country per scan)",
+        "docs_url": "https://developer.adzuna.com/docs/search",
+        "terms_note": (
+            "Display each advert as 'Jobs by Adzuna' linked to its source listing; personal job-search use; "
+            "low-volume requests with bounded retries."
+        ),
+        "requires_key": True,
+        "kind": "aggregator",
+    },
     "arbeitnow": {
         "method": "public JSON API",
         "docs_url": "https://www.arbeitnow.com/blog/job-board-api",

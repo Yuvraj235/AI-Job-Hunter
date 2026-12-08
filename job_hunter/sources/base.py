@@ -19,6 +19,7 @@ class SourceFetchResult:
     rate_limited: bool = False
     method: str = ""
     raw_count: int = 0  # raw items seen before adapter-level parsing/filtering
+    skip_reason: str = ""  # e.g. an optional API source is missing credentials
 
 
 class JobSource(Protocol):

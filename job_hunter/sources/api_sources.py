@@ -8,7 +8,16 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    quote_plus,
+    urlencode,
+    urlparse,
+    urlsplit,
+    urlunparse,
+    urlunsplit,
+)
 
 import httpx
 from bs4 import BeautifulSoup
@@ -33,6 +42,8 @@ NON_EMPLOYER_HOSTS = (
     "indeed.com",
     "wellfound.com",
     "remotive.com",
+    "adzuna.com",
+    "adzuna.co.uk",
     "jobicy.com",
     "arbeitnow.com",
     "startup.jobs",
@@ -354,6 +365,98 @@ def _remotive(raw: dict[str, Any]) -> JobInput | None:
             "tags": tags,
             "salary": raw.get("salary") or "",
             "notice": "Remotive API listings may be delayed by 24 hours.",
+        },
+    )
+
+
+ADZUNA_COUNTRIES = {
+    "in": "India",
+    "gb": "United Kingdom",
+    "us": "United States",
+    "de": "Germany",
+    "nl": "Netherlands",
+    "ca": "Canada",
+    "au": "Australia",
+    "sg": "Singapore",
+}
+
+
+def _redact_adzuna_text(value: Any, app_id: str, app_key: str) -> str:
+    """Remove API credentials from exception text and URLs before they can be persisted."""
+    text = str(value or "")
+    for secret in (app_id, app_key):
+        if not secret:
+            continue
+        for variant in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            if variant:
+                text = text.replace(variant, "[REDACTED]")
+    # HTTP client exceptions commonly include the full request URL, including the credential
+    # query parameters required by Adzuna's documented API.
+    return re.sub(r"(?i)([?&](?:app_id|app_key)=)[^&#\s\"']+", r"\1[REDACTED]", text)
+
+
+def _adzuna_redirect_url(value: Any, app_id: str, app_key: str) -> str:
+    """Keep Adzuna's credited redirect listing URL, without credentials or URL user-info."""
+    try:
+        parsed = urlsplit(str(value or "").strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+            return ""
+        # A listing URL must not carry API credentials even if a malformed/mock response echoes them.
+        query = urlencode([
+            (key, item) for key, item in parse_qsl(parsed.query, keep_blank_values=True)
+            if key.casefold() not in {"app_id", "app_key"}
+        ], doseq=True)
+        safe_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
+    except ValueError:
+        return ""
+    return _redact_adzuna_text(safe_url, app_id, app_key)
+
+
+def _adzuna(raw: dict[str, Any], country_code: str, *, app_id: str, app_key: str) -> JobInput | None:
+    title = str(raw.get("title") or "").strip()[:300]
+    company_data = raw.get("company")
+    company = company_data.get("display_name") if isinstance(company_data, dict) else company_data
+    company = str(company or "").strip()[:300]
+    source_url = _adzuna_redirect_url(raw.get("redirect_url"), app_id, app_key)
+    source_job_id = str(raw.get("id") or "").strip()
+    if not title or not company or not source_url or not source_job_id:
+        return None
+
+    location_data = raw.get("location") if isinstance(raw.get("location"), dict) else {}
+    location = str(location_data.get("display_name") or "").strip()
+    area = location_data.get("area") or []
+    country = str(area[0]).strip() if isinstance(area, list) and area and area[0] else ADZUNA_COUNTRIES[country_code]
+    description = strip_html(raw.get("description"))
+    category_data = raw.get("category")
+    category = category_data.get("label") if isinstance(category_data, dict) else category_data
+    job_type = ", ".join(
+        str(value).strip() for value in (raw.get("contract_type"), raw.get("contract_time")) if value
+    )
+    return JobInput(
+        source="adzuna",
+        source_job_id=source_job_id,
+        title=title,
+        company=company,
+        location=location,
+        country=country,
+        # Do not classify eligibility here; preserve the location and description for the
+        # eligibility agent to assess from source evidence.
+        remote_type="unknown",
+        job_type=job_type,
+        description=description,
+        source_url=source_url,
+        # Adzuna redirects are aggregator links, never employer application URLs.
+        application_url="",
+        posted_at=_published(raw.get("created")),
+        industry=str(category or ""),
+        metadata={
+            "attribution": "Jobs by Adzuna",
+            "attribution_url": source_url,
+            "country_code": country_code,
+            "category_tag": category_data.get("tag", "") if isinstance(category_data, dict) else "",
+            "salary_min": raw.get("salary_min"),
+            "salary_max": raw.get("salary_max"),
+            "salary_is_predicted": raw.get("salary_is_predicted"),
         },
     )
 
@@ -698,6 +801,101 @@ class RemotiveSource(_HttpSource):
                 fetched_at=datetime.now(UTC),
                 attribution=self.attribution,
             )
+
+
+class AdzunaSource(_HttpSource):
+    """Low-volume Adzuna search, limited to one documented page per target country."""
+
+    name = "adzuna"
+    attribution = "Jobs by Adzuna"
+    method = "Adzuna public Jobs Search API"
+    endpoint = "https://api.adzuna.com/v1/api/jobs/{country}/search/{page}"
+    query = "AI machine learning LLM remote"
+    page_size = 20
+    max_pages_per_country = 1
+    countries = tuple(ADZUNA_COUNTRIES)
+
+    async def fetch(self, limit: int = 100) -> SourceFetchResult:
+        settings = get_settings()
+        app_id = str(settings.adzuna_app_id or "").strip()
+        app_key = str(settings.adzuna_app_key or "").strip()
+        fetched_at = datetime.now(UTC)
+        if not app_id or not app_key:
+            return SourceFetchResult(
+                source=self.name,
+                fetched_at=fetched_at,
+                attribution=self.attribution,
+                method=self.method,
+                skip_reason="requires key",
+            )
+
+        requested_limit = min(max(int(limit), 1), 100)
+        results_per_page = min(requested_limit, self.page_size)
+        country_jobs: list[list[JobInput]] = []
+        errors: list[str] = []
+        page_count = 0
+        raw_count = 0
+        for country_code in self.countries:
+            page = 1
+            jobs_for_country: list[JobInput] = []
+            for _ in range(self.max_pages_per_country):
+                endpoint = self.endpoint.format(country=country_code, page=page)
+                try:
+                    payload = await self._get_json(
+                        endpoint,
+                        params={
+                            "app_id": app_id,
+                            "app_key": app_key,
+                            "results_per_page": results_per_page,
+                            "what": self.query,
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001 - one country's failure must not cancel the others
+                    detail = _redact_adzuna_text(exc, app_id, app_key)
+                    errors.append(f"{country_code}: {type(exc).__name__}: {detail}")
+                    break
+                page_count += 1
+                rows = payload.get("results", []) if isinstance(payload, dict) else []
+                if not isinstance(rows, list):
+                    rows = []
+                raw_count += len(rows)
+                for row in rows:
+                    if isinstance(row, dict):
+                        job = _adzuna(row, country_code, app_id=app_id, app_key=app_key)
+                        if job:
+                            jobs_for_country.append(job)
+                if len(rows) < results_per_page:
+                    break
+                page += 1
+            country_jobs.append(jobs_for_country)
+
+        # Interleave countries so the India query cannot crowd out international remote roles.
+        jobs: list[JobInput] = []
+        seen: set[str] = set()
+        max_rows = max((len(rows) for rows in country_jobs), default=0)
+        for position in range(max_rows):
+            for rows in country_jobs:
+                if position >= len(rows):
+                    continue
+                job = rows[position]
+                if job.source_job_id in seen:
+                    continue
+                seen.add(job.source_job_id)
+                jobs.append(job)
+                if len(jobs) >= requested_limit:
+                    break
+            if len(jobs) >= requested_limit:
+                break
+
+        return SourceFetchResult(
+            source=self.name,
+            jobs=jobs,
+            error="; ".join(errors)[:1000],
+            fetched_at=fetched_at,
+            attribution=self.attribution,
+            page_count=page_count,
+            raw_count=raw_count,
+        )
 
 
 class ArbeitnowSource(_HttpSource):
@@ -1219,6 +1417,7 @@ def configured_sources(
         "hackernews": HackerNewsHiringSource(),
         "jobicy": JobicySource(),
         "remotive": RemotiveSource(),
+        "adzuna": AdzunaSource(),
         "arbeitnow": ArbeitnowSource(),
         "himalayas": HimalayasSource(),
         "remoteok": RemoteOKSource(),

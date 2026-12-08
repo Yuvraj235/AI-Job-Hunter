@@ -142,6 +142,8 @@ class GlobalJobResearcher(AgentService):
             counts = stats.get(result.source, {})
             health[key] = {
                 "source": result.source,
+                "status": result.skip_reason or ("error" if result.error else "ok"),
+                "skip_reason": result.skip_reason,
                 "count": previous.get("count", 0) + len(result.jobs),
                 "raw_count": result.raw_count or len(result.jobs),
                 "error": result.error,

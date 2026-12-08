@@ -51,9 +51,12 @@ class Settings(BaseSettings):
     # Sources that are added to every scheduled scan request so an older n8n workflow
     # export picks up newly added adapters without being re-imported.
     discovery_default_sources: str = (
-        "startupjobs,hackernews,jobicy,remotive,arbeitnow,himalayas,remoteok,"
+        "startupjobs,hackernews,jobicy,remotive,adzuna,arbeitnow,himalayas,remoteok,"
         "weworkremotely,workingnomads,greenhouse,lever,ashby,smartrecruiters,workable,personio"
     )
+    # Optional Adzuna API credentials; an unconfigured source is reported as skipped.
+    adzuna_app_id: str = ""
+    adzuna_app_key: str = ""
     min_application_score: int = Field(default=70, ge=0, le=100)
     min_eligibility_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     # An "open" vacancy status older than this must be re-verified before a packet is ready.
