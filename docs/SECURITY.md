@@ -185,6 +185,7 @@ Known limits:
 ## Data handling
 
 * CV, tailored CVs, evidence screenshots, tokens, database and workbook live in git-ignored `data/private/` or the private Docker volumes; files are created with mode 600, directories 700.
+* The owner asked for visible copies of tailored CVs: `~/Documents/Job Hunter/Tailored CVs` (mode 700) is the only Mac folder mounted into the api container (at `/visible-cvs`, writable). Copies there are mode 600 and never overwrite a file. If macOS Desktop & Documents sync to iCloud is on, that folder syncs like the rest of `~/Documents`.
 * `.env` is git-ignored; keep it `chmod 600`. `.env.example` contains no secrets.
 * Gmail tokens: `PRIVATE_DATA_DIR/google/gmail-token.json`; scopes `gmail.compose` (+ `gmail.readonly` only if reply tracking is on). Errors never include tokens or response bodies.
 * Agent task logs store a hash of the CV instead of a copy and truncate job descriptions.

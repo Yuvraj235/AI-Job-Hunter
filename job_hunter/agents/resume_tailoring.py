@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
+from job_hunter.cv_export import export_for_owner, write_private_manifest
 from job_hunter.cv_tailor import (
     merge_wrapped_lines,
     tailor_cv,
@@ -15,7 +18,8 @@ class ResumeTailoringAgent(AgentService):
     agent_name = "ResumeTailoringAgent"
     description = (
         "Builds a job-specific CV (Markdown/DOCX/PDF) by reordering and prioritising verified CV "
-        "content only; the original CV is never modified and every line is traced back to it."
+        "content only; the original CV is never modified and every line is traced back to it. "
+        "Strong matches also get a copy in the owner's visible folder (a local file copy only)."
     )
 
     async def execute(self, message: AgentTaskMessage) -> AgentOutcome:
@@ -52,12 +56,38 @@ class ResumeTailoringAgent(AgentService):
                 reason="Tailored CV failed the truthfulness check; no file was written.",
             )
         if write_files:
+            settings = get_settings()
             job_id = job.get("id") or "adhoc"
-            directory = get_settings().tailored_cv_dir / f"job_{job_id}"
+            directory = settings.tailored_cv_dir / f"job_{job_id}"
             stem = f"cv_job{job_id}_{truth['rendered_sha256'][:10]}"
             files = write_tailored_cv(cv, directory, stem)
+            # Company, role and date for naming copies on the host without the database.
+            write_private_manifest(directory, stem, {
+                "job_id": job.get("id"),
+                "company": str(job.get("company") or ""),
+                "title": str(job.get("title") or ""),
+                "content_sha256": truth["rendered_sha256"],
+                "tailored_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                "source_url": str(job.get("source_url") or ""),
+                "application_url": str(job.get("application_url") or ""),
+                "key_skills": cv.key_skills,
+                "missing_required_not_added": list(match.get("missing_required") or []),
+            })
             data["files"] = files
             data["variant_created"] = True
+            if message.payload.get("export_visible"):
+                # A local copy for the owner (never a transmission); failures leave the private
+                # copy and the outcome unchanged.
+                data["visible_export"] = export_for_owner(
+                    files,
+                    company=job.get("company"),
+                    role=job.get("title"),
+                    content_sha256=truth["rendered_sha256"],
+                    export_setting=settings.tailored_cv_export_dir,
+                    private_data_dir=settings.private_data_dir,
+                    job_id=job.get("id"),
+                    timezone=settings.timezone,
+                ).as_dict()
         return AgentOutcome(
             status=TaskStatus.COMPLETED,
             data=data,

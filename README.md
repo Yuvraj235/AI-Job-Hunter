@@ -41,6 +41,44 @@ directly only while the API is stopped. Set up the n8n credential as described i
 | Your action | Dashboard **Decision queue**: confirm employers, review eligibility, answer employer questions, approve packets; apply yourself or preview with the Playwright form assistant (its browser is offline before anything is filled and cannot submit; owner-assisted attempts are off by default and end with you submitting in your own browser); create Gmail drafts; record outcomes |
 | Tracking | Pipeline statuses with full history, follow-up drafts, reply detection, dashboard, 11-sheet Excel workbook |
 
+## Tailored CVs on your Mac
+
+Every scan tailors a CV for each strong match: an AI/ML target role scoring at least
+`MIN_APPLICATION_SCORE` whose eligibility is not `INELIGIBLE`. Tailoring only reorders and
+selects your own CV content, must pass the truth check, and never changes your resume file or
+any application gate. A private copy stays in `data/private/tailored_cvs/`; a visible copy goes
+to `~/Documents/Job Hunter/Tailored CVs/` (`TAILORED_CV_EXPORT_DIR`) as
+`<Company> - <Role> - <YYYY-MM-DD>.pdf` and `.docx`. Files are never overwritten: a different
+version gets a short hash suffix.
+
+The live app runs in Docker. `docker-compose.yml` mounts that one folder into the api container at
+`/visible-cvs`, so each scan writes the copy there itself. (A launchd job cannot do this: macOS
+blocks background jobs from writing into `~/Documents`.) The mount takes effect once you redeploy
+the api container yourself, following [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#deploying-new-code-procedure).
+This change has no migration. Back up first, then:
+
+```bash
+mkdir -p -m 700 "$HOME/Documents/Job Hunter" "$HOME/Documents/Job Hunter/Tailored CVs"
+```
+```bash
+LOCAL_UID=$(id -u) LOCAL_GID=$(id -g) docker compose up -d --build api dashboard
+```
+
+The first time the container writes there, OrbStack may ask for access to your Documents
+folder; allow it. Until you redeploy, and for CVs tailored before, copy them out with
+(this does not change or restart Docker):
+
+```bash
+.venv/bin/python scripts/export_tailored_cvs.py --from-docker
+```
+
+Tailor for one job on request. LinkedIn and Indeed pages are never fetched: paste their text into a file instead.
+
+```bash
+.venv/bin/python scripts/tailor_cv.py --url https://boards.greenhouse.io/acme/jobs/4012345
+.venv/bin/python scripts/tailor_cv.py --text-file ~/Desktop/job.txt --company "Acme" --title "ML Engineer"
+```
+
 ## Documentation
 
 * `docs/ARCHITECTURE.md` — components, pipeline, data model, status machine

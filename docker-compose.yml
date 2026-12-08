@@ -51,11 +51,18 @@ services:
       PRIVATE_DATA_DIR: /app/data/private
       # Never migrate implicitly. Set to 1 for one deployment only (backup first; docs/DEPLOYMENT.md).
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-0}
+      # Scans copy each strong match's tailored CV into the mounted Mac folder below
+      # (job_hunter.cv_export). Overrides any host path set in .env.
+      TAILORED_CV_EXPORT_DIR: /visible-cvs
     ports:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     volumes:
       - jobhunter_db:/app/data/db
       - jobhunter_private:/app/data/private
+      # The owner's visible folder for tailored CVs, and nothing else from the Mac. A launchd job
+      # cannot write into ~/Documents (macOS privacy controls), so the container writes it.
+      # Create it first (scripts/start.sh does): mkdir -m 700 -p "$HOME/Documents/Job Hunter/Tailored CVs"
+      - "${HOME}/Documents/Job Hunter/Tailored CVs:/visible-cvs"
     networks:
       - hunter
     depends_on:

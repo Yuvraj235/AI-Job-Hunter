@@ -24,6 +24,7 @@ import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
@@ -45,6 +46,7 @@ from job_hunter.ats_adapters import (
 )
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
+from job_hunter.cv_tailor import tailored_content_sha256
 from job_hunter.domains import employer_key
 from job_hunter.email_dispatch import withdraw_application
 from job_hunter.employer_identity import (
@@ -199,6 +201,22 @@ PROTECTED_METADATA_KEYS = frozenset({
 })
 
 
+def strong_match_skip_reason(job: dict[str, Any], min_score: int) -> str:
+    """Why a job does not get an automatic tailored CV ("" for a strong match).
+
+    A strong match is an AI/ML target role scoring at least ``min_score`` whose eligibility is
+    not INELIGIBLE: confirmed, contractor, EOR and unknown eligibility are all tailored, because
+    tailoring is only a local file write. Eligibility still gates every packet and action.
+    """
+    if normalize_eligibility(job.get("eligibility_status")) == "INELIGIBLE":
+        return "India eligibility is INELIGIBLE."
+    if not job.get("is_relevant"):
+        return "Not an AI/ML target role."
+    if int(job.get("score") or 0) < min_score:
+        return f"Score {int(job.get('score') or 0)} is below {min_score}."
+    return ""
+
+
 def _profile_payload(profile: CandidateProfile | None) -> dict[str, Any]:
     return dict(profile.payload or {}) if profile else {}
 
@@ -236,6 +254,7 @@ class PersistentOrchestrator:
         self.official_lookups_remaining = max(0, self.settings.official_lookup_budget)
         self.last_lookup_outcome = ""
         self._board_cache: dict[tuple[str, str], Any] = {}
+        self.cvs_tailored = 0
 
     # ------------------------------------------------------------------ agents
     async def run_agent(
@@ -829,6 +848,10 @@ class PersistentOrchestrator:
                 # employer's own board and re-judge everything on that posting (exactly once).
                 return await self.process_job(job, correlation_id, official_lookup_done=True)
 
+        # Strong matches get a tailored CV now, on the final posting text (a local file write;
+        # no gate, status or packet depends on it, and the packet stage reuses this version).
+        await self._auto_tailor_strong_match(job, profile, correlation_id)
+
         capacity = self._application_slots_remaining()
         app = await self.run_agent(
             "ApplicationAgent",
@@ -967,6 +990,84 @@ class PersistentOrchestrator:
         await self.process_job(job, uuid4())
         return job
 
+    def _record_tailored_cv(self, job: Job, tailor_data: dict[str, Any]) -> TailoredCV:
+        """The TailoredCV row for a written, truth-checked version (one row per job and content hash)."""
+        files = tailor_data.get("files", {})
+        private_root = self.settings.private_data_dir.resolve()
+
+        def rel(path: str) -> str:
+            if not path:
+                return ""
+            try:
+                return Path(path).resolve().relative_to(private_root).as_posix()
+            except ValueError:
+                return path
+
+        tailored_row = self.session.scalar(
+            select(TailoredCV).where(
+                TailoredCV.job_id == job.id, TailoredCV.content_sha256 == tailor_data["content_sha256"]
+            )
+        )
+        if tailored_row is None:
+            version = (
+                self.session.scalar(select(func.count(TailoredCV.id)).where(TailoredCV.job_id == job.id)) or 0
+            ) + 1
+            tailored_row = TailoredCV(
+                job_id=job.id,
+                version=version,
+                source_resume_sha256=str(tailor_data.get("source_resume_sha256") or ""),
+                content_sha256=tailor_data["content_sha256"],
+                markdown_path=rel(files.get("markdown_path", "")),
+                docx_path=rel(files.get("docx_path", "")),
+                pdf_path=rel(files.get("pdf_path", "")),
+                changes=tailor_data.get("changes", {}),
+                truth_check=tailor_data.get("truth_check", {}),
+                material_change=bool(tailor_data.get("material_change")),
+                review_status="pending",
+            )
+            self.session.add(tailored_row)
+            self.session.flush()
+        return tailored_row
+
+    async def _auto_tailor_strong_match(self, job: Job, profile: dict[str, Any], correlation_id: UUID) -> str:
+        """Tailor a CV for a strong match (``strong_match_skip_reason``) and copy it to the owner's
+        visible folder. A local file write only: it sends nothing, changes no gate, packet or
+        pipeline status, and is idempotent (a version already recorded for this job is skipped).
+
+        Returns ``"tailored"``, ``"exists"``, ``"skipped"`` or ``"failed"``; never raises.
+        """
+        # Persist the job's pipeline state first: a rollback below may only undo tailoring.
+        self.session.commit()
+        try:
+            payload = _job_payload(job)
+            if strong_match_skip_reason(payload, self.settings.min_application_score):
+                return "skipped"
+            content_sha256 = tailored_content_sha256(profile, payload)
+            already = self.session.scalar(
+                select(TailoredCV.id).where(
+                    TailoredCV.job_id == job.id, TailoredCV.content_sha256 == content_sha256
+                )
+            )
+            if already is not None:
+                return "exists"
+            tailor = await self.run_agent(
+                "ResumeTailoringAgent",
+                {"job": payload, "profile": profile, "write_files": True, "export_visible": True},
+                job_id=job.id,
+                correlation_id=correlation_id,
+                task_type="tailor_cv_for_strong_match",
+            )
+            if not tailor.data.get("variant_created"):
+                return "failed"  # e.g. the truth check failed: nothing was written
+            self._record_tailored_cv(job, tailor.data)
+            self.session.commit()
+            self.cvs_tailored += 1
+            return "tailored"
+        except Exception as exc:  # noqa: BLE001 - tailoring must never break the scan
+            logger.warning("Automatic CV tailoring failed for job %s: %s", job.id, exc)
+            self.session.rollback()
+            return "failed"
+
     async def _prepare_packet(
         self, job: Job, profile: dict[str, Any], research: dict[str, Any], correlation_id: UUID
     ) -> dict[str, Any]:
@@ -1010,43 +1111,7 @@ class PersistentOrchestrator:
         )
         tailored_row: TailoredCV | None = None
         if tailor.data.get("variant_created"):
-            files = tailor.data.get("files", {})
-            private_root = self.settings.private_data_dir.resolve()
-
-            def rel(path: str) -> str:
-                if not path:
-                    return ""
-                try:
-                    from pathlib import Path
-
-                    return Path(path).resolve().relative_to(private_root).as_posix()
-                except ValueError:
-                    return path
-
-            tailored_row = self.session.scalar(
-                select(TailoredCV).where(
-                    TailoredCV.job_id == job.id, TailoredCV.content_sha256 == tailor.data["content_sha256"]
-                )
-            )
-            if tailored_row is None:
-                version = (
-                    self.session.scalar(select(func.count(TailoredCV.id)).where(TailoredCV.job_id == job.id)) or 0
-                ) + 1
-                tailored_row = TailoredCV(
-                    job_id=job.id,
-                    version=version,
-                    source_resume_sha256=str(tailor.data.get("source_resume_sha256") or ""),
-                    content_sha256=tailor.data["content_sha256"],
-                    markdown_path=rel(files.get("markdown_path", "")),
-                    docx_path=rel(files.get("docx_path", "")),
-                    pdf_path=rel(files.get("pdf_path", "")),
-                    changes=tailor.data.get("changes", {}),
-                    truth_check=tailor.data.get("truth_check", {}),
-                    material_change=bool(tailor.data.get("material_change")),
-                    review_status="pending",
-                )
-                self.session.add(tailored_row)
-                self.session.flush()
+            tailored_row = self._record_tailored_cv(job, tailor.data)
             self._set_pipeline(job, PipelineStatus.CV_TAILORED, "Tailored CV created and truth-checked.", run_id)
         packet = await self.run_agent(
             "ApplicationAgent",
@@ -1517,6 +1582,7 @@ class PersistentOrchestrator:
                     "eligibility": scan_status_counts,
                     "speculative_drafts": speculative,
                     "follow_ups_created": follow_ups,
+                    "cvs_tailored": self.cvs_tailored,
                 }
             },
             job_id=None,
@@ -1535,6 +1601,7 @@ class PersistentOrchestrator:
                     "updated": updated,
                     "speculative_drafts": speculative,
                     "follow_ups_created": follow_ups,
+                    "cvs_tailored": self.cvs_tailored,
                 },
             )
         )

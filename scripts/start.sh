@@ -10,6 +10,10 @@ fi
 
 mkdir -p data/private/reports data/private/resumes
 chmod 700 data/private data/private/reports data/private/resumes
+# The api container writes tailored CVs here (docker-compose.yml mounts it at /visible-cvs).
+if [ ! -d "$HOME/Documents/Job Hunter/Tailored CVs" ]; then
+  mkdir -p -m 700 "$HOME/Documents/Job Hunter" "$HOME/Documents/Job Hunter/Tailored CVs"
+fi
 export LOCAL_UID="$(id -u)"
 export LOCAL_GID="$(id -g)"
 docker compose up -d --build

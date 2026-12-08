@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     # An "open" vacancy status older than this must be re-verified before a packet is ready.
     vacancy_verification_max_age_hours: int = Field(default=72, ge=1, le=720)
     agent_task_description_chars: int = Field(default=1500, ge=0, le=50_000)
+    # Visible copies of tailored CVs for the owner (job_hunter.cv_export), named
+    # "<Company> - <Role> - <YYYY-MM-DD>.pdf/.docx". "off" disables them. The private copies
+    # under data/private/tailored_cvs are always kept. Inside Docker only a mounted folder is
+    # used (docker-compose.yml mounts it at /visible-cvs and sets this to that path).
+    tailored_cv_export_dir: str = "~/Documents/Job Hunter/Tailored CVs"
 
     # Follow-up policy.
     follow_up_after_days: int = Field(default=7, ge=2, le=60)

@@ -217,6 +217,12 @@ def tailor_cv(profile: dict[str, Any], job: dict[str, Any], match_details: dict[
     )
 
 
+def tailored_content_sha256(profile: dict[str, Any], job: dict[str, Any]) -> str:
+    """The version identity of the CV ``tailor_cv`` would produce for this job: the same value
+    ``verify_tailored_cv`` reports as ``rendered_sha256`` (match details do not affect it)."""
+    return hashlib.sha256(tailor_cv(profile, job).to_markdown().encode("utf-8")).hexdigest()
+
+
 def verified_header(profile: dict[str, Any]) -> dict[str, Any]:
     """CV header values with provenance ``cv`` or ``candidate_confirmed`` only."""
     return {
