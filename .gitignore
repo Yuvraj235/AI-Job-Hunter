@@ -16,3 +16,6 @@ data/private/**
 n8n/.state/
 tmp/
 *.xlsx
+
+# Obsidian app settings for the agent map (local only)
+docs/agent-map/.obsidian/
