@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 from job_hunter.agents.base import AgentService
 from job_hunter.config import get_settings
 from job_hunter.forms import EXPLICIT_JOB_ENQUIRY, forms_in_html
+from job_hunter.posting_integrity import visible_text
 from job_hunter.provenance import (
     CAREERS_PATH_SEGMENTS,
     TRUSTED_ELIGIBILITY_PAGE_TYPES,
@@ -308,7 +309,8 @@ def _company_page_facts(page_html: str, page_url: str, host: str) -> dict:
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     meta = soup.find("meta", attrs={"name": re.compile("description", re.I)})
     summary = str(meta.get("content") or "")[:1000] if meta else ""
-    text = " ".join(soup.stripped_strings)[:30_000]
+    # Evidence is only ever taken from text a reader can see on the page.
+    text = visible_text(page_html)[0][:30_000]
     sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
     facts = {
         "page_url": page_url,

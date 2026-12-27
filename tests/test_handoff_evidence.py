@@ -52,6 +52,9 @@ from job_hunter.schemas import ApplicationReviewRequest, ApprovalRequest, Pipeli
 from job_hunter.statuses import ApplicationStatus, InvalidTransition, transition_application
 from tests import test_content_bound_dispatch as base
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 # Fixtures and helpers shared with the content-bound dispatch tests (same mocked Gmail, same
 # temporary database); assigned rather than imported so pytest registers the fixtures here.
 mail = base.mail

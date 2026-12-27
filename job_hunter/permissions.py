@@ -258,6 +258,14 @@ class PermissionGuard:
                     "No current human approval for this exact item and action "
                     "(approvals are invalidated when the content changes)."
                 )
+            # Mandatory independent verification, immediately before (docs/VERIFIER_DESIGN.md):
+            # a live pass for exactly this item, action and content, at most 10 minutes old.
+            from job_hunter.verification import require_fresh_verification
+
+            reasons.extend(require_fresh_verification(
+                self.session, action=action.value, entity_type=entity_type, entity_id=entity_id,
+                content_sha256=content_hash,
+            ))
             if action in CAPPED_ACTIONS:
                 limit = self.settings.effective_daily_application_limit
                 if self.external_actions_today() >= limit:

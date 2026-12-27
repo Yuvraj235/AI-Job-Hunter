@@ -102,6 +102,12 @@ class ApplicationOutput(_Loose):
     blocked_reasons: list[str] = Field(default_factory=list)
 
 
+class ReviewOutput(_Loose):
+    verdict: Literal["pass", "pass_with_notes", "hold"]
+    issues: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
 class OutreachOutput(_Loose):
     draft_created: bool
     status: str
@@ -125,6 +131,7 @@ CONTRACTS: dict[str, tuple[type[BaseModel], type[BaseModel]]] = {
     "QualityAssuranceAgent": (JobInputPayload, QualityOutput),
     "ResumeTailoringAgent": (JobInputPayload, TailoringOutput),
     "ApplicationAgent": (ApplicationInput, ApplicationOutput),
+    "ApplicationReviewAgent": (JobInputPayload, ReviewOutput),
     "RecruiterOutreachAgent": (OutreachInput, OutreachOutput),
     "FollowUpAgent": (FollowUpInput, FollowUpOutput),
     "ReportingAgent": (ReportInput, ReportOutput),

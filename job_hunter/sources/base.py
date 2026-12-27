@@ -31,6 +31,8 @@ class JobSource(Protocol):
 def strip_html(value: Any) -> str:
     if not value:
         return ""
-    from bs4 import BeautifulSoup
+    from job_hunter.posting_integrity import html_to_clean_text
 
-    return " ".join(BeautifulSoup(str(value), "html.parser").stripped_strings)
+    # Hidden elements (CSS, `hidden`, aria-hidden), scripts and comments are removed first, so
+    # text a reader cannot see never becomes part of a job description.
+    return html_to_clean_text(value)

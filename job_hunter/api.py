@@ -3,13 +3,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from email.utils import parseaddr
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Annotated
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -77,6 +78,7 @@ from job_hunter.gmail import (
     GmailDraftClient,
     GmailIntegrationError,
 )
+from job_hunter.inbox import GmailReadonlyClient, InboxError, ingest_inbox, naukri_lead_rows
 from job_hunter.models import (
     AgentTask,
     Application,
@@ -89,11 +91,13 @@ from job_hunter.models import (
     Contact,
     ContactForm,
     FollowUp,
+    InboxMessage,
     Job,
     JobHistory,
     SourceRun,
     StatusTransition,
     TailoredCV,
+    VerificationRecord,
 )
 from job_hunter.orchestrator import PersistentOrchestrator, _job_payload, reevaluate_jobs, run_scan
 from job_hunter.outbound_email import OutboundMessage, build_message
@@ -118,6 +122,9 @@ from job_hunter.schemas import (
     SafetyControls,
     ScanRequest,
     ScanResponse,
+    ShadowReviewRequest,
+    ShadowRunRequest,
+    VerificationRequest,
     normalize_eligibility,
 )
 from job_hunter.sources import (
@@ -137,6 +144,7 @@ from job_hunter.statuses import (
 from job_hunter.vacancy import AGGREGATOR_HOSTS
 from job_hunter.workbook import export_workbook
 
+logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -748,6 +756,7 @@ def list_applications(session: SessionDep, limit: int = Query(default=200, ge=1,
             "job_id": row.job_id,
             "company": row.job.company,
             "title": row.job.title,
+            "score": row.job.score,
             "channel": row.channel,
             "status": row.status,
             "subject": row.subject,
@@ -782,6 +791,7 @@ def gmail_status():
         + ("allowed" if PermissionGuard(settings).check(OutboundAction.EMAIL_SEND).allowed else "blocked")
         + ")",
         "email_send_enabled": settings.email_send_enabled,
+        "readonly_inbox_connected": GmailReadonlyClient(settings).connected,
     }
 
 
@@ -808,19 +818,25 @@ def gmail_connect(session: SessionDep, ticket: str | None = None):
             status_code=503,
             detail="Set Google OAuth client ID and secret in the ignored .env file first.",
         )
+    return _oauth_redirect(session, client.authorization_url, kind="compose")
+
+
+def _oauth_redirect(session: Session, authorization_url, *, kind: str) -> RedirectResponse:
+    """Save a fresh pending OAuth state (hash, expiry, which client) and redirect to Google."""
     state = secrets.token_urlsafe(32)
     state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
     state_record = session.get(AppSetting, "gmail_oauth_state")
     value = {
         "sha256": state_hash,
         "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+        "kind": kind,
     }
     if state_record is None:
         session.add(AppSetting(key="gmail_oauth_state", value=value))
     else:
         state_record.value = value
     session.commit()
-    response = RedirectResponse(client.authorization_url(state), status_code=302)
+    response = RedirectResponse(authorization_url(state), status_code=302)
     response.set_cookie(
         "gmail_oauth_state",
         state_hash,
@@ -832,7 +848,7 @@ def gmail_connect(session: SessionDep, ticket: str | None = None):
     return response
 
 
-def _consume_oauth_state(session: Session, supplied_sha256: str) -> str:
+def _consume_oauth_state(session: Session, supplied_sha256: str, consumed: dict | None = None) -> str:
     """Consume the pending Gmail OAuth state only when it matches and has not expired.
 
     One write-locked transaction: of two concurrent callbacks with the same valid state, exactly
@@ -856,6 +872,8 @@ def _consume_oauth_state(session: Session, supplied_sha256: str) -> str:
             expires_at = expires_at.replace(tzinfo=UTC)
         if expires_at <= datetime.now(UTC):
             return "expired"
+        if consumed is not None:
+            consumed["kind"] = str(saved.get("kind") or "compose")
         session.delete(record)
         return "consumed"
 
@@ -883,7 +901,8 @@ def gmail_callback(
     cookie = request.cookies.get("gmail_oauth_state") or ""
     if not supplied or not cookie or not hmac.compare_digest(cookie.encode("utf-8"), supplied.encode("utf-8")):
         raise HTTPException(status_code=400, detail="OAuth state is invalid or expired.")
-    if _consume_oauth_state(session, supplied) != "consumed":
+    consumed: dict[str, str] = {}
+    if _consume_oauth_state(session, supplied, consumed) != "consumed":
         raise HTTPException(status_code=400, detail="OAuth state is invalid or expired.")
     if error:
         response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': 'not_connected'})}")
@@ -891,13 +910,66 @@ def gmail_callback(
         return response
     if not code:
         raise HTTPException(status_code=400, detail="Google did not return an authorization code.")
+    readonly = consumed.get("kind") == "readonly"
     try:
-        GmailDraftClient(get_settings()).exchange_code(code)
-    except GmailIntegrationError as exc:
+        if readonly:
+            GmailReadonlyClient(get_settings()).exchange_code(code)
+        else:
+            GmailDraftClient(get_settings()).exchange_code(code)
+    except (GmailIntegrationError, InboxError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': 'connected'})}")
+    outcome = "inbox_connected" if readonly else "connected"
+    response = RedirectResponse(f"{dashboard}/?{urlencode({'gmail': outcome})}")
     response.delete_cookie("gmail_oauth_state", path="/api/v1/gmail")
     return response
+
+
+# ------------------------------------------------------------- read-only inbox (Gmail)
+@app.post("/api/v1/gmail/readonly/connect-ticket")
+def gmail_readonly_connect_ticket(request: Request, session: SessionDep):
+    """A single-use link to connect the inbox with the ``gmail.readonly`` scope alone."""
+    principal = current_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    ticket = issue_ticket(session, principal, "gmail_connect_readonly")
+    return {"path": f"/api/v1/gmail/readonly/connect?{urlencode({'ticket': ticket})}", "expires_in_seconds": 120}
+
+
+@app.get("/api/v1/gmail/readonly/connect")
+def gmail_readonly_connect(session: SessionDep, ticket: str | None = None):
+    if not consume_ticket(session, ticket, "gmail_connect_readonly"):
+        raise HTTPException(status_code=401, detail="The inbox connect link is missing, used or expired.")
+    client = GmailReadonlyClient(get_settings())
+    if not client.configured:
+        raise HTTPException(status_code=503, detail="Set Google OAuth client ID and secret in the ignored .env file first.")
+    return _oauth_redirect(session, client.authorization_url, kind="readonly")
+
+
+@app.post("/api/v1/inbox/sync")
+def inbox_sync(session: SessionDep, days: int = 14):
+    """Read recent Naukri alerts, application confirmations and employer replies (read-only)."""
+    try:
+        return ingest_inbox(session, GmailReadonlyClient(get_settings()), days=days)
+    except InboxError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/inbox/messages")
+def inbox_messages(session: SessionDep, kind: str | None = None, limit: int = 100):
+    query = select(InboxMessage).order_by(InboxMessage.received_at.desc()).limit(max(1, min(limit, 500)))
+    if kind:
+        query = query.where(InboxMessage.kind == kind)
+    return [
+        {"id": row.id, "kind": row.kind, "sender_domain": row.sender_domain, "subject": row.subject,
+         "company": row.company, "application_id": row.application_id, "job_id": row.job_id,
+         "parsed": row.parsed, "received_at": str(row.received_at)}
+        for row in session.scalars(query)
+    ]
+
+
+@app.get("/api/v1/inbox/naukri-leads")
+def inbox_naukri_leads(session: SessionDep, days: int = 30):
+    return naukri_lead_rows(session, days=max(1, min(days, 90)))
 
 
 @app.post("/api/v1/applications/{application_id}/gmail-draft")
@@ -1091,6 +1163,107 @@ def list_followups(session: SessionDep, limit: int = Query(default=200, ge=1, le
         }
         for row in rows
     ]
+
+
+# ------------------------------------------------------------------ independent verifier
+@app.post("/api/v1/applications/{application_id}/verify")
+async def verify_application_packet(application_id: int, request: VerificationRequest, session: SessionDep):
+    """Independently re-establish this packet from fresh evidence and record the verdict.
+
+    Every external action requires a live ``pass`` for exactly the packet's current content,
+    at most 10 minutes old (PermissionGuard). Verification itself sends nothing."""
+    from job_hunter.verification.service import action_for, record_summary
+    from job_hunter.verification.verifier import verify_application
+
+    application = _application_or_404(session, application_id)
+    action = action_for(application)
+    if not action:
+        raise HTTPException(status_code=409, detail="This packet has no external action to verify.")
+    record = await verify_application(
+        session, application_id, action=action, content_sha256=_application_content_hash(application, session),
+        mode=request.mode,
+    )
+    session.add(AuditEvent(event_type="verification_recorded", entity_type="application",
+                           entity_id=str(application_id),
+                           details={"actor": "verifier", "verification_id": record.id, "mode": record.mode, "verdict": record.verdict}))
+    session.commit()
+    return record_summary(record)
+
+
+@app.get("/api/v1/applications/{application_id}/verifications")
+def application_verifications(application_id: int, session: SessionDep):
+    from job_hunter.verification.service import record_summary
+
+    _application_or_404(session, application_id)
+    rows = session.scalars(
+        select(VerificationRecord).where(VerificationRecord.entity_type == "application",
+                                         VerificationRecord.entity_id == str(application_id))
+        .order_by(VerificationRecord.id.desc()).limit(20)
+    ).all()
+    return [record_summary(row) for row in rows]
+
+
+@app.post("/api/v1/verification/shadow-run")
+async def verification_shadow_run(request: ShadowRunRequest, session: SessionDep):
+    """Verify prepared packets in shadow mode (n8n calls this; nothing is sent)."""
+    from job_hunter.verification.service import shadow_run
+
+    return await shadow_run(session, _application_content_hash, limit=request.limit)
+
+
+@app.get("/api/v1/verification/shadow-report")
+def verification_shadow_report(session: SessionDep):
+    from job_hunter.verification.service import shadow_report
+
+    return shadow_report(session)
+
+
+@app.post("/api/v1/verification/shadow-review")
+def review_shadow_decision(request: ShadowReviewRequest, session: SessionDep):
+    """Record the owner's review of one shadow decision (counts toward the exit criteria)."""
+    record = session.get(VerificationRecord, request.verification_id)
+    if record is None or record.mode != "shadow":
+        raise HTTPException(status_code=404, detail="Shadow verification not found.")
+    session.add(AuditEvent(event_type="shadow_decision_reviewed", entity_type=record.entity_type,
+                           entity_id=record.entity_id,
+                           details={"actor": "local_user", **request.model_dump()}))
+    session.commit()
+    return {"recorded": True, "verification_id": record.id}
+
+
+# ---------------------------------------------------------------------------- supervisor
+@app.get("/api/v1/health/agents")
+def health_agents(session: SessionDep):
+    """Per-agent health: runs and failures in 24 hours, discovery, verifier, inbox and outbound state."""
+    from job_hunter.supervisor import agent_health, breakers
+
+    return {**agent_health(session), "breakers": breakers(session)}
+
+
+@app.post("/api/v1/supervisor/run")
+def supervisor_run(session: SessionDep):
+    """Evaluate the circuit breakers; a tripped breaker turns the emergency stop ON (never off)."""
+    from job_hunter.supervisor import supervise
+
+    return supervise(session)
+
+
+@app.post("/api/v1/supervisor/workflow-error")
+def supervisor_workflow_error(payload: dict[str, Any], session: SessionDep):
+    """n8n's Error Trigger reports a failed workflow here (bounded fields only)."""
+    from job_hunter.supervisor import record_workflow_error
+
+    return record_workflow_error(session, payload)
+
+
+@app.post("/api/v1/digest/daily")
+def write_daily_digest(session: SessionDep):
+    """Build today's digest and save it as a private local report (nothing is emailed)."""
+    from job_hunter.supervisor import daily_digest, write_digest
+
+    digest = daily_digest(session)
+    path = write_digest(digest, get_settings().private_data_dir / "reports")
+    return {**digest, "saved_to": path.name}
 
 
 @app.get("/api/v1/safety", response_model=SafetyControls)
@@ -1349,6 +1522,17 @@ def get_application(application_id: int, session: SessionDep):
             action, entity_type="application", entity_id=application.id, content_hash=content_hash
         ).as_dict(),
     }
+
+
+@app.get("/api/v1/applications/{application_id}/view")
+def application_view(application_id: int, session: SessionDep):
+    """The dashboard's packet view: job, CV and letter, second reviewer, ATS check, verifier,
+    interview prep and the steps passed. Read-only (nothing is fetched, written or sent)."""
+    from job_hunter.packet_view import packet_view
+
+    settings = get_settings()
+    return packet_view(session, _application_or_404(session, application_id),
+                       private_dir=settings.private_data_dir, min_score=settings.min_application_score)
 
 
 @app.get("/api/v1/applications/{application_id}/cv")
@@ -1654,6 +1838,7 @@ def sync_gmail_replies(session: SessionDep):
     if not client.reply_tracking_ready:
         return {"checked": 0, "replies": 0, "note": "Reply tracking is off or Gmail lacks the read-only scope."}
     checked = replies = 0
+    replied_jobs: set[int] = set()
     rows = session.scalars(
         select(Application).where(Application.gmail_thread_id != "", Application.reply_received_at.is_(None))
     ).all()
@@ -1670,10 +1855,14 @@ def sync_gmail_replies(session: SessionDep):
             if application.status in {"SENT", "SUBMITTED"}:
                 transition_application(session, application, ApplicationStatus.REPLY_RECEIVED,
                                        reason=f"Reply from {reply.get('from', '')}", actor="gmail")
+            replied_jobs.add(application.job_id)
             for follow_up in session.scalars(select(FollowUp).where(FollowUp.application_id == application.id)).all():
                 if follow_up.status in {"queued", "draft_only"}:
                     follow_up.status = "cancelled_reply_received"
     session.commit()
+    for replied_job in (session.get(Job, job_id) for job_id in sorted(replied_jobs)):
+        if replied_job is not None:
+            _auto_interview_prep(session, replied_job, stage="screen")
     return {"checked": checked, "replies": replies}
 
 
@@ -1723,7 +1912,41 @@ def update_job_outcome(job_id: int, request: PipelineStatusUpdate, session: Sess
     session.add(AuditEvent(event_type="job_outcome_recorded", entity_type="job", entity_id=str(job_id),
                            details={"status": request.status, "changed": changed}))
     session.commit()
-    return {"id": job.id, "pipeline_status": job.pipeline_status, "changed": changed}
+    prep: dict[str, Any] = {}
+    if request.status == "INTERVIEW":
+        prep = _auto_interview_prep(session, job, stage="technical")
+    return {"id": job.id, "pipeline_status": job.pipeline_status, "changed": changed,
+            **({"interview_prep": prep} if prep else {})}
+
+
+def _auto_interview_prep(session: Session, job: Job, *, stage: str) -> dict[str, Any]:
+    """Write a prep pack after an interview or an employer reply; a failure never blocks the caller."""
+    from job_hunter.interview_prep import prepare_for_job
+
+    try:
+        result = prepare_for_job(session, job, stage=stage)
+    except Exception as exc:  # noqa: BLE001 - preparation is a convenience, never a gate
+        logger.warning("Interview prep for job %s failed: %s", job.id, exc)
+        return {"status": "failed", "reason": type(exc).__name__}
+    session.add(AuditEvent(event_type="interview_prep_written", entity_type="job", entity_id=str(job.id),
+                           details={"status": result["status"], "stage": stage, "trigger": "automatic"}))
+    session.commit()
+    return {key: value for key, value in result.items() if key not in {"pack", "markdown"}}
+
+
+@app.post("/api/v1/jobs/{job_id}/interview-prep")
+def interview_prep(job_id: int, session: SessionDep, stage: Literal["screen", "technical", "final"] = "screen"):
+    """Write the interview prep pack for this job (owner-only files under data/private)."""
+    from job_hunter.interview_prep import prepare_for_job
+
+    job = session.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    result = prepare_for_job(session, job, stage=stage)
+    session.add(AuditEvent(event_type="interview_prep_written", entity_type="job", entity_id=str(job_id),
+                           details={"status": result["status"], "stage": stage}))
+    session.commit()
+    return result
 
 
 @app.post("/api/v1/jobs/reevaluate")

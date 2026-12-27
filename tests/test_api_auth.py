@@ -119,6 +119,7 @@ def test_only_liveness_login_and_the_oauth_hops_are_public():
         ("GET", "/api/v1/health"),
         ("POST", "/api/v1/auth/login"),
         ("GET", "/api/v1/gmail/connect"),
+        ("GET", "/api/v1/gmail/readonly/connect"),  # ticket-checked, like the compose connect
         ("GET", "/api/v1/gmail/callback"),
     }
 

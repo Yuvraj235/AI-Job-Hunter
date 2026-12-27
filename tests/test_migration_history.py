@@ -282,7 +282,8 @@ def test_full_rollback_to_phase2_and_back_preserves_all_history(alembic_db):
                         "archived_20261205_05_api_credentials", "archived_20261205_05_api_tokens",
                         "archived_20261206_06_email_dispatch_events",
                         "archived_20261207_07_posting_claims", "archived_20261207_07_application_attempts",
-                        "archived_20261207_07_application_attempt_events"}
+                        "archived_20261207_07_application_attempt_events",
+                        "archived_20261214_08_verification_records", "archived_20261214_08_inbox_messages"}
     command.upgrade(config, "head")
     assert {table: _rows(db, table) for table in snapshot} == snapshot
     assert _revision(db) == SCHEMA_HEAD
@@ -569,7 +570,7 @@ def _assert_unchanged_after_refusal(config, db: Path, match: str) -> None:
     with pytest.raises(RuntimeError, match=match) as refused:
         command.downgrade(config, "20261206_06")
     assert "Nothing was changed" in str(refused.value) and "Rolling back Phase B" in str(refused.value)
-    assert _revision(db) == SCHEMA_HEAD and set(PHASE_B_TABLES) <= _tables(db)
+    assert _revision(db) == "20261207_07" and set(PHASE_B_TABLES) <= _tables(db)
     assert {table: _rows(db, table) for table in PHASE_B_TABLES} == history  # all audit history intact
     assert not {name for name in _tables(db) if name.startswith("archived_20261207_07_")}
 
@@ -580,21 +581,21 @@ def test_07_rollback_refuses_while_an_attempt_needs_enforcement(alembic_db, stat
     """Open attempts and every attempt that was ever handed to the owner (including the completed
     ``submitted`` and ``not_submitted`` ones) would lose their duplicate prevention under older code."""
     config, db = alembic_db
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     _attempt_history(db, state, claim_released=True)  # the attempt alone must be enough to refuse
     _assert_unchanged_after_refusal(config, db, f"application attempt.*1 {state}")
 
 
 def test_07_rollback_refuses_while_a_posting_claim_is_active(alembic_db):
     config, db = alembic_db
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     _attempt_history(db, "cancelled")  # a harmless attempt, but its packet still owns the posting
     _assert_unchanged_after_refusal(config, db, "1 active posting claim")
 
 
 def test_07_rollback_refuses_a_mixed_ledger_and_names_every_reason(alembic_db):
     config, db = alembic_db
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     ids = _attempt_history(db, "submitted", claim_released=True, token="att-1")
     _attempt_history(db, "uncertain", ids, token="att-2")
     _attempt_history(db, "expired", ids, claim_released=True, token="att-3")
@@ -604,7 +605,7 @@ def test_07_rollback_refuses_a_mixed_ledger_and_names_every_reason(alembic_db):
 def test_07_rollback_archives_a_ledger_with_nothing_to_enforce_and_re_upgrade_restores_it(alembic_db):
     """Attempts closed before any hand-off and released claims: nothing for older code to enforce."""
     config, db = alembic_db
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     ids = _attempt_history(db, "cancelled", claim_released=True, token="att-1")
     _attempt_history(db, "expired", ids, claim_released=True, token="att-2")
     history = {table: _rows(db, table) for table in PHASE_B_TABLES}
@@ -614,17 +615,54 @@ def test_07_rollback_archives_a_ledger_with_nothing_to_enforce_and_re_upgrade_re
     assert {table: _rows(db, f"archived_20261207_07_{table}") for table in PHASE_B_TABLES} == history
     with _connect(db) as con, pytest.raises(sqlite3.DatabaseError, match="append-only"):
         con.execute("DELETE FROM archived_20261207_07_application_attempt_events")
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     assert {table: _rows(db, table) for table in PHASE_B_TABLES} == history
     assert not {f"archived_20261207_07_{table}" for table in PHASE_B_TABLES} & _tables(db)
 
 
 def test_07_refuses_when_a_table_and_its_archive_both_exist(alembic_db):
     config, db = alembic_db
-    command.upgrade(config, "head")
+    command.upgrade(config, "20261207_07")
     command.downgrade(config, "20261206_06")
     with _connect(db) as con:
         con.execute("CREATE TABLE posting_claims (id INTEGER PRIMARY KEY)")
     with pytest.raises(RuntimeError, match="resolve this by hand"):
-        command.upgrade(config, "head")
+        command.upgrade(config, "20261207_07")
     assert _revision(db) == "20261206_06"
+
+
+# ------------------------------------------------------------- 08: verifier records and inbox
+def _verification(con: sqlite3.Connection, mode: str) -> int:
+    return _insert(con, "verification_records", entity_type="application", entity_id="1", action="assisted_submit",
+                   mode=mode, content_sha256="c" * 64, verdict="pass", reasons="[]", checks="{}",
+                   verifier_version="verifier:v1", started_at=NOW, completed_at=NOW, expires_at=NOW, actor="verifier")
+
+
+def test_08_records_are_append_only_and_rollback_round_trips(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    with _connect(db) as con:
+        _verification(con, "shadow")
+        _insert(con, "inbox_messages", gmail_message_id="g-1", kind="employer_reply", received_at=NOW,
+                ingested_at=NOW, parsed="{}")
+    with _connect(db) as con, pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        con.execute("UPDATE verification_records SET verdict = 'pass'")
+    with _connect(db) as con, pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        con.execute("DELETE FROM verification_records")
+    records, inbox = _rows(db, "verification_records"), _rows(db, "inbox_messages")
+    command.downgrade(config, "20261207_07")
+    assert {"verification_records", "inbox_messages"}.isdisjoint(_tables(db))
+    assert _rows(db, "archived_20261214_08_verification_records") == records
+    command.upgrade(config, "head")
+    assert _rows(db, "verification_records") == records and _rows(db, "inbox_messages") == inbox
+    assert {"verification_records_no_update", "verification_records_no_delete"} <= _triggers(db)
+
+
+def test_08_rollback_refuses_while_a_live_verification_exists(alembic_db):
+    config, db = alembic_db
+    command.upgrade(config, "head")
+    with _connect(db) as con:
+        _verification(con, "live")
+    with pytest.raises(RuntimeError, match="live verification"):
+        command.downgrade(config, "20261207_07")
+    assert _revision(db) == "20261214_08"

@@ -41,6 +41,7 @@ from job_hunter.cv_tailor import (
 )
 from job_hunter.cv_tailor import tailor_cv as build_tailored_cv
 from job_hunter.policy import classify_india_eligibility, is_forbidden_application_url
+from job_hunter.posting_integrity import remove_hidden_elements, visible_text
 from job_hunter.resume_import import extract_profile, extract_text, sha256_file
 from job_hunter.schemas import normalize_eligibility
 from job_hunter.scoring import calculate_score
@@ -90,7 +91,7 @@ def _clean_text(value: str) -> str:
 
 
 def _html_to_text(fragment: str) -> str:
-    return _clean_text(BeautifulSoup(fragment or "", "html.parser").get_text("\n"))
+    return _clean_text(visible_text(fragment or "", "\n")[0])
 
 
 def _jsonld(soup: BeautifulSoup) -> list[dict[str, Any]]:
@@ -154,6 +155,7 @@ def posting_from_html(html: str, url: str = "") -> Posting:
     company = _meta(soup, "og:site_name", "application-name")
     for tag in soup(["script", "style", "noscript", "template", "svg", "nav", "header", "footer", "form"]):
         tag.decompose()
+    remove_hidden_elements(soup)
     body = soup.find("main") or soup.find("article") or soup.body or soup
     return Posting(title=title, company=company, description=_clean_text(body.get_text("\n")), url=url)
 

@@ -46,3 +46,13 @@ def _temporary_cv_export_dir(tmp_path_factory, monkeypatch):
 
 def pytest_sessionfinish(session, exitstatus):
     shutil.rmtree(_SESSION_EXPORT_DIR, ignore_errors=True)
+
+
+@pytest.fixture()
+def verifier_passes(monkeypatch):
+    """For tests of the send and hand-off machinery itself: treat the mandatory independent
+    verification as a fresh live pass. The gate's own refusals are tested in
+    tests/test_verifier.py; never use this fixture there."""
+    import job_hunter.verification as verification
+
+    monkeypatch.setattr(verification, "require_fresh_verification", lambda *args, **kwargs: [])

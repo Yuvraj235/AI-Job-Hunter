@@ -27,13 +27,17 @@ def test_launchd_scheduler_plist_is_weekday_8_and_never_runs_files_in_documents(
     launch = _load("launch_agent", ROOT / "scripts" / "launch_agent.py")
     plist = launch.scheduler_plist(8, 30)
     plistlib.dumps(plist)
-    assert plist["ProgramArguments"][0] == "/usr/bin/curl"
-    assert all("Documents" not in str(arg) for arg in plist["ProgramArguments"])
-    assert plist["ProgramArguments"][-1].endswith("/api/v1/scan/scheduled?min_interval_hours=6")
+    arguments = plist["ProgramArguments"]
+    # launchd runs the copied catch-up script with the system shell, never a file in ~/Documents.
+    assert arguments[0] == "/bin/sh" and arguments[1] == str(launch.CATCHUP_SCRIPT_PATH)
+    assert all("Documents" not in str(arg) for arg in arguments)
+    assert arguments[2] == launch.API
     # The credential is read by curl from an owner-only header file outside ~/Documents; the plist
     # (and therefore the process list) only names that file.
-    header = plist["ProgramArguments"][plist["ProgramArguments"].index("-H") + 1]
-    assert header == f"@{launch.AUTH_HEADER_PATH}" and "Application Support" in header
+    assert arguments[3] == str(launch.AUTH_HEADER_PATH) and "Application Support" in arguments[3]
+    assert arguments[4] == str(launch.SUPPORT_DIR)
+    # Missed runs are caught up: at login, and every 30 minutes until today's scan has run.
+    assert plist["RunAtLoad"] is True and plist["StartInterval"] == 1800
     assert "jht_" not in plistlib.dumps(plist).decode()
     assert [entry["Weekday"] for entry in plist["StartCalendarInterval"]] == [1, 2, 3, 4, 5]
     assert {entry["Hour"] for entry in plist["StartCalendarInterval"]} == {8}
@@ -103,4 +107,14 @@ def test_launchd_scheduler_credential_is_scoped_owner_only_and_never_inline(tmp_
     assert header.read_text() == "Authorization: Bearer jht_service-token\n"
     assert header.stat().st_mode & 0o777 == 0o600 and header.parent.stat().st_mode & 0o777 == 0o700
     plist = launch.scheduler_plist(8, 30, header_path=header)
-    assert f"@{header}" in plist["ProgramArguments"] and token not in str(plist)
+    assert str(header) in plist["ProgramArguments"] and token not in str(plist)
+    # --no-auth (older deployment only) passes an empty header argument, never a token.
+    assert launch.scheduler_plist(8, 30, header_path=None)["ProgramArguments"][3] == ""
+
+
+def test_catchup_script_is_copied_owner_only_out_of_documents(tmp_path):
+    launch = _load("launch_agent", ROOT / "scripts" / "launch_agent.py")
+    assert launch.CATCHUP_SOURCE.is_file() and "Documents" not in str(launch.CATCHUP_SCRIPT_PATH)
+    target = launch.install_catchup_script(target=tmp_path / "support" / "scan-catchup.sh")
+    assert target.read_bytes() == launch.CATCHUP_SOURCE.read_bytes()
+    assert target.stat().st_mode & 0o777 == 0o700 and target.parent.stat().st_mode & 0o777 == 0o700

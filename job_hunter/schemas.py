@@ -207,6 +207,33 @@ class ApplicationReviewRequest(BaseModel):
     decision: Literal["reviewed", "dismissed"]
 
 
+class VerificationRequest(BaseModel):
+    """Run the independent verifier for one packet. ``live`` records a verification an external
+    action may rely on for 10 minutes; it never sends or submits anything itself."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["shadow", "live"] = "shadow"
+
+
+class ShadowRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(default=20, ge=1, le=100)
+
+
+class ShadowReviewRequest(BaseModel):
+    """The owner's recorded review of one shadow decision (shadow-mode exit criteria)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verification_id: int
+    agrees_with_verdict: bool
+    india_false_positive: bool = False
+    unsupported_claim: bool = False
+    note: str = Field(default="", max_length=1000)
+
+
 class ApprovalRequest(BaseModel):
     """A human decision recorded from the dashboard for one item and one action."""
 

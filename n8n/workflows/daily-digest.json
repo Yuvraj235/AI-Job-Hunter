@@ -1,0 +1,121 @@
+{
+  "name": "YUVRAJ AI JOB HUNTER — Daily digest",
+  "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770003",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770301",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 19 * * *"
+            }
+          ]
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770302",
+      "name": "Every day at 7 PM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/digest/daily",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770303",
+      "name": "Write daily digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const digest = $input.first().json;\nreturn [{ json: {\n  savedTo: digest.saved_to,\n  jobsFound: digest.jobs_found,\n  submittedConfirmedByOwner: digest.submitted_confirmed_by_owner,\n  breakersTripped: digest.breakers_tripped,\n  emergencyStop: digest.emergency_stop,\n  markdown: digest.markdown,\n} }];"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770304",
+      "name": "Build digest summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Write daily digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every day at 7 PM IST": {
+      "main": [
+        [
+          {
+            "node": "Write daily digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write daily digest": {
+      "main": [
+        [
+          {
+            "node": "Build digest summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000"
+  },
+  "versionId": "5b0e9a52-7c1d-4e8a-9f3a-0e770011",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

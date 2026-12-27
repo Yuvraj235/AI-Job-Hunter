@@ -20,6 +20,22 @@ Gmail is used for **preview drafts**. Sending exists in code but is blocked unle
 
 Sign in to the dashboard → **Applications & outreach** → **Connect Gmail** → **Open Google consent**. The link carries a single-use ticket valid for two minutes, because a browser navigation cannot carry the API's bearer token. Google shows the requested scopes; approve. The refresh token is saved to the private Docker volume at `PRIVATE_DATA_DIR/google/gmail-token.json` (directory 700, file 600). It is never logged or committed. To disconnect, revoke the app at <https://myaccount.google.com/permissions> and delete that file.
 
+## 2a. Read-only inbox (recommended first; separate from the above)
+
+The read-only inbox reads **Naukri job alerts** (title and company only; links are never opened),
+**application confirmations** and **employer replies**. It has its own token with **only**
+`gmail.readonly`, saved to `PRIVATE_DATA_DIR/google/gmail-readonly-token.json` (600). It cannot
+send: a grant that also contains a compose, send, modify, insert, settings or full-mail scope is
+refused and never saved, and the client only ever issues `GET` requests to the Gmail API.
+
+Connect it with an admin session: `POST /api/v1/gmail/readonly/connect-ticket`, then open the
+returned path in the browser (single-use, two minutes). It uses the same redirect URI as above.
+`POST /api/v1/inbox/sync` (n8n, weekdays 09:00 IST) reads the last 14 days once per message;
+`GET /api/v1/inbox/messages` and `GET /api/v1/inbox/naukri-leads` show the results. Confirmations
+and replies are used by the verifier's duplicate check and the supervisor; nothing is changed in
+your mailbox. To disconnect, revoke the app at <https://myaccount.google.com/permissions> and delete
+that file.
+
 ## 3. Create a draft
 
 Open an outreach packet → read the recipient, message, evidence and attachment → record the local review → **Create Gmail draft (unsent)**. The review is tied to the exact recipient, subject, body and resume bytes. Any change requires another review. The Gmail draft includes the job's **tailored CV PDF** when available (otherwise the original CV). The draft ID is stored on the packet. Creating a draft never sends anything.

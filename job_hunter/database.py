@@ -39,7 +39,7 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 #: The Alembic revision this code needs (tests assert it equals the migrations' head).
-SCHEMA_HEAD = "20261207_07"
+SCHEMA_HEAD = "20261214_08"
 
 
 class SchemaMismatch(RuntimeError):

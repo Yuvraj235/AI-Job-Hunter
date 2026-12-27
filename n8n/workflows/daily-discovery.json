@@ -247,7 +247,8 @@
   "active": true,
   "settings": {
     "executionOrder": "v1",
-    "timezone": "Asia/Kolkata"
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000"
   },
   "versionId": "f79f33ad-1794-4ad1-a4a9-a7e93bda0011",
   "meta": {

@@ -740,3 +740,77 @@ class ApiToken(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_reason: Mapped[str] = mapped_column(String(300), default="")
+
+
+class VerificationRecord(Base):
+    """One independent-verifier verdict for one item, action and exact content hash.
+
+    Append-only (SQLite triggers refuse UPDATE and DELETE): a later hold or reject supersedes an
+    earlier pass. ``mode`` is ``shadow`` (measured, nothing sent) or ``live``; only a live pass
+    by the current verifier version, for the same hash and at most 10 minutes old, satisfies
+    ``job_hunter.verification.require_fresh_verification``.
+    """
+
+    __tablename__ = "verification_records"
+    __table_args__ = (
+        CheckConstraint("verdict IN ('pass', 'hold', 'reject')", name="ck_verification_verdict"),
+        CheckConstraint("mode IN ('shadow', 'live')", name="ck_verification_mode"),
+        Index("ix_verification_lookup", "entity_type", "entity_id", "action", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(40))
+    entity_id: Mapped[str] = mapped_column(String(64))
+    action: Mapped[str] = mapped_column(String(40))
+    mode: Mapped[str] = mapped_column(String(10), default="shadow")
+    content_sha256: Mapped[str] = mapped_column(String(64), default="")
+    verdict: Mapped[str] = mapped_column(String(10))
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    checks: Mapped[dict] = mapped_column(JSON, default=dict)
+    verifier_version: Mapped[str] = mapped_column(String(40))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    actor: Mapped[str] = mapped_column(String(100), default="")
+
+
+VERIFICATION_RECORD_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS verification_records_no_update BEFORE UPDATE ON verification_records "
+    "BEGIN SELECT RAISE(ABORT, 'verification_records is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS verification_records_no_delete BEFORE DELETE ON verification_records "
+    "BEGIN SELECT RAISE(ABORT, 'verification_records is append-only'); END",
+)
+for _statement in VERIFICATION_RECORD_TRIGGERS:
+    event.listen(VerificationRecord.__table__, "after_create", DDL(_statement).execute_if(dialect="sqlite"))
+
+
+class InboxMessage(Base):
+    """A message read from the candidate's Gmail with the read-only scope (never sent or changed).
+
+    ``kind``: ``naukri_alert`` (job leads by title and company only), ``application_confirmation``,
+    ``employer_reply`` or ``other``. Only the fields needed for duplicate prevention and follow-up
+    are kept: sender domain, a bounded subject, the matched company and the parsed leads.
+    """
+
+    __tablename__ = "inbox_messages"
+    __table_args__ = (
+        UniqueConstraint("gmail_message_id", name="uq_inbox_message_gmail_id"),
+        CheckConstraint(
+            "kind IN ('naukri_alert', 'application_confirmation', 'employer_reply', 'other')",
+            name="ck_inbox_message_kind",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    gmail_message_id: Mapped[str] = mapped_column(String(64))
+    thread_id: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(30), index=True)
+    sender_domain: Mapped[str] = mapped_column(String(300), default="")
+    subject: Mapped[str] = mapped_column(String(300), default="")
+    company: Mapped[str] = mapped_column(String(300), default="")
+    company_key: Mapped[str] = mapped_column(String(300), default="", index=True)
+    application_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    parsed: Mapped[dict] = mapped_column(JSON, default=dict)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

@@ -47,9 +47,26 @@ The token never needs the owner-only scopes. The workflow only calls `GET /syste
 HTTP node maps to a non-owner scope in `ROUTE_POLICY`. A token with more scopes than
 `read,pipeline` is not needed: rotate it if you created one.
 
+### Supervisor, inbox and shadow verification, digest, error alerts (2026-12-14)
+
+Four more exports in `n8n/workflows/`, all using the same `Job Hunter API token` credential and
+only service-token routes (tested):
+
+| Workflow | Schedule (IST) | What it does |
+|---|---|---|
+| `shadow-verification.json` | weekdays 09:00 | Preflight (every outbound switch off), read-only inbox sync, verify prepared packets in **shadow mode**, read the exit-criteria report |
+| `supervisor.json` | hourly at :05 | Circuit breakers (may turn the emergency stop **on**, never off), per-agent health |
+| `daily-digest.json` | daily 19:00 | Saves `PRIVATE_DATA_DIR/reports/digest-YYYY-MM-DD.md` (nothing is emailed) |
+| `error-alerts.json` | on any workflow failure | Reports the failed workflow and node to the supervisor |
+
+Every workflow (including `daily-discovery.json`) names `error-alerts.json` as its error workflow.
+Import the error workflow first so its id matches. Importing is a deploy step: back up the
+database first (see DEPLOYMENT.md).
+
 ## Recovery: launchd (optional, recommended)
 
-n8n's cron skips runs missed while the Mac slept. launchd fires a missed calendar job when the Mac wakes. Install once:
+n8n's cron skips runs missed while the Mac slept, and does not make them up. The launchd
+catch-up job does. Install once:
 
 ```bash
 docker compose exec api python -m job_hunter.auth create-token --name launchd-recovery --scopes pipeline
@@ -60,9 +77,35 @@ docker compose exec api python -m job_hunter.auth create-token --name launchd-re
 The token is written as a curl header file (mode 600) to
 `~/Library/Application Support/YuvrajAIJobHunter/scheduler-auth.header`. The plist only names
 that file, so the token is never in the plist or the process list. `uninstall-scheduler` deletes
-the file; revoke the token too.
+the file; revoke the token too. An older deployment whose API has no sign-in yet uses
+`install-scheduler --no-auth` instead, which stores no credential.
 
-It runs `/usr/bin/curl -H @<header file> -X POST http://127.0.0.1:8000/api/v1/scan/scheduled` at 08:30 on weekdays (Mac local time, currently IST). The endpoint skips if a scan completed in the last 6 hours, so it never double-runs with n8n. It does not execute anything inside `~/Documents` (macOS blocks launchd from doing that). Logs: `~/Library/Logs/YuvrajAIJobHunter/discovery*.log`. Remove with `uninstall-scheduler`.
+**What it does.** The installer copies `scripts/launchd/scan-catchup.sh` to
+`~/Library/Application Support/YuvrajAIJobHunter/` (macOS blocks launchd from running files
+inside `~/Documents`). launchd starts it at 08:30 on weekdays (Mac local time, currently IST),
+every 30 minutes, and at login. The script:
+
+* does nothing on weekends, before 08:15 (n8n's 08:00 run goes first), after 23:00, or once
+  today's scan is done or stopped;
+* checks `GET /api/v1/health` with a 10-second limit. If the Mac woke only briefly ("dark wake")
+  or Docker is not running, it simply tries again 30 minutes later instead of hanging;
+* calls `POST /api/v1/scan/scheduled`, asking it to skip when any scan completed since 07:00
+  today, so it never double-runs with n8n.
+
+**Notifications** (macOS, fixed text, each at most once a day):
+
+| When | Notification |
+| --- | --- |
+| It ran a missed scan | "Today's 08:00 job scan had not run (the Mac was probably asleep), so it ran at HH:MM." |
+| The scan failed 3 times | "Today's job scan failed 3 times. Open the dashboard (Agents and Source health tabs)." |
+| The app is still not responding at 12:00 | "Today's job scan has not run: the Job Hunter app is not responding. Open OrbStack (Docker) and check it." |
+| The API refused the token (401/403) | "No job scan today: the scheduler's API token was refused…" — create a new token and reinstall |
+| The header file is missing | "No job scan today: the scheduler's API credential file is missing…" — reinstall |
+| The emergency stop is on (423) | "No job scan today: the emergency stop is on." |
+
+Nothing is shown when n8n's run already happened. Today's progress is in
+`~/Library/Application Support/YuvrajAIJobHunter/catchup.state`; logs are in
+`~/Library/Logs/YuvrajAIJobHunter/catchup*.log`. Remove everything with `uninstall-scheduler`.
 
 Optional wake for the run (needs your admin password): `sudo pmset repeat wakeorpoweron MTWRF 07:55:00`.
 

@@ -335,7 +335,27 @@ def verify_tailored_cv(cv: TailoredCV, profile: dict[str, Any]) -> dict[str, Any
     }
 
 
+#: A non-ASCII dash joined to a year ("2023 – 2025", "Mar 2023 – Present"): some ATS imports
+#: split date ranges only on "-" and drop the date.
+_YEAR = r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+_DATE_RANGE_DASH = re.compile(
+    r"(?<=(?<!\d)(?:19|20)\d\d)[^\S\n]*[\u2010-\u2015\u2212][^\S\n]*(?=[A-Za-z\d])"
+    rf"|[^\S\n]*[\u2010-\u2015\u2212][^\S\n]*(?=(?:[A-Za-z]{{3,9}}\.?\s+)?{_YEAR}|present\b|current\b|now\b)",
+    re.I,
+)
+
+
+def ats_dates(value: str) -> str:
+    """Display form for DOCX/PDF: a dash joined to a year becomes " - " ("2025 – Present").
+
+    Formatting only: the CV's stored text (compared by the truth check) is never changed, and
+    dashes elsewhere ("35–40%", "AI – NLP") are left alone.
+    """
+    return _DATE_RANGE_DASH.sub(" - ", str(value or ""))
+
+
 def _pdf_text(value: str, unicode_font: bool) -> str:
+    value = ats_dates(value)
     if unicode_font:
         return value
     for old, new in PDF_REPLACEMENTS.items():
@@ -404,6 +424,9 @@ def render_docx(cv: TailoredCV, path: Path) -> Path:
             for item in items:
                 document.add_paragraph(item, style="List Bullet")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for paragraph in document.paragraphs:
+        for run in paragraph.runs:
+            run.text = ats_dates(run.text)
     document.save(str(path))
     os.chmod(path, 0o600)
     return path

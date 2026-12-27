@@ -1,0 +1,92 @@
+{
+  "name": "YUVRAJ AI JOB HUNTER — Error alerts",
+  "id": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770401",
+      "name": "When a workflow fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const failure = $input.first().json;\nconst clip = (value) => String(value ?? \"\").slice(0, 300);\nreturn [{ json: { report: {\n  workflow: clip(failure.workflow?.name),\n  node: clip(failure.execution?.lastNodeExecuted),\n  message: clip(failure.execution?.error?.message),\n  execution_id: clip(failure.execution?.id),\n} } }];"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770402",
+      "name": "Build error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/supervisor/workflow-error",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.report) }}"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770403",
+      "name": "Report to supervisor",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "When a workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Build error report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build error report": {
+      "main": [
+        [
+          {
+            "node": "Report to supervisor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata"
+  },
+  "versionId": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000011",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

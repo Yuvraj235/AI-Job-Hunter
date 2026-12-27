@@ -33,6 +33,13 @@ class QualityAssuranceAgent(AgentService):
         )
         if english_only and required_language:
             errors.append(f"The posting requires {required_language}; ENGLISH_ONLY is on.")
+        integrity = dict((job.get("metadata") or {}).get("posting_integrity") or {})
+        if integrity.get("alarm"):
+            signals = "; ".join(str(item) for item in integrity.get("signals") or []) or "suspicious content"
+            errors.append(
+                f"The posting contains hidden or instruction-shaped text ({signals}); "
+                "the owner must review it before it is used."
+            )
         result_status = (
             "pass"
             if not errors

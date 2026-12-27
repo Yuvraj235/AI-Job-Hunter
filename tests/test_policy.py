@@ -1,3 +1,5 @@
+import pytest
+
 from job_hunter.policy import (
     classify_india_eligibility,
     evaluate_application_gates,
@@ -153,8 +155,9 @@ def test_structured_location_restrictions():
 
 
 def test_india_onsite_role_is_not_auto_eligible():
+    # The owner's rule: roles in India are taken only when fully remote (no longer a review item).
     result = classify_india_eligibility(_job(location="Bengaluru, India", remote_type="onsite"))
-    assert result["status"] == E.UNKNOWN_REQUIRES_REVIEW.value
+    assert result["status"] == E.INELIGIBLE.value
 
 
 def test_company_research_requires_job_eligibility_evidence_tag():
@@ -274,3 +277,38 @@ def test_india_state_restriction_excluding_candidate_drops_below_threshold():
         candidate_location="Noida, India",
     )
     assert anywhere["confidence"] >= 0.9
+
+
+@pytest.mark.parametrize(
+    ("job", "expected", "arrangement"),
+    [
+        ({"location": "Bengaluru, India", "remote_type": "onsite", "description": "Build models."},
+         "INELIGIBLE", "onsite"),
+        ({"location": "Pune, India", "remote_type": "hybrid", "description": "Remote Fridays."}, "INELIGIBLE", "hybrid"),
+        ({"location": "Pune, India", "description": "Hybrid, 3 days a week in our office."}, "INELIGIBLE", "hybrid"),
+        ({"location": "Noida, India", "description": "Work from office in Noida."}, "INELIGIBLE", "onsite"),
+        # Remote wording, or no wording either way, is left to the normal rules.
+        ({"location": "India", "remote_type": "remote", "description": "Remote role open to candidates in India."},
+         "ELIGIBLE_CONFIRMED", None),
+        ({"location": "Hyderabad, India", "description": "Great team."}, "UNKNOWN_REQUIRES_REVIEW", None),
+        ({"location": "Bengaluru, India", "description": "Remote-first team with an occasional on-site offsite."},
+         "ELIGIBLE_CONFIRMED", None),
+        # Live false positives: a source labelled these "hybrid" for "hybrid search" / "a hybrid chatbot",
+        # but the location says remote. The remote-only rule must not drop them; the conflicting
+        # label keeps them for review (never auto-confirmed).
+        ({"location": "REMOTE (India)", "remote_type": "hybrid",
+          "description": "Grow our knowledge base: embeddings, hybrid search, PostgreSQL + pgvector."},
+         "UNKNOWN_REQUIRES_REVIEW", None),
+        ({"location": "Remote - India", "remote_type": "hybrid",
+          "description": "Build a seamless hybrid vendor-internal chatbot experience."},
+         "UNKNOWN_REQUIRES_REVIEW", None),
+        ({"location": "Chennai, India", "description": "Improve hybrid search for our retrieval stack."},
+         "UNKNOWN_REQUIRES_REVIEW", None),
+    ],
+)
+def test_roles_in_india_are_taken_only_when_fully_remote(job, expected, arrangement):
+    result = classify_india_eligibility({"title": "Machine Learning Engineer", **job})
+    assert result["status"] == expected, result["reason"]
+    if arrangement:
+        assert result["details"]["india_remote_only_rule"] is True
+        assert result["details"]["work_arrangement"] == arrangement

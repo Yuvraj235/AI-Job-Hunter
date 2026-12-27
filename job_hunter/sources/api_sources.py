@@ -23,6 +23,8 @@ import httpx
 from bs4 import BeautifulSoup
 
 from job_hunter.config import get_settings
+from job_hunter.posting_integrity import remove_hidden_elements
+from job_hunter.posting_integrity import visible_text as visible_page_text
 from job_hunter.schemas import JobInput
 from job_hunter.sources.base import SourceFetchResult, strip_html
 
@@ -180,7 +182,7 @@ def _startupjobs_location(raw_description: str) -> tuple[str, str, str]:
     """
     text = raw_description or ""
     if "<" in text and ">" in text:
-        text = BeautifulSoup(text, "html.parser").get_text("\n")
+        text = visible_page_text(text, "\n")[0]
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "", "", ""
@@ -256,6 +258,7 @@ def _hn_fields(header: str) -> tuple[str, str, str, bool] | None:
 def _explicit_employer_hiring_link(raw_comment: str, company: str) -> tuple[str, str]:
     """Keep direct hiring links only when their public host matches the employer name."""
     soup = BeautifulSoup(raw_comment, "html.parser")
+    remove_hidden_elements(soup)  # a hidden link is never treated as the employer's
     visible_text = soup.get_text(" ", strip=True)
     company_tokens = _company_tokens(company)
     candidates: list[tuple[str, str]] = []

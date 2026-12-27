@@ -115,3 +115,63 @@ def test_daily_discovery_workflow_only_calls_routes_a_service_token_may_use():
     code = summary["parameters"]["jsCode"]
     assert "funnel.counts" in code and "funnel.decisions" in code
     assert "assisted_submit_enabled" in code
+
+
+WORKFLOWS = Path(__file__).parents[1] / "n8n" / "workflows"
+ERROR_WORKFLOW_ID = "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000"
+
+
+def _load(name: str) -> dict:
+    return json.loads((WORKFLOWS / name).read_text())
+
+
+def test_every_workflow_uses_the_service_credential_and_only_service_routes():
+    from urllib.parse import urlsplit
+
+    from job_hunter.auth import OWNER_ONLY_SCOPES, ROUTE_POLICY
+
+    for path in sorted(WORKFLOWS.glob("*.json")):
+        raw = path.read_text()
+        for marker in ("jht_", "jhs_", "Bearer ", "Authorization"):
+            assert marker not in raw, (path.name, marker)
+        for node in json.loads(raw)["nodes"]:
+            if node["type"] != "n8n-nodes-base.httpRequest":
+                continue
+            parameters = node["parameters"]
+            assert parameters["authentication"] == "genericCredentialType", (path.name, node["name"])
+            assert node["credentials"] == {"httpHeaderAuth": {"id": "jobHunterApiToken", "name": "Job Hunter API token"}}
+            assert parameters["url"].startswith("http://api:8000/api/v1/")
+            scope = ROUTE_POLICY[(parameters["method"], urlsplit(parameters["url"]).path)]
+            assert scope not in OWNER_ONLY_SCOPES, (path.name, node["name"], scope)
+
+
+def test_every_workflow_reports_failures_to_the_error_workflow():
+    errors = _load("error-alerts.json")
+    assert errors["id"] == ERROR_WORKFLOW_ID
+    assert errors["nodes"][0]["type"] == "n8n-nodes-base.errorTrigger"
+    assert errors["connections"]["Build error report"]["main"][0][0]["node"] == "Report to supervisor"
+    for path in WORKFLOWS.glob("*.json"):
+        if path.name != "error-alerts.json":
+            assert json.loads(path.read_text())["settings"]["errorWorkflow"] == ERROR_WORKFLOW_ID, path.name
+
+
+def test_shadow_verification_runs_only_while_every_outbound_switch_is_off():
+    shadow = _load("shadow-verification.json")
+    nodes = {node["name"]: node for node in shadow["nodes"]}
+    gate = nodes["Shadow-mode preflight"]["parameters"]["jsCode"]
+    for check in ("dryRunEnabled", "applicationSubmissionOff", "assistedSubmissionOff", "emailSendingOff",
+                  "contactFormSubmissionOff", "followUpSendingOff"):
+        assert check in gate
+    order = ["Read safety switches", "Shadow-mode preflight", "Sync read-only inbox",
+             "Verify packets in shadow mode", "Read shadow report", "Build shadow summary"]
+    for left, right in zip(order, order[1:], strict=False):
+        assert shadow["connections"][left]["main"][0][0]["node"] == right
+    assert nodes["Weekday at 9 AM IST"]["parameters"]["rule"]["interval"][0]["expression"] == "0 9 * * 1-5"
+
+
+def test_supervisor_and_digest_schedules():
+    supervisor = {node["name"]: node for node in _load("supervisor.json")["nodes"]}
+    assert supervisor["Every hour"]["parameters"]["rule"]["interval"][0]["expression"] == "5 * * * *"
+    assert supervisor["Run circuit breakers"]["parameters"]["url"].endswith("/api/v1/supervisor/run")
+    digest = {node["name"]: node for node in _load("daily-digest.json")["nodes"]}
+    assert digest["Every day at 7 PM IST"]["parameters"]["rule"]["interval"][0]["expression"] == "0 19 * * *"

@@ -192,6 +192,8 @@ class ApplicationAgent(AgentService):
                 **gate_data,
                 "tailored_cv": tailoring.get("files") or {},
                 "tailored_cv_sha256": tailoring.get("content_sha256", ""),
+                # Whether an applicant-tracking system can read the CV PDF; shown with the packet.
+                "ats_readability": tailoring.get("ats_readability") or {},
             },
             reason="Prepared an application packet for human review; this agent never submits.",
         )

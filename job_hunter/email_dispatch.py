@@ -574,6 +574,14 @@ def _authorization_reasons(
         OutboundAction.EMAIL_SEND, "application", str(application.id), dispatch.content_sha256
     ):
         reasons.append("No current human approval for this exact email (revoked, changed or expired).")
+    # The independent verification is re-checked here too, immediately before the hand-off to
+    # Gmail (Codex P0-1: the final step re-checks every gate), for exactly the reserved content.
+    from job_hunter.verification import require_fresh_verification
+
+    reasons.extend(require_fresh_verification(
+        session, action=OutboundAction.EMAIL_SEND.value, entity_type="application", entity_id=application.id,
+        content_sha256=dispatch.content_sha256,
+    ))
     job = application.job
     if job is not None and ((job.metadata_json or {}).get("application_gates") or {}).get("decision") == "reject":
         reasons.append("The job now fails a hard application gate.")

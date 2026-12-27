@@ -1,4 +1,5 @@
 from job_hunter.agents.application import ApplicationAgent
+from job_hunter.agents.application_review import ApplicationReviewAgent
 from job_hunter.agents.company_research import CompanyWebsiteIntelligenceAgent
 from job_hunter.agents.cv_matching import CVMatchingAgent
 from job_hunter.agents.eligibility import IndiaEligibilityAgent
@@ -21,6 +22,7 @@ AGENT_SERVICES = {
         QualityAssuranceAgent(),
         ResumeTailoringAgent(),
         ApplicationAgent(),
+        ApplicationReviewAgent(),
         RecruiterOutreachAgent(),
         FollowUpAgent(),
         ReportingAgent(),

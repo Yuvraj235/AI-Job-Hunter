@@ -1,0 +1,157 @@
+{
+  "name": "YUVRAJ AI JOB HUNTER — Supervisor",
+  "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770001",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770101",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770102",
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/supervisor/run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770103",
+      "name": "Run circuit breakers",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://api:8000/api/v1/health/agents",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770104",
+      "name": "Read agent health",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const breakers = $('Run circuit breakers').first().json;\nconst health = $input.first().json;\nconst failing = Object.entries(health.agents || {})\n  .filter(([, entry]) => [\"failing\", \"degraded\"].includes(entry.status))\n  .map(([name]) => name);\nreturn [{ json: {\n  tripped: breakers.tripped,\n  emergencyStopTurnedOn: breakers.emergency_stop_turned_on,\n  emergencyStopActive: breakers.emergency_stop_active,\n  failingAgents: failing,\n  uncertainAttempts: health.outbound.uncertain_attempts,\n  workflowErrors24h: health.workflow_errors_24h,\n} }];"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770105",
+      "name": "Build supervisor summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1020,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Run circuit breakers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every hour": {
+      "main": [
+        [
+          {
+            "node": "Run circuit breakers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run circuit breakers": {
+      "main": [
+        [
+          {
+            "node": "Read agent health",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read agent health": {
+      "main": [
+        [
+          {
+            "node": "Build supervisor summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000"
+  },
+  "versionId": "5b0e9a52-7c1d-4e8a-9f3a-0e770011",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

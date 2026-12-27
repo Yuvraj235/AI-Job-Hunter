@@ -38,6 +38,7 @@ from job_hunter.agents import AGENT_SERVICES
 from job_hunter.agents.company_research import COMPANY_RESEARCH_VERSION
 from job_hunter.agents.contracts import CONTRACTS
 from job_hunter.application_attempts import active_claim, ensure_posting_claim
+from job_hunter.application_review import reviewed_content_sha256
 from job_hunter.ats_adapters import (
     adapter_for,
     build_ats_form,
@@ -46,7 +47,6 @@ from job_hunter.ats_adapters import (
 )
 from job_hunter.candidate_facts import verified_candidate_snapshot
 from job_hunter.config import get_settings
-from job_hunter.cv_tailor import tailored_content_sha256
 from job_hunter.domains import employer_key
 from job_hunter.email_dispatch import withdraw_application
 from job_hunter.employer_identity import (
@@ -74,6 +74,7 @@ from job_hunter.models import (
 from job_hunter.outreach_policy import outreach_block_reasons
 from job_hunter.permissions import PermissionGuard, active_approval_count
 from job_hunter.policy import is_confirmed_eligible
+from job_hunter.posting_integrity import scan_text
 from job_hunter.postings import canonical_posting_key
 from job_hunter.schemas import (
     AgentOutcome,
@@ -197,7 +198,7 @@ PROTECTED_METADATA_KEYS = frozenset({
     "employer_identity", "verified_ats_boards", "user_confirmed_employer_pages", "company_research",
     "company_domain", "official_posting_lookup", "official_posting_lookup_meta", "official_posting_match",
     "official_vacancy_check", "official_vacancy_last_inconclusive", "official_url_source", "application_gates",
-    "aggregator_listing", "startup_evidence", "sources_seen", "company_url_evidence", "ignored_source_metadata_keys",
+    "aggregator_listing", "startup_evidence", "sources_seen", "posting_integrity", "company_url_evidence", "ignored_source_metadata_keys",
 })
 
 
@@ -1042,7 +1043,7 @@ class PersistentOrchestrator:
             payload = _job_payload(job)
             if strong_match_skip_reason(payload, self.settings.min_application_score):
                 return "skipped"
-            content_sha256 = tailored_content_sha256(profile, payload)
+            content_sha256 = reviewed_content_sha256(profile, payload)
             already = self.session.scalar(
                 select(TailoredCV.id).where(
                     TailoredCV.job_id == job.id, TailoredCV.content_sha256 == content_sha256
@@ -1128,6 +1129,16 @@ class PersistentOrchestrator:
         )
         if not packet.data.get("ready"):
             return dict(packet.data)
+        # Second reviewer: the CV and letter as a hiring manager reads them. Recorded with the
+        # packet; a "hold" verdict keeps the packet from any automatic step (none is enabled).
+        review = await self.run_agent(
+            "ApplicationReviewAgent",
+            {"job": _job_payload(job), "profile": profile, "tailoring": tailor.data,
+             "packet": packet.data, "company_research": research},
+            job_id=job.id,
+            correlation_id=correlation_id,
+            task_type="review_application_packet",
+        )
         if existing is None:
             existing = Application(job_id=job.id, channel="official_application_url", status="DRAFT_READY")
             self.session.add(existing)
@@ -1158,7 +1169,10 @@ class PersistentOrchestrator:
             # Facts the form assistant may type: read from the CV or confirmed by the
             # candidate, each with its provenance. Configured fallbacks are never included.
             "candidate_snapshot": verified_candidate_snapshot(profile),
-            "tailoring": {k: tailor.data.get(k) for k in ("key_skills", "changes", "truth_check", "material_change")},
+            "tailoring": {k: tailor.data.get(k) for k in (
+                "key_skills", "changes", "truth_check", "material_change", "ats_readability", "review_revisions"
+            )},
+            "review": dict(review.data),
             "packet": {k: packet.data.get(k) for k in (
                 "application_method", "ats", "unresolved_questions", "claim_violations", "cover_letter_hook", "highlights"
             )},
@@ -1394,6 +1408,9 @@ class PersistentOrchestrator:
         fingerprint = fingerprint_job(data)
         row = self.session.scalar(select(Job).where(Job.fingerprint == fingerprint))
         is_new = row is None
+        # Third-party text: invisible characters are removed, and hidden or instruction-shaped
+        # content is recorded; QualityAssuranceAgent holds a posting whose scan raises an alarm.
+        integrity = scan_text(data.description or "")
         if row is None:
             previous = ("new", "", 0)
             row = Job(
@@ -1422,7 +1439,8 @@ class PersistentOrchestrator:
                     "location": data.location,
                     "country": data.country,
                     "remote_type": data.remote_type,
-                    "description": (data.description or "")[:4000],
+                    "description": integrity.text[:4000],
+                    "posting_integrity": integrity.summary(),
                     "source_url": str(data.source_url),
                 },
             }
@@ -1430,7 +1448,7 @@ class PersistentOrchestrator:
             row.location = data.location
             row.country = data.country
             row.remote_type = data.remote_type
-            row.description = data.description
+            row.description = integrity.text
         row.job_type = data.job_type
         row.language = data.language
         row.source_url = str(data.source_url)
@@ -1452,6 +1470,8 @@ class PersistentOrchestrator:
             for key in ("location_restrictions", "eligibility_hint", "timezone_restrictions"):
                 incoming_metadata.pop(key, None)
         row.metadata_json = {**(row.metadata_json or {}), **incoming_metadata, "sources_seen": previous_sources}
+        if not official_in_place:
+            row.metadata_json = {**row.metadata_json, "posting_integrity": integrity.summary()}
         posting_email = str(data.metadata.get("recruiting_email") or "").casefold().strip()
         if "@" in posting_email and data.metadata.get("recruiting_email_evidence_url"):
             key = company_key(data.company)

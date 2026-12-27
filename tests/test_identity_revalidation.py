@@ -28,6 +28,9 @@ from job_hunter.schemas import ApprovalRequest, ScanRequest
 from tests.test_application_attempts import _approved, _handoff, _reserve
 from tests.test_orchestrator_pipeline import env  # noqa: F401 - pytest fixture
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 COMPANY = "Example AI"
 
 

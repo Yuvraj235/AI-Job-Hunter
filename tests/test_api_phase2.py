@@ -24,6 +24,9 @@ from job_hunter.gmail import (
 from job_hunter.models import Application, Approval, Job, SourceRun, TailoredCV
 from job_hunter.schemas import ApprovalRequest, PipelineStatusUpdate
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 
 @pytest.fixture()
 def db(tmp_path: Path, monkeypatch):

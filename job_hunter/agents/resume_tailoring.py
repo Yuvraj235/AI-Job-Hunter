@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from job_hunter.agents.base import AgentService
+from job_hunter.application_review import build_tailored_cv
 from job_hunter.config import get_settings
 from job_hunter.cv_export import export_for_owner, write_private_manifest
+from job_hunter.cv_readability import check_cv_pdf
 from job_hunter.cv_tailor import (
     merge_wrapped_lines,
-    tailor_cv,
     verify_tailored_cv,
     write_tailored_cv,
 )
@@ -28,7 +29,8 @@ class ResumeTailoringAgent(AgentService):
         match = dict(job.get("match_details") or {})
         matched = [str(item) for item in match.get("matched_skills", [])]
         write_files = bool(message.payload.get("write_files", False))
-        cv = tailor_cv(profile, job, match)
+        # The tailor's ranking, then the second reviewer's revision (still reorder/select only).
+        cv, review_revisions = build_tailored_cv(profile, job, match)
         truth = verify_tailored_cv(cv, profile)
         selected = [
             bullet for role in cv.experience for bullet in role["bullets"][:2]
@@ -48,6 +50,7 @@ class ResumeTailoringAgent(AgentService):
             "variant_created": False,
             "files": {},
             "content_sha256": truth["rendered_sha256"],
+            "review_revisions": review_revisions,
         }
         if not truth["passed"]:
             return AgentOutcome(
@@ -75,6 +78,9 @@ class ResumeTailoringAgent(AgentService):
             })
             data["files"] = files
             data["variant_created"] = True
+            # What an applicant-tracking system can read from the PDF (recorded, never edited).
+            data["ats_readability"] = check_cv_pdf(files.get("pdf_path"), cv)
+            data["truth_check"] = {**truth, "ats_readability": data["ats_readability"]}
             if message.payload.get("export_visible"):
                 # A local copy for the owner (never a transmission); failures leave the private
                 # copy and the outcome unchanged.
@@ -88,6 +94,15 @@ class ResumeTailoringAgent(AgentService):
                     job_id=job.get("id"),
                     timezone=settings.timezone,
                 ).as_dict()
+        readability = data.get("ats_readability") or {}
+        if readability.get("status") == "fail":
+            # The CV is truthful but an ATS would not read it fully: keep it, hold it for the owner.
+            return AgentOutcome(
+                status=TaskStatus.NEEDS_RESEARCH,
+                data=data,
+                reason="Tailored CV written, but its PDF failed the ATS readability check: "
+                + "; ".join(readability.get("problems") or []),
+            )
         return AgentOutcome(
             status=TaskStatus.COMPLETED,
             data=data,

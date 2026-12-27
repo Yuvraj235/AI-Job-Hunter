@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 import httpx
 import pandas as pd
@@ -312,11 +313,11 @@ for start in range(0, len(metric_rows), 8):
         column.metric(label, value)
 
 tabs = st.tabs(
-    ["Decision queue", "Funnel", "Jobs", "Applications & outreach", "Company research", "Contacts & forms",
-     "Source health", "Agents", "Follow-ups"]
+    ["Decision queue", "Packet view", "Funnel", "Jobs", "Applications & outreach", "Company research",
+     "Contacts & forms", "Source health", "Agent health", "Follow-ups"]
 )
-(tab_decisions, tab_funnel, tab_jobs, tab_applications, tab_companies, tab_contacts, tab_sources, tab_agents,
- tab_followups) = tabs
+(tab_decisions, tab_packet_view, tab_funnel, tab_jobs, tab_applications, tab_companies, tab_contacts, tab_sources,
+ tab_agents, tab_followups) = tabs
 
 
 def act(label: str, key: str, path: str, body: dict | None = None, *, success: str = "",
@@ -534,6 +535,237 @@ def render_attempt(item: dict) -> None:
                 success="Recorded as not submitted; approve again before another attempt.")
 
 
+# ------------------------------------------------------------------ packet view and agent health
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+\-.!|<>~$])")
+STATE_ICON = {"done": "✅", "blocked": "⛔", "waiting": "⚪"}
+CHECK_ICON = {"established": "✅", "contradicted": "⛔", "not_established": "⚪"}
+CHECK_LABELS = {
+    "official_vacancy": "Official vacancy", "india_eligibility": "India eligibility", "vacancy_status": "Still open",
+    "destination": "Employer's own ATS", "duplicates": "No duplicate", "gmail_history": "Gmail history",
+    "candidate_facts": "Your facts",
+}
+CRITERIA_LABELS = {
+    "evaluated_at_least_50": "At least 50 opportunities evaluated",
+    "zero_india_false_positives": "No wrong India-eligibility decisions",
+    "zero_unsupported_claims": "No unsupported claims",
+    "zero_duplicate_attempts": "No duplicate attempts",
+    "every_proposal_reviewed": "Every proposal reviewed by you",
+    "drills_passed": "Crash-recovery and emergency-stop drills passed",
+}
+BREAKER_LABELS = {
+    "failed_attempts_in_a_row": "Two failed submissions in a row",
+    "confirmation_mismatch": "A confirmation email matches no application",
+    "verifier_hold_spike": "The verifier holds most live checks",
+    "no_jobs_found": "Two scans in a row found no jobs",
+}
+AGENT_ICON = {"ok": "🟢", "degraded": "🟡", "failing": "🔴", "idle": "⚪"}
+
+
+def plain(text: object) -> str:
+    """Untrusted text (postings, company sites, emails) shown literally in Streamlit markdown:
+    no links, images, HTML or formulas can come from it."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", str(text or ""))
+
+
+def plain_paragraphs(text: str) -> None:
+    for paragraph in re.split(r"\n\s*\n", text or ""):
+        if paragraph.strip():
+            st.markdown(plain(paragraph.strip()).replace("\n", "  \n"))
+
+
+def initials(company: str) -> str:
+    words = re.findall(r"[A-Za-z0-9]+", company or "")
+    return ("".join(word[0] for word in words[:2]) or "?").upper()
+
+
+def owner_action(label: str, key: str, path: str, body: dict | None = None, *, success: str,
+                 timeout: float = TIMEOUT) -> None:
+    """A button in the packet view: POST once on click, then show the outcome at the top of the tab."""
+    if not st.button(label, key=key, use_container_width=True):
+        return
+    try:
+        post(path, body, timeout=timeout)
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        st.error(error_detail(exc))
+        return
+    st.session_state["packet_flash"] = success
+    st.rerun()
+
+
+def render_outcome_bars(numbers: dict) -> None:
+    rows = [("Tailored applications", numbers.get("cvs_tailored", 0)),
+            ("Submitted or sent", numbers.get("applications_submitted", 0) + numbers.get("emails_sent", 0)),
+            ("Interviews", numbers.get("interviews", 0)), ("Offers", numbers.get("offers", 0))]
+    top = max([value for _label, value in rows] + [1])
+    with st.container(border=True):
+        st.caption("job-search / results")
+        for label, value in rows:
+            st.progress(min(value / top, 1.0), text=f"**{value}** {label}")
+
+
+def render_packet_cards(packets: list[dict]) -> None:
+    ranked = sorted(packets, key=lambda row: (-(row.get("score") or 0), -row["id"]))[:12]
+    if st.session_state.get("view_packet") not in {row["id"] for row in packets} and ranked:
+        st.session_state["view_packet"] = ranked[0]["id"]
+    for start in range(0, len(ranked), 3):
+        for column, row in zip(st.columns(3), ranked[start:start + 3], strict=False):
+            with column, st.container(border=True):
+                chosen = st.session_state.get("view_packet") == row["id"]
+                st.markdown(f"**{initials(row['company'])}** · {plain(row['title'])}")
+                st.caption(f"{plain(row['company'])} · {row.get('score') or 0}/100 · {plain(row['status'])}")
+                if st.button("Showing" if chosen else "Open", key=f"view_open_{row['id']}", disabled=chosen,
+                             use_container_width=True):
+                    st.session_state["view_packet"] = row["id"]
+                    st.rerun()
+    if len(packets) > len(ranked):
+        st.caption(f"Showing the {len(ranked)} highest-scoring of {len(packets)} packets.")
+
+
+def render_steps(view: dict) -> None:
+    steps = view["steps"]
+    st.progress(view["steps_done"] / len(steps), text=f"Step {view['steps_done']} of {len(steps)} done")
+    for column, step in zip(st.columns(len(steps)), steps, strict=True):
+        column.markdown(f"{STATE_ICON.get(step['state'], '⚪')} **{step['label']}**")
+        if step.get("detail"):
+            column.caption(plain(step["detail"]))
+
+
+def render_documents(view: dict) -> None:
+    cv, letter = view["documents"]["cv"], view["documents"]["letter"]
+    left, right = st.columns(2)
+    with left:
+        version = f" v{cv['version']}" if cv.get("version") else ""
+        st.markdown(f"📄 **CV{version}** · truth check: {'passed' if cv.get('truth_check_passed') else 'not passed'}")
+        with st.container(border=True, height=520):
+            if cv.get("markdown"):
+                st.markdown(cv["markdown"])  # built only from your own CV (reordered and selected)
+            else:
+                st.caption("No tailored CV for this packet yet.")
+        if cv.get("pdf_available"):
+            offer_download("Download this CV (PDF)", f"/api/v1/applications/{view['application_id']}/cv",
+                           f"tailored_cv_{view['application_id']}.pdf", f"view_cv_{view['application_id']}",
+                           {"format": "pdf"})
+    with right:
+        st.markdown("✉️ **Email**" if letter["kind"] == "email" else "✉️ **Cover letter**")
+        with st.container(border=True, height=520):
+            if letter["kind"] == "email":
+                st.caption(f"To: {plain(letter.get('recipient'))} · Subject: {plain(letter.get('subject'))}")
+            if letter.get("text"):
+                plain_paragraphs(letter["text"])
+            else:
+                st.caption("No letter for this packet yet.")
+
+
+def render_review(review: dict) -> None:
+    st.markdown("🧐 **Second reviewer**")
+    verdict = review.get("verdict")
+    if verdict == "pass":
+        st.success("Pass")
+    elif verdict == "pass_with_notes":
+        st.info("Pass, with notes")
+    elif verdict == "hold":
+        st.error("Hold: fix the issues below first")
+    else:
+        st.caption("Not reviewed yet.")
+    for issue in review.get("issues", []):
+        st.markdown(f"⛔ {plain(issue)}")
+    for note in review.get("notes", []):
+        st.markdown(f"💬 {plain(note)}")
+    for revision in review.get("revisions", []):
+        st.markdown(f"✏️ Changed: {plain(revision)}")
+
+
+def render_ats(view: dict) -> None:
+    ats, experience = view["ats"], view["experience"]
+    st.markdown("🤖 **ATS check**")
+    status = ats.get("status")
+    if view["channel"] in {"local_email_draft", "speculative_email"}:
+        st.caption("Not needed for an email.")
+    elif status == "pass":
+        st.success(f"ATS readable · {ats.get('pages')} page(s) · {ats.get('characters')} characters")
+    elif status == "fail":
+        st.error("Not ATS readable")
+    else:
+        st.warning("Not checked (no PDF)")
+    for problem in ats.get("problems") or []:
+        st.markdown(f"⛔ {plain(problem)}")
+    for warning in ats.get("warnings") or []:
+        st.markdown(f"⚠️ {plain(warning)}")
+    st.caption("Experience the posting asks for")
+    for term in experience.get("prominent", []):
+        st.markdown(f"✅ {plain(term)}")
+    for term in experience.get("lower_down", []):
+        st.markdown(f"☑️ {plain(term)} · lower down in the CV")
+    for term in experience.get("left_out", []):
+        st.markdown(f"❌ ~~{plain(term)}~~ · not in your history: left out")
+    if not any(experience.get(key) for key in ("prominent", "lower_down", "left_out")):
+        st.caption("The posting names no technologies to check.")
+
+
+def render_verifier(view: dict) -> None:
+    record = view.get("verification")
+    st.markdown("🔎 **Verifier**")
+    if not record:
+        st.caption("Not run yet for this packet.")
+    else:
+        text = f"{record['verdict'].upper()} · {record['mode']} mode · {plain(record['completed_at'])[:19]}"
+        {"pass": st.success, "hold": st.warning, "reject": st.error}.get(record["verdict"], st.info)(text)
+        for name, check in record.get("checks", {}).items():
+            st.markdown(f"{CHECK_ICON.get(check.get('status'), '⚪')} **{CHECK_LABELS.get(name, name)}** · "
+                        f"{plain(check.get('reason'))}")
+    owner_action("Run the verifier now (shadow mode: sends nothing)", f"view_verify_{view['application_id']}",
+                 f"/api/v1/applications/{view['application_id']}/verify", {"mode": "shadow"},
+                 success="Verifier run recorded (shadow mode; nothing was sent).", timeout=SCAN_TIMEOUT)
+
+
+def render_interview_prep(view: dict) -> None:
+    prep = view.get("interview_prep")
+    with st.expander("🎤 Interview prep", expanded=bool(prep)):
+        if prep:
+            st.caption(f"{plain(prep.get('stage'))} pack · {prep.get('questions')} practice questions · "
+                       f"written {plain(prep.get('created_at'))}")
+            if prep.get("gaps"):
+                st.markdown("Prepare an honest answer for: " + ", ".join(plain(gap) for gap in prep["gaps"]))
+            for question in prep.get("questions_to_ask", []):
+                st.markdown(f"❓ {plain(question)}")
+            if prep.get("markdown"):
+                st.code(prep["markdown"], language="markdown")
+        else:
+            st.caption("No interview pack yet. It is written automatically when the job reaches an interview.")
+        owner_action("Prepare the interview pack now", f"view_prep_{view['application_id']}",
+                     f"/api/v1/jobs/{view['job']['id']}/interview-prep",
+                     success="Interview pack written to your private folder.")
+
+
+def render_packet_view(view: dict) -> None:
+    job = view["job"]
+    head = st.columns([4, 1, 2])
+    with head[0]:
+        st.subheader(f"{initials(job['company'])} · {plain(job['title'])}")
+        st.caption(f"{plain(job['company'])} · {plain(job['location'])} · packet #{view['application_id']} · "
+                   f"{plain(view['status'])}")
+    head[1].metric("Fit", f"{job['score']}/100", help=plain(job.get("explanation")) or None)
+    with head[2]:
+        st.markdown(f"**{plain(job['eligibility_status'])}** ({job.get('eligibility_confidence') or 0:.2f})")
+        if job.get("eligibility_quote"):
+            st.caption(f"“{plain(job['eligibility_quote'])}”")
+        if job.get("application_url"):
+            st.link_button("Open the employer's page", job["application_url"])
+    render_steps(view)
+    render_documents(view)
+    columns = st.columns(3)
+    with columns[0], st.container(border=True):
+        render_review(view["review"])
+    with columns[1], st.container(border=True):
+        render_ats(view)
+    with columns[2], st.container(border=True):
+        render_verifier(view)
+    render_interview_prep(view)
+    st.caption("Approve, revoke or dismiss this packet in the Decision queue. Nothing here sends or submits anything.")
+
+
 with tab_decisions:
     if st.session_state.get("decision_flash"):
         st.success(st.session_state.pop("decision_flash"))
@@ -597,6 +829,32 @@ with tab_decisions:
                            "send anything). You submit in your own browser at the official URL, then record it here.")
         if not sections.get("awaiting_submission"):
             st.caption("No approved packet is waiting for submission.")
+
+with tab_packet_view:
+    if st.session_state.get("packet_flash"):
+        st.success(st.session_state.pop("packet_flash"))
+    render_outcome_bars(stats)
+    try:
+        packet_rows = get("/api/v1/applications", {"limit": 500})
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        packet_rows = []
+        st.warning(f"Packets unavailable: {error_detail(exc)}")
+    if not packet_rows:
+        st.info("No packet has been prepared yet. Strong, India-eligible matches get one automatically.")
+    else:
+        st.markdown("**Pick one**")
+        render_packet_cards(packet_rows)
+        try:
+            packet_view = get(f"/api/v1/applications/{st.session_state['view_packet']}/view")
+        except LoginRequired:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            packet_view = None
+            st.warning(f"This packet could not be loaded: {error_detail(exc)}")
+        if packet_view:
+            render_packet_view(packet_view)
 
 with tab_funnel:
     window = st.selectbox("Window", ["All time", "Last 1 day", "Last 7 days", "Last 30 days"], key="funnel_window")
@@ -961,11 +1219,97 @@ with tab_sources:
         st.warning(f"Source health unavailable: {error_detail(exc)}")
 
 with tab_agents:
-    st.dataframe(pd.DataFrame(stats.get("agent_health", [])), use_container_width=True, hide_index=True)
     try:
-        st.dataframe(pd.DataFrame(get("/api/v1/tasks", {"limit": 150})), use_container_width=True, hide_index=True)
+        agent_report = get("/api/v1/health/agents")
+    except LoginRequired:
+        raise
     except Exception as exc:  # noqa: BLE001
-        st.warning(f"Agent log unavailable: {error_detail(exc)}")
+        agent_report = None
+        st.warning(f"Agent health unavailable: {error_detail(exc)}")
+    if agent_report is not None:
+        agents = agent_report.get("agents", {})
+        by_state = {state: sum(1 for entry in agents.values() if entry.get("status") == state)
+                    for state in ("ok", "degraded", "failing", "idle")}
+        discovery = agent_report.get("discovery", {})
+        outbound = agent_report.get("outbound", {})
+        numbers = st.columns(7)
+        numbers[0].metric("Agents OK", by_state["ok"])
+        numbers[1].metric("Degraded", by_state["degraded"])
+        numbers[2].metric("Failing", by_state["failing"])
+        numbers[3].metric("Jobs found (24 h)", discovery.get("discovered_24h", 0))
+        numbers[4].metric("Uncertain attempts", outbound.get("uncertain_attempts", 0)
+                          + outbound.get("send_uncertain_packets", 0))
+        numbers[5].metric("Workflow errors (24 h)", agent_report.get("workflow_errors_24h", 0))
+        numbers[6].metric("Inbox synced", "never" if not (agent_report.get("inbox") or {}).get("last_sync")
+                          else str(agent_report["inbox"]["last_sync"])[:16])
+        if discovery.get("failing_sources"):
+            st.warning("Failing sources (24 h): " + ", ".join(plain(name) for name in discovery["failing_sources"]))
+        st.markdown("**Supervisor checks** (a tripped check turns the emergency stop on; only you turn it off)")
+        for breaker in agent_report.get("breakers", []):
+            label = BREAKER_LABELS.get(breaker.get("name"), plain(breaker.get("name")))
+            if breaker.get("tripped"):
+                st.error(f"⛔ {label}: {plain(breaker.get('reason'))}")
+            else:
+                st.markdown(f"✅ {label}: clear")
+            if breaker.get("anomaly"):
+                st.warning(plain(breaker["anomaly"]))
+        st.markdown("**Agents** (last 24 hours)")
+        names = list(agents)
+        for start in range(0, len(names), 4):
+            for column, name in zip(st.columns(4), names[start:start + 4], strict=False):
+                entry = agents[name]
+                with column, st.container(border=True):
+                    st.markdown(f"{AGENT_ICON.get(entry.get('status'), '⚪')} **{plain(name)}**")
+                    st.caption(f"{entry.get('runs_24h', 0)} run(s), {entry.get('failed_24h', 0)} failed · "
+                               f"last {plain(str(entry.get('last_run') or 'never')[:16])}")
+                    if entry.get("last_error"):
+                        st.caption(f"Last error: {plain(entry['last_error'])}")
+        if not names:
+            st.caption("No agent has run yet.")
+    try:
+        shadow = get("/api/v1/verification/shadow-report")
+    except LoginRequired:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        shadow = None
+        st.warning(f"Shadow-mode report unavailable: {error_detail(exc)}")
+    if shadow is not None:
+        with st.container(border=True):
+            st.markdown("**Shadow mode: the measured criteria to go live**")
+            evaluated = shadow.get("evaluated", 0)
+            st.progress(min(evaluated / 50, 1.0), text=f"{evaluated} of 50 opportunities evaluated")
+            for key, label in CRITERIA_LABELS.items():
+                item = (shadow.get("criteria") or {}).get(key, {})
+                value = item.get("value")
+                shown = "" if isinstance(value, dict) else f" ({plain(value)})"
+                st.markdown(f"{'✅' if item.get('met') else '⬜'} {label}{shown}")
+            if shadow.get("shadow_exit_ready"):
+                st.success("Every criterion is met. Going live still needs the independent review.")
+            else:
+                st.caption(plain(shadow.get("note", "")))
+            if shadow.get("held_by_check"):
+                st.caption("Held most often by: " + ", ".join(
+                    f"{CHECK_LABELS.get(name, plain(name))} ({count})" for name, count in shadow["held_by_check"].items()))
+    try:
+        leads = get("/api/v1/inbox/naukri-leads")
+    except LoginRequired:
+        raise
+    except Exception:  # noqa: BLE001 - the inbox is optional
+        leads = []
+    st.markdown("**Naukri alert leads** (title and company only; they become jobs only once an official "
+                "employer posting is found)")
+    if leads:
+        st.dataframe(pd.DataFrame(leads)[["title", "company", "received_at"]], use_container_width=True,
+                     hide_index=True)
+    else:
+        st.caption("None yet. They arrive once the read-only Gmail inbox is connected and synced.")
+    with st.expander("Agent task log"):
+        st.dataframe(pd.DataFrame(stats.get("agent_health", [])), use_container_width=True, hide_index=True)
+        try:
+            st.dataframe(pd.DataFrame(get("/api/v1/tasks", {"limit": 150})), use_container_width=True,
+                         hide_index=True)
+        except Exception as exc:  # noqa: BLE001
+            st.warning(f"Agent log unavailable: {error_detail(exc)}")
 
 with tab_followups:
     try:

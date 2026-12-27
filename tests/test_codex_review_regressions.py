@@ -66,6 +66,9 @@ from tests.p0_fixtures import (
 from tests.test_orchestrator_pipeline import env  # noqa: F401 - pytest fixture
 from tests.test_tailoring_and_writing import PROFILE
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 E = EligibilityStatus
 NO_STOP = {"emergency_stop": False}
 UNRELATED_BOARD = "https://boards.greenhouse.io/unrelatedco/jobs/4012345"

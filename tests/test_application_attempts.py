@@ -39,6 +39,9 @@ from job_hunter.schemas import ApprovalRequest, JobInput, ScanRequest
 from job_hunter.sources.base import SourceFetchResult
 from tests.test_orchestrator_pipeline import FakeSource, env  # noqa: F401 - pytest fixture
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 POSTING = "https://boards.greenhouse.io/exampleai/jobs/4012345"
 POSTING_KEY = "ats:greenhouse:exampleai:4012345"
 

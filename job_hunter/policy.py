@@ -212,6 +212,32 @@ CANDIDATE_REGION_ALIASES = {
 }
 
 
+#: Office or hybrid *work arrangement* wording ("hybrid search" or "a hybrid chatbot" is not).
+OFFICE_WORDING_RE = re.compile(
+    r"\b(?:work(?:ing)? from (?:the |our )?office|wfo|in[- ]office (?:role|position|work)|on[- ]?site (?:role|position)"
+    r"|(?:role|position|job) is (?:on[- ]?site|office[- ]based|in[- ]office)"
+    r"|hybrid (?:role|position|work(?:ing)?(?: model)?|model|set[- ]?up|arrangement|schedule|mode)"
+    r"|(?:role|position|job) is hybrid|\d\s*(?:-\s*\d\s*)?days? (?:a|per) week (?:in|at|from) (?:the |our )?office)\b",
+    re.I)
+
+
+def _not_remote_in_india(arrangement: str, posting: str, location_text: str) -> str:
+    """``hybrid``/``onsite`` when an India-located role is explicitly not remote, else ``""``.
+
+    A location that says remote wins over a structured label (sources mislabel listings that
+    mention "hybrid search"). With no label, office or hybrid *arrangement* wording in a
+    posting that never says remote decides. Anything else is left to the normal rules."""
+    if re.search(r"\bremote\b", location_text, re.I):
+        return ""
+    if arrangement in {"hybrid", "onsite"}:
+        return arrangement
+    if arrangement == "unknown" and not re.search(r"\bremote\b", posting, re.I):
+        match = OFFICE_WORDING_RE.search(posting)
+        if match:
+            return "hybrid" if "hybrid" in match.group(0).casefold() or "week" in match.group(0).casefold() else "onsite"
+    return ""
+
+
 def india_region_restriction(text: str, candidate_location: str) -> str:
     """Return a note when a remote-India role is limited to regions excluding the candidate."""
     if not candidate_location or ANYWHERE_IN_INDIA_RE.search(text or ""):
@@ -750,6 +776,16 @@ def classify_india_eligibility(
         )
 
     restricted_india = isinstance(restrictions, list) and any(_mentions_india(item) for item in restrictions)
+
+    # 5a. The owner's rule: a role located in India is taken only when it is fully remote.
+    if india_in_location and (not_remote := _not_remote_in_india(arrangement, posting, location_text)):
+        return result(
+            E.INELIGIBLE,
+            f"The role is {not_remote} in India; Indian roles are taken only when fully remote.",
+            confidence=0.85,
+            quote=f"Location: {location_text.strip()}; arrangement: {not_remote}.",
+            details={**details, "work_arrangement": not_remote, "india_remote_only_rule": True},
+        )
 
     # 5. Explicit India evidence in the posting or its structured location.
     if india_in_location or india_phrase or restricted_india:

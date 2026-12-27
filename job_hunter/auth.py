@@ -114,6 +114,7 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("GET", "/api/v1/health"): PUBLIC,
     ("POST", "/api/v1/auth/login"): PUBLIC,
     ("GET", "/api/v1/gmail/connect"): TICKET,
+    ("GET", "/api/v1/gmail/readonly/connect"): TICKET,
     ("GET", "/api/v1/gmail/callback"): PUBLIC,
     # Any valid credential.
     ("POST", "/api/v1/auth/logout"): AUTHENTICATED,
@@ -125,6 +126,8 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("GET", "/api/v1/agents"): "read",
     ("GET", "/api/v1/company-research"): "read",
     ("GET", "/api/v1/gmail/status"): "read",
+    ("GET", "/api/v1/inbox/messages"): "read_private",
+    ("GET", "/api/v1/inbox/naukri-leads"): "read_private",
     ("GET", "/api/v1/safety"): "read",
     ("GET", "/api/v1/permissions"): "read",
     ("GET", "/api/v1/sources/health"): "read",
@@ -136,6 +139,7 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("GET", "/api/v1/funnel"): "read",  # counts only, no private data
     # The candidate's private data (and third parties' personal data).
     ("GET", "/api/v1/jobs/{job_id}"): "read_private",
+    ("POST", "/api/v1/jobs/{job_id}/interview-prep"): "read_private",
     ("GET", "/api/v1/profile"): "read_private",
     ("GET", "/api/v1/tasks"): "read_private",
     ("GET", "/api/v1/applications"): "read_private",
@@ -153,6 +157,7 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("POST", "/api/v1/jobs/{job_id}/recheck"): "pipeline",
     ("POST", "/api/v1/follow-ups/run"): "pipeline",
     ("POST", "/api/v1/gmail/sync-replies"): "pipeline",
+    ("POST", "/api/v1/inbox/sync"): "pipeline",
     ("POST", "/api/v1/email-dispatches/recover"): "pipeline",
     ("POST", "/api/v1/application-attempts/recover"): "pipeline",
     # Form assistant.
@@ -178,12 +183,23 @@ ROUTE_POLICY: dict[tuple[str, str], Policy] = {
     ("POST", "/api/v1/applications/{application_id}/answers"): "review",
     ("POST", "/api/v1/applications/{application_id}/attempts/resolve"): "review",
     ("POST", "/api/v1/applications/{application_id}/approve"): "approve",
+    ("POST", "/api/v1/applications/{application_id}/verify"): "review",
+    ("GET", "/api/v1/applications/{application_id}/verifications"): "read_private",
+    ("GET", "/api/v1/applications/{application_id}/view"): "read_private",
+    ("POST", "/api/v1/verification/shadow-run"): "pipeline",
+    ("GET", "/api/v1/health/agents"): "read",
+    ("POST", "/api/v1/supervisor/run"): "pipeline",
+    ("POST", "/api/v1/supervisor/workflow-error"): "pipeline",
+    ("POST", "/api/v1/digest/daily"): "pipeline",
+    ("GET", "/api/v1/verification/shadow-report"): "read",
+    ("POST", "/api/v1/verification/shadow-review"): "review",
     ("POST", "/api/v1/applications/{application_id}/send-email"): "send",
     ("POST", "/api/v1/applications/{application_id}/reconcile-send"): "send",
     ("POST", "/api/v1/applications/{application_id}/resolve-send"): "send",
     ("POST", "/api/v1/employers/identity/confirm"): "identity",
     ("POST", "/api/v1/employers/identity/revoke"): "identity",
     ("POST", "/api/v1/gmail/connect-ticket"): "admin",
+    ("POST", "/api/v1/gmail/readonly/connect-ticket"): "admin",
 }
 
 
@@ -594,7 +610,7 @@ def register_routes(app) -> None:
 
 
 # ------------------------------------------------------------------ Host/Origin guard
-BROWSER_NAVIGATION_PATHS = frozenset({"/api/v1/gmail/connect", "/api/v1/gmail/callback"})
+BROWSER_NAVIGATION_PATHS = frozenset({"/api/v1/gmail/connect", "/api/v1/gmail/readonly/connect", "/api/v1/gmail/callback"})
 
 
 def _host_name(value: str) -> str:

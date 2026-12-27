@@ -1,0 +1,256 @@
+{
+  "name": "YUVRAJ AI JOB HUNTER — Inbox and shadow verification",
+  "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770002",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770201",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770202",
+      "name": "Weekday at 9 AM IST",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://api:8000/api/v1/system/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770203",
+      "name": "Read safety switches",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        500,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const status = $input.first().json;\nconst checks = {\n  dryRunEnabled: status.dry_run === true,\n  applicationSubmissionOff: status.auto_submit_enabled === false,\n  assistedSubmissionOff: status.assisted_submit_enabled === false,\n  emailSendingOff: status.email_send_enabled === false,\n  contactFormSubmissionOff: status.contact_form_submit_enabled === false,\n  followUpSendingOff: status.follow_up_send_enabled === false,\n};\nconst failures = Object.entries(checks).filter(([, passed]) => !passed).map(([name]) => name);\nif (failures.length) {\n  throw new Error(`Shadow-mode preflight blocked this run: ${failures.join(\", \")}`);\n}\nreturn [{ json: { preflight: { status: \"passed\", checks } } }];"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770204",
+      "name": "Shadow-mode preflight",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/inbox/sync",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770205",
+      "name": "Sync read-only inbox",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1020,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://api:8000/api/v1/verification/shadow-run",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 900000
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ limit: 20 }) }}"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770206",
+      "name": "Verify packets in shadow mode",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "http://api:8000/api/v1/verification/shadow-report",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770207",
+      "name": "Read shadow report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        380
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "jobHunterApiToken",
+          "name": "Job Hunter API token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const inbox = $('Sync read-only inbox').first().json;\nconst run = $('Verify packets in shadow mode').first().json;\nconst report = $input.first().json;\nreturn [{ json: {\n  inboxConnected: inbox.connected,\n  inboxIngested: inbox.ingested,\n  verifiedToday: run.verified,\n  verdicts: run.verdicts,\n  evaluatedTotal: report.evaluated,\n  shadowExitReady: report.shadow_exit_ready,\n  criteria: report.criteria,\n} }];"
+      },
+      "id": "5b0e9a52-7c1d-4e8a-9f3a-0e770208",
+      "name": "Build shadow summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        380
+      ]
+    }
+  ],
+  "connections": {
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Read safety switches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Weekday at 9 AM IST": {
+      "main": [
+        [
+          {
+            "node": "Read safety switches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read safety switches": {
+      "main": [
+        [
+          {
+            "node": "Shadow-mode preflight",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shadow-mode preflight": {
+      "main": [
+        [
+          {
+            "node": "Sync read-only inbox",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync read-only inbox": {
+      "main": [
+        [
+          {
+            "node": "Verify packets in shadow mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify packets in shadow mode": {
+      "main": [
+        [
+          {
+            "node": "Read shadow report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read shadow report": {
+      "main": [
+        [
+          {
+            "node": "Build shadow summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Kolkata",
+    "errorWorkflow": "5b0e9a52-7c1d-4e8a-9f3a-0e7700000000"
+  },
+  "versionId": "5b0e9a52-7c1d-4e8a-9f3a-0e770011",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

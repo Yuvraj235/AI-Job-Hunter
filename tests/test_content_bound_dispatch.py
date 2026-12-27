@@ -62,6 +62,9 @@ from job_hunter.schemas import ApprovalRequest, PipelineStatusUpdate
 from job_hunter.statuses import ApplicationStatus, InvalidTransition, transition_application
 from tests.p0_fixtures import POSTING_URL
 
+# These tests exercise the send and hand-off machinery; the verifier gate is tested in test_verifier.py.
+pytestmark = pytest.mark.usefixtures("verifier_passes")
+
 WAIT = 10  # seconds; only a guard against a hung test, never used for ordering
 RECIPIENT = "careers@example.ai"
 ATTACKER = "attacker@evil.example.net"
@@ -664,3 +667,20 @@ def test_database_enforces_one_active_dispatch_states_and_history_retention(mail
             session.execute(text("DELETE FROM applications WHERE id = :id"), {"id": mail.app_id})
             session.commit()
         session.rollback()
+
+
+@pytest.mark.parametrize("boundary", ["after_reserve", "after_begin"])
+def test_a_verification_lost_before_the_handoff_blocks_the_send(mail, boundary, monkeypatch):
+    """Codex P0-1: the final pre-send check re-checks the independent verification too."""
+    import job_hunter.verification as verification
+
+    def expire() -> None:
+        monkeypatch.setattr(verification, "require_fresh_verification",
+                            lambda *args, **kwargs: ["The independent verification is older than 10 minutes."])
+
+    CHECKPOINTS[boundary] = expire
+    detail = _send_expect(mail, 403)
+    assert "independent verification" in " ".join(detail["blocked"]) and detail["sent"] is False
+    state = _state(mail)
+    assert mail.gmail.sent == [] and state.status != "SENT"
+    assert all(dispatch_state != "dispatched" for _number, dispatch_state in state.dispatches)
